@@ -56,11 +56,56 @@ spec:
           spec:
             description: spec defines the desired state of FileServer
             properties:
+              authMode:
+                default: Basic
+                description: |-
+                  authMode selects Basic (default generated Secret) or External (proxy-authenticated)
+                  mode for dufs.
+                enum:
+                - Basic
+                - External
+                type: string
               idleTimeout:
                 description: |-
                   idleTimeout stops the server after no activity for this long. Defaults
                   to the platform setting.
                 type: string
+              volumeMounts:
+                description: |-
+                  volumeMounts explicitly names mounted PVCs with optional subPath and readOnly
+                  controls. Can be combined with or used instead of volumes.
+                items:
+                  description: FileServerVolumeMount declares a named mount backed
+                    by a PVC and optional subPath.
+                  properties:
+                    claimName:
+                      description: claimName is the PersistentVolumeClaim to mount
+                        in the same namespace.
+                      minLength: 1
+                      type: string
+                    name:
+                      description: name is the path segment under the file server
+                        root (/<name>) and volume mount name.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    readOnly:
+                      description: readOnly serves this mount without write/upload/delete
+                        permissions.
+                      type: boolean
+                    subPath:
+                      description: subPath mounts a relative subdirectory inside the
+                        PVC instead of its root.
+                      type: string
+                  required:
+                  - claimName
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               volumes:
                 description: |-
                   volumes lists the PVCs to serve. Empty serves every ReadWriteMany volume

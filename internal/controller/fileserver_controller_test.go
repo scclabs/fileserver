@@ -215,4 +215,105 @@ var _ = Describe("FileServer", Ordered, func() {
 		}, specTimeout, specInterval).Should(Equal("keep"))
 		Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
 	})
+
+	It("supports volumeMounts, PVC read-only/subpath annotations, External auth, and ingress annotations", func() {
+		rwoPVC := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "rwo-data",
+				Namespace: testNS,
+				Annotations: map[string]string{
+					v1.AnnotationSubPath:  "default-dir",
+					v1.AnnotationReadOnly: "true",
+				},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceStorage: resource.MustParse("1Gi"),
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rwoPVC)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, rwoPVC))).To(Succeed())
+		})
+
+		cfgKey := client.ObjectKey{Namespace: configNamespace, Name: config.DefaultConfigMapName}
+		cm := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, cfgKey, cm)).To(Succeed())
+		originalCfg := cm.Data[config.ConfigKey]
+		DeferCleanup(func() {
+			latest := &corev1.ConfigMap{}
+			if err := k8sClient.Get(ctx, cfgKey, latest); err == nil {
+				latest.Data[config.ConfigKey] = originalCfg
+				Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+			}
+		})
+		cm.Data[config.ConfigKey] = strings.Replace(
+			originalCfg,
+			"port: 7443}",
+			"port: 7443, annotations: {nginx.ingress.kubernetes.io/auth-url: https://auth.example.com}}",
+			1,
+		)
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+
+		customName := "mounts-ext"
+		customDepName := "forgeai-files-" + customName
+		customFS := &v1.FileServer{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      customName,
+				Namespace: testNS,
+				Annotations: map[string]string{
+					v1.AnnotationLastActive: time.Now().UTC().Format(time.RFC3339),
+				},
+			},
+			Spec: v1.FileServerSpec{
+				AuthMode: v1.AuthModeExternal,
+				VolumeMounts: []v1.FileServerVolumeMount{
+					{Name: "sub-a", ClaimName: "rwo-data", SubPath: "dir-a"},
+					{Name: "sub-b", ClaimName: "keep", SubPath: "dir-b"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, customFS)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, customFS))).To(Succeed())
+		})
+
+		Eventually(func(g Gomega) {
+			dep := &appsv1.Deployment{}
+			g.Expect(getObject(dep, customDepName)()).To(Succeed())
+			g.Expect(*dep.Spec.Replicas).To(Equal(int32(1)))
+			c := dep.Spec.Template.Spec.Containers[0]
+			g.Expect(c.Env).To(BeEmpty())
+			// rwo-data carries fileserver.wutz.dev/read-only=true, so sub-a stays read-only while sub-b is rw.
+			g.Expect(argValue(c.Args, "--auth")).To(Equal("@/:ro,/sub-b:rw"))
+
+			ing := &networkingv1.Ingress{}
+			g.Expect(getObject(ing, customDepName)()).To(Succeed())
+			g.Expect(ing.Annotations).To(HaveKeyWithValue("nginx.ingress.kubernetes.io/auth-url", "https://auth.example.com"))
+		}, specTimeout, specInterval).Should(Succeed())
+	})
+
+	It("fails with InvalidSubPath when a volumeMount uses parent traversal", func() {
+		badName := "bad-subpath"
+		badFS := &v1.FileServer{
+			ObjectMeta: metav1.ObjectMeta{Name: badName, Namespace: testNS},
+			Spec: v1.FileServerSpec{
+				VolumeMounts: []v1.FileServerVolumeMount{
+					{Name: "escape", ClaimName: "keep", SubPath: "../etc"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, badFS)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, badFS))).To(Succeed())
+		})
+
+		Eventually(func(g Gomega) {
+			g.Expect(getObject(badFS, badName)()).To(Succeed())
+			g.Expect(badFS.Status.Phase).To(Equal(v1.FileServerFailed))
+			g.Expect(badFS.Status.Conditions).To(ContainElement(HaveField("Reason", "InvalidSubPath")))
+		}, specTimeout, specInterval).Should(Succeed())
+	})
 })

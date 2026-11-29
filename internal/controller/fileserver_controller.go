@@ -17,10 +17,14 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"maps"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -135,35 +139,28 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		idle = fs.Spec.IdleTimeout.Duration
 	}
 
-	vols, err := r.volumes(ctx, fs)
+	mounts, err := r.resolveMounts(ctx, fs)
+	if spe, ok := errors.AsType[*invalidSubPathError](err); ok {
+		r.recordInvalidSubPath(fs, orig, spe.Error(), log)
+		return ctrl.Result{}, r.Status().Patch(ctx, fs, client.MergeFrom(orig))
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	secret, err := r.ensureSecret(ctx, fs)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// Activity from the access log of the running pod.
-	now := r.now()
-	active := lastActive(fs)
-	dep := &appsv1.Deployment{}
-	err = r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, dep)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return ctrl.Result{}, err
-	}
-	running := err == nil && dep.Status.ReadyReplicas > 0
-	if running && r.Activity != nil {
-		if t, err := r.podActivity(ctx, fs.Namespace, name, active); err != nil {
-			log.V(1).Info("Could not read file server activity", "error", err.Error())
-		} else if t.After(active) {
-			active = t
+	var secret *corev1.Secret
+	if fs.Spec.AuthMode != v1.AuthModeExternal {
+		secret, err = r.ensureSecret(ctx, fs)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
 	}
-	if !active.IsZero() {
-		fs.Status.LastActiveTime = &metav1.Time{Time: active}
+
+	now := r.now()
+	dep, active, running, err := r.reconcileActivity(ctx, fs, name, log)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	wantUp := !active.IsZero() && now.Sub(active) < idle && len(vols) > 0
+	wantUp := !active.IsZero() && now.Sub(active) < idle && len(mounts) > 0
 
 	host := cfg.Ingress.Host(cfg.FileServer.HostPrefix + fs.Namespace)
 	if fs.Name != v1.DefaultName {
@@ -180,7 +177,7 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// Without an ingress domain the hosts are invalid, so no Ingress is applied.
 	published := cfg.Ingress.Domain != ""
 	objs := []client.Object{
-		fileServerDeployment(fs, cfg, name, labels, vols, secret, replicas),
+		fileServerDeployment(fs, cfg, name, labels, mounts, secret, replicas),
 		fileServerService(fs, name, labels),
 	}
 	if published {
@@ -195,10 +192,18 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 
-	fs.Status.Secret = v1.SecretName
-	fs.Status.Volumes = vols
+	if secret != nil {
+		fs.Status.Secret = secret.Name
+	} else {
+		fs.Status.Secret = ""
+	}
+	volNames := make([]string, len(mounts))
+	for i, m := range mounts {
+		volNames[i] = m.Name
+	}
+	fs.Status.Volumes = volNames
 	ready := running && dep.Status.UpdatedReplicas == dep.Status.Replicas && dep.Generation == dep.Status.ObservedGeneration
-	recordPhase(fs, orig, published, wantUp, ready, len(vols) == 0,
+	recordPhase(fs, orig, published, wantUp, ready, len(mounts) == 0,
 		cfg.Ingress.URL(strings.TrimSuffix(host, "."+cfg.Ingress.Domain)), log)
 	if err := r.Status().Patch(ctx, fs, client.MergeFrom(orig)); err != nil {
 		return ctrl.Result{}, err
@@ -208,6 +213,29 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	// Check activity again before the idle deadline.
 	return ctrl.Result{RequeueAfter: min(idle-now.Sub(active)+time.Second, activityProbeInterval)}, nil
+}
+
+func (r *FileServerReconciler) reconcileActivity(
+	ctx context.Context, fs *v1.FileServer, name string, log logr.Logger,
+) (*appsv1.Deployment, time.Time, bool, error) {
+	active := lastActive(fs)
+	dep := &appsv1.Deployment{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, dep)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, time.Time{}, false, err
+	}
+	running := err == nil && dep.Status.ReadyReplicas > 0
+	if running && r.Activity != nil {
+		if t, err := r.podActivity(ctx, fs.Namespace, name, active); err != nil {
+			log.V(1).Info("Could not read file server activity", "error", err.Error())
+		} else if t.After(active) {
+			active = t
+		}
+	}
+	if !active.IsZero() {
+		fs.Status.LastActiveTime = &metav1.Time{Time: active}
+	}
+	return dep, active, running, nil
 }
 
 // recordPhase sets the file server phase, the address and the Ready
@@ -251,33 +279,127 @@ func conditionStatus(b bool) metav1.ConditionStatus {
 	return metav1.ConditionFalse
 }
 
+// resolvedMount describes one PVC path exposed under /data/<Name>.
+type resolvedMount struct {
+	Name      string
+	ClaimName string
+	SubPath   string
+	ReadOnly  bool
+}
+
+type invalidSubPathError struct {
+	mount string
+	err   error
+}
+
+func (e *invalidSubPathError) Error() string {
+	return fmt.Sprintf("mount %s has invalid subPath: %s", e.mount, e.err)
+}
+
+func cleanSubPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "\\") {
+		return "", fmt.Errorf("%q must be a relative path without backslashes", raw)
+	}
+	for seg := range strings.SplitSeq(trimmed, "/") {
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("%q must not contain dot segments", raw)
+		}
+	}
+	cleaned := strings.Trim(path.Clean(trimmed), "/")
+	if cleaned == "" || cleaned == "." || strings.HasPrefix(cleaned, "..") {
+		return "", fmt.Errorf("%q resolves outside the claim root", raw)
+	}
+	return cleaned, nil
+}
+
+func (r *FileServerReconciler) recordInvalidSubPath(fs, orig *v1.FileServer, msg string, log logr.Logger) {
+	fs.Status.URL = ""
+	fs.Status.Phase = v1.FileServerFailed
+	meta.SetStatusCondition(&fs.Status.Conditions, metav1.Condition{
+		Type: "Ready", Status: metav1.ConditionFalse,
+		Reason: "InvalidSubPath", Message: msg, ObservedGeneration: fs.Generation,
+	})
+	if fs.Status.Phase != orig.Status.Phase {
+		log.Info("FileServer changed phase", "phase", fs.Status.Phase)
+	}
+}
+
 // ignored reports whether a claim carries the ignore label, which keeps it from being served.
 func ignored(pvc *corev1.PersistentVolumeClaim) bool { return pvc.Labels[v1.LabelIgnore] == "true" }
 
-// volumes returns the PVCs to serve: the listed ones or every live
-// ReadWriteMany volume, skipping ignored and missing claims.
-func (r *FileServerReconciler) volumes(ctx context.Context, fs *v1.FileServer) ([]string, error) {
+func mountFromPVC(name string, pvc *corev1.PersistentVolumeClaim, subPath string, readOnly bool) (resolvedMount, error) {
+	ro := readOnly || pvc.Annotations[v1.AnnotationReadOnly] == "true"
+	spRaw := subPath
+	if spRaw == "" {
+		spRaw = pvc.Annotations[v1.AnnotationSubPath]
+	}
+	sp, err := cleanSubPath(spRaw)
+	if err != nil {
+		return resolvedMount{}, &invalidSubPathError{mount: name, err: err}
+	}
+	return resolvedMount{Name: name, ClaimName: pvc.Name, SubPath: sp, ReadOnly: ro}, nil
+}
+
+// resolveMounts returns the PVC mounts to serve: explicit volumeMounts first,
+// then listed volumes, or every live ReadWriteMany PVC when both are empty.
+func (r *FileServerReconciler) resolveMounts(ctx context.Context, fs *v1.FileServer) ([]resolvedMount, error) {
 	list := &corev1.PersistentVolumeClaimList{}
 	if err := r.List(ctx, list, client.InNamespace(fs.Namespace)); err != nil {
 		return nil, err
 	}
-	out := []string{}
+	pvcs := make(map[string]*corev1.PersistentVolumeClaim, len(list.Items))
 	for i := range list.Items {
 		pvc := &list.Items[i]
 		if ignored(pvc) || !pvc.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if len(fs.Spec.Volumes) > 0 {
-			if slices.Contains(fs.Spec.Volumes, pvc.Name) {
-				out = append(out, pvc.Name)
-			}
+		pvcs[pvc.Name] = pvc
+	}
+
+	var out []resolvedMount
+	seen := make(map[string]bool)
+	for _, vm := range fs.Spec.VolumeMounts {
+		pvc, ok := pvcs[vm.ClaimName]
+		if !ok || seen[vm.Name] {
 			continue
 		}
-		if slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany) {
-			out = append(out, pvc.Name)
+		m, err := mountFromPVC(vm.Name, pvc, vm.SubPath, vm.ReadOnly)
+		if err != nil {
+			return nil, err
+		}
+		seen[vm.Name] = true
+		out = append(out, m)
+	}
+	if len(fs.Spec.Volumes) > 0 {
+		for _, v := range fs.Spec.Volumes {
+			pvc, ok := pvcs[v]
+			if !ok || seen[v] {
+				continue
+			}
+			m, err := mountFromPVC(v, pvc, "", false)
+			if err != nil {
+				return nil, err
+			}
+			seen[v] = true
+			out = append(out, m)
+		}
+	} else if len(fs.Spec.VolumeMounts) == 0 {
+		for _, pvc := range pvcs {
+			if !slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany) {
+				continue
+			}
+			m, err := mountFromPVC(pvc.Name, pvc, "", false)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, m)
 		}
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, func(a, b resolvedMount) int { return cmp.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
@@ -312,33 +434,77 @@ func (r *FileServerReconciler) ensureSecret(ctx context.Context, fs *v1.FileServ
 	return s, apply(ctx, r.Client, s)
 }
 
+func servedMountsFingerprint(mounts []resolvedMount, externalAuth bool) string {
+	parts := make([]string, 0, len(mounts))
+	for _, m := range mounts {
+		entry := m.Name
+		if m.ClaimName != m.Name {
+			entry += "=" + m.ClaimName
+		}
+		if m.SubPath != "" {
+			entry += ":" + m.SubPath
+		}
+		if m.ReadOnly {
+			entry += ":ro"
+		}
+		parts = append(parts, entry)
+	}
+	fp := strings.Join(parts, ",")
+	if externalAuth {
+		fp += "|auth=external"
+	}
+	return fp
+}
+
 func fileServerDeployment(fs *v1.FileServer, cfg *config.Config, name string, labels map[string]string,
-	vols []string, secret *corev1.Secret, replicas int32) *appsv1.Deployment {
+	mounts []resolvedMount, secret *corev1.Secret, replicas int32) *appsv1.Deployment {
 	var podVols []corev1.Volume
-	var mounts []corev1.VolumeMount
-	for _, v := range vols {
-		podVols = append(podVols, corev1.Volume{Name: "v-" + v, VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: v},
-		}})
-		mounts = append(mounts, corev1.VolumeMount{Name: "v-" + v, MountPath: "/data/" + v})
+	var volMounts []corev1.VolumeMount
+	seenClaims := make(map[string]bool, len(mounts))
+	for _, m := range mounts {
+		volName := "v-" + m.ClaimName
+		if !seenClaims[m.ClaimName] {
+			seenClaims[m.ClaimName] = true
+			podVols = append(podVols, corev1.Volume{Name: volName, VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: m.ClaimName},
+			}})
+		}
+		volMounts = append(volMounts, corev1.VolumeMount{
+			Name:      volName,
+			MountPath: "/data/" + m.Name,
+			SubPath:   m.SubPath,
+			ReadOnly:  m.ReadOnly,
+		})
 	}
-	// The password is part of the auth rule; it is passed through the env from
-	// the Secret so it never shows in the pod spec.
-	env := []corev1.EnvVar{
-		{Name: "DUFS_PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{Name: secret.Name}, Key: corev1.BasicAuthPasswordKey,
-		}}},
-	}
-	// dufs serves /data, but only the volumes are writable: every other path is
-	// read-only, so uploads to the root are refused rather than landing in the
-	// scratch emptyDir. The image has no shell, so dufs gets its arguments
-	// directly; the kubelet expands $(DUFS_PASSWORD) from the Secret env.
-	rules := make([]string, 0, 1+len(vols))
+	// dufs serves /data, but only writable mounts allow uploads: every other
+	// path (including /:ro and explicit readOnly mounts) stays read-only.
+	rules := make([]string, 0, 1+len(mounts))
 	rules = append(rules, "/:ro")
-	for _, v := range vols {
-		rules = append(rules, "/"+v+":rw")
+	for _, m := range mounts {
+		if !m.ReadOnly {
+			rules = append(rules, "/"+m.Name+":rw")
+		}
 	}
-	auth := fileServerUser + ":$(DUFS_PASSWORD)@" + strings.Join(rules, ",")
+
+	var env []corev1.EnvVar
+	var auth string
+	externalAuth := fs.Spec.AuthMode == v1.AuthModeExternal
+	if externalAuth {
+		auth = "@" + strings.Join(rules, ",")
+	} else {
+		secretName := v1.SecretName
+		if secret != nil {
+			secretName = secret.Name
+		}
+		// The password is part of the auth rule; it is passed through the env from
+		// the Secret so it never shows in the pod spec.
+		env = []corev1.EnvVar{
+			{Name: "DUFS_PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: secretName}, Key: corev1.BasicAuthPasswordKey,
+			}}},
+		}
+		auth = fileServerUser + ":$(DUFS_PASSWORD)@" + strings.Join(rules, ",")
+	}
 	args := []string{
 		"/data", "--bind", "0.0.0.0", "--port", strconv.Itoa(fileServerPort),
 		"--allow-all", "--enable-cors", "--auth", auth,
@@ -355,7 +521,7 @@ func fileServerDeployment(fs *v1.FileServer, cfg *config.Config, name string, la
 			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{
-					annotationServedVolumes: strings.Join(vols, ","),
+					annotationServedVolumes: servedMountsFingerprint(mounts, externalAuth),
 				}},
 				Spec: corev1.PodSpec{
 					AutomountServiceAccountToken: new(false),
@@ -385,7 +551,7 @@ func fileServerDeployment(fs *v1.FileServer, cfg *config.Config, name string, la
 						// The volumes nest under root, so runc creates their mountpoints
 						// in it; root is writable at the mount level and dufs' rules
 						// keep it read-only.
-						VolumeMounts: append(mounts, corev1.VolumeMount{Name: rootVolumeName, MountPath: "/data"}),
+						VolumeMounts: append(volMounts, corev1.VolumeMount{Name: rootVolumeName, MountPath: "/data"}),
 					}},
 					Volumes: append(podVols, corev1.Volume{Name: rootVolumeName, VolumeSource: corev1.VolumeSource{
 						EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: new(resource.MustParse("1Mi"))},
@@ -409,16 +575,20 @@ func fileServerService(fs *v1.FileServer, name string, labels map[string]string)
 
 func fileServerIngress(fs *v1.FileServer, cfg *config.Config, name, host string, labels map[string]string) *networkingv1.Ingress {
 	pt := networkingv1.PathTypePrefix
+	annotations := map[string]string{
+		// Large uploads: no body limit, stream instead of buffering, long timeouts.
+		"nginx.ingress.kubernetes.io/proxy-body-size":         "0",
+		"nginx.ingress.kubernetes.io/proxy-request-buffering": "off",
+		"nginx.ingress.kubernetes.io/proxy-buffering":         "off",
+		"nginx.ingress.kubernetes.io/proxy-read-timeout":      "3600",
+		"nginx.ingress.kubernetes.io/proxy-send-timeout":      "3600",
+	}
+	if len(cfg.Ingress.Annotations) > 0 {
+		maps.Copy(annotations, cfg.Ingress.Annotations)
+	}
 	ing := &networkingv1.Ingress{
-		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "Ingress"},
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fs.Namespace, Labels: labels, Annotations: map[string]string{
-			// Large uploads: no body limit, stream instead of buffering, long timeouts.
-			"nginx.ingress.kubernetes.io/proxy-body-size":         "0",
-			"nginx.ingress.kubernetes.io/proxy-request-buffering": "off",
-			"nginx.ingress.kubernetes.io/proxy-buffering":         "off",
-			"nginx.ingress.kubernetes.io/proxy-read-timeout":      "3600",
-			"nginx.ingress.kubernetes.io/proxy-send-timeout":      "3600",
-		}},
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fs.Namespace, Labels: labels, Annotations: annotations},
 		Spec: networkingv1.IngressSpec{
 			TLS: []networkingv1.IngressTLS{{Hosts: []string{host}, SecretName: cfg.Ingress.TLSSecret}},
 			Rules: []networkingv1.IngressRule{{Host: host, IngressRuleValue: networkingv1.IngressRuleValue{
@@ -492,7 +662,7 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&networkingv1.Ingress{}).
 		Watches(&corev1.PersistentVolumeClaim{}, byNamespace, builder.WithPredicates(predicate.Or(
-			predicate.LabelChangedPredicate{}, predicate.GenerationChangedPredicate{}))).
+			predicate.LabelChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.GenerationChangedPredicate{}))).
 		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.Config.Namespace && o.GetName() == r.Config.ConfigMapName()
 		}))).

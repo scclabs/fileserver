@@ -60,6 +60,9 @@ type Ingress struct {
 	// TLSSecret is an optional certificate Secret in each file server's
 	// namespace; empty uses the ingress controller default certificate.
 	TLSSecret string `json:"tlsSecret,omitempty"`
+	// Annotations merges extra annotations onto each materialized Ingress
+	// (e.g. external-auth headers or proxy overrides).
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 // URL returns the external URL of host <sub>.<domain>.

@@ -1,59 +1,47 @@
 # fileserver
 
-A Kubernetes operator that serves the volumes of a namespace over HTTPS with
-[dufs](https://github.com/sigoden/dufs), on demand. A `FileServer` runs one
-dufs pod while it is in use and scales to zero after an idle timeout, so idle
-volumes cost no compute.
+面向 Kubernetes 命名空间的按需 HTTPS / WebDAV 文件服务算子，底层基于 [dufs](https://github.com/sigoden/dufs) 运行。单个 `FileServer` 在使用期间拉起一台 `dufs` Pod 提供文件读写访问，并在超过空闲阈值无活动后自动缩容至 `0`，避免长期占用计算资源。
 
-- Serves every `ReadWriteMany` PersistentVolumeClaim of a namespace (or a
-  listed subset) under `/<claim name>`, read-write, behind basic auth.
-- Scales the server to zero after `idleTimeout` without activity. Activity
-  is a client heartbeat (the `fileserver.scclabs.dev/last-active` annotation) or a
-  request seen in the dufs access log.
-- Publishes each server at `https://<prefix><namespace>.<domain>` through an
-  Ingress, with large uploads allowed and streamed.
-- Skips volumes labelled `fileserver.scclabs.dev/ignore=true`, so clients can keep a volume out of every file server.
+- 自动将命名空间内的全部 `ReadWriteMany` PersistentVolumeClaim（或 `spec.volumes` 指定的子集）挂载至 `/<claim-name>` 路径，提供基于 Basic Auth 认证的读写浏览、上传与 WebDAV 访问。
+- 依据 `idleTimeout` 自动缩容至 `0`：活跃判定同时来自客户端心跳（`fileserver.scclabs.dev/last-active` 注解）以及 `dufs` 访问日志中的真实请求。
+- 通过 `Ingress` 将服务暴露在 `https://<prefix><namespace>.<domain>`，支持大文件流式上传。
+- 自动跳过带 `fileserver.scclabs.dev/ignore=true` 标签的 PVC（例如已移入回收站的存储卷）。
 
-## Install
+## 安装部署
 
-The operator is published as a Helm chart and a container image:
+算子镜像与 Helm Chart 均以 OCI 制品发布：
 
 ```bash
 helm install fileserver oci://ghcr.io/scclabs/charts/fileserver \
-  --version 0.3.0 \
+  --version 0.4.0 \
   --namespace fileserver-system --create-namespace \
   --set config.ingress.domain=files.example.com
 ```
 
-Set `config.ingress.domain` to a wildcard DNS suffix that points at your
-ingress controller (for example `*.files.example.com`). Without it the operator
-runs, but no file server is published and each one reports the `Failed` phase.
+请将 `config.ingress.domain` 设置为指向 Ingress Controller 的泛域名后缀（例如 `*.files.example.com`）。若留空，算子仍可正常启动，但不会发布任何文件服务并将对应 `FileServer` 的 `phase` 标记为 `Failed`。
 
-## Configuration
+## 配置说明
 
-The chart renders the operator configuration to a ConfigMap, which the operator
-reads at startup and reloads when it changes.
+Chart 会将 `config` 渲染为 ConfigMap，算子启动时读取并在配置变更后自动重载：
 
-| Value | Default | Description |
+| 参数 | 默认值 | 说明 |
 |---|---|---|
-| `config.ingress.className` | `nginx` | Ingress class of the file server Ingresses. Empty uses the cluster default. |
-| `config.ingress.domain` | `""` | Wildcard DNS suffix, e.g. `files.example.com`. Empty means no file server is published. |
-| `config.ingress.port` | `443` | External HTTPS port; 443 is left out of the URLs. |
-| `config.ingress.tlsSecret` | `""` | Optional TLS Secret copied into each file server namespace. Empty uses the ingress controller's default certificate. |
-| `config.fileServer.image` | `docker.io/sigoden/dufs:v0.46.0` | The dufs image. |
-| `config.fileServer.idleTimeout` | `30m` | Scale-to-zero timeout when a `FileServer` does not set its own. |
-| `config.fileServer.hostPrefix` | `files-` | Prefix of the file server host name. |
-| `image.repository` / `image.tag` | `ghcr.io/scclabs/fileserver` / chart `appVersion` | Operator image. |
-| `replicas` | `1` | Operator replicas. Use more than one with `leaderElection: true`. |
-| `leaderElection` | `false` | Enable leader election. |
+| `config.ingress.className` | `nginx` | FileServer Ingress 使用的 IngressClass，留空则使用集群默认 |
+| `config.ingress.domain` | `""` | 泛域名后缀（如 `files.example.com`），留空则不对外发布 |
+| `config.ingress.port` | `443` | 对外暴露的 HTTPS 端口（443 在生成的 URL 中默认省略） |
+| `config.ingress.tlsSecret` | `""` | 可选 TLS Secret 名称（复制到目标命名空间），留空则使用 Ingress 默认证书 |
+| `config.fileServer.image` | `docker.io/sigoden/dufs:v0.46.0` | `dufs` 容器镜像 |
+| `config.fileServer.idleTimeout` | `30m` | `FileServer` 未单独覆盖时的默认空闲缩容超时时间 |
+| `config.fileServer.hostPrefix` | `files-` | 文件服务子域名前缀 |
+| `image.repository` / `image.tag` | `ghcr.io/scclabs/fileserver` / Chart `appVersion` | 控制器镜像与版本 |
+| `replicas` | `1` | 控制器副本数；多副本运行请配合启用 `leaderElection: true` |
+| `leaderElection` | `false` | 是否开启 Leader 选举 |
 
-See [`charts/fileserver/values.yaml`](charts/fileserver/values.yaml)
-for every value.
+完整配置项请参阅 [`charts/fileserver/values.yaml`](charts/fileserver/values.yaml)。
 
-## The FileServer resource
+## `FileServer` 资源定义
 
-`FileServer` is in the `fileserver.scclabs.dev/v1alpha1` group, short name `ffs`.
-A client creates one named `default` in each namespace it serves.
+`FileServer` 属于 `fileserver.scclabs.dev/v1alpha1` API Group，简称 `ffs`。每个需要开放文件浏览的命名空间通常创建一个名为 `default` 的实例：
 
 ```yaml
 apiVersion: fileserver.scclabs.dev/v1alpha1
@@ -62,62 +50,43 @@ metadata:
   name: default
   namespace: my-project
   annotations:
-    # Heartbeat: keeps the server running while this time is recent.
+    # 心跳时间较新时保持文件服务在线运行
     fileserver.scclabs.dev/last-active: "2026-10-27T08:00:00Z"
 spec:
-  # Optional: serve only these claims. Empty serves every live ReadWriteMany claim.
+  # 可选：仅挂载指定的 PVC；留空则挂载命名空间内全部可用 RWX 卷
   volumes: []
-  # Optional: overrides config.fileServer.idleTimeout.
+  # 可选：覆盖全局默认的 config.fileServer.idleTimeout
   idleTimeout: 30m
 ```
 
-Status reports the `phase` (`Idle`, `Starting`, `Ready` or `Failed`), the public
-`url`, the name of the basic auth `secret`, the served `volumes`, the
-`lastActiveTime`, and a `Ready` condition whose message explains a `Failed` phase.
+`status` 会上报当前阶段（`Idle`、`Starting`、`Ready` 或 `Failed`）、对外访问 `url`、Basic Auth 凭据 `secret` 名称、已挂载的 `volumes` 列表、`lastActiveTime` 以及解释失败原因的 `Ready` Condition。
 
-Each file server gets these objects in its namespace, named `fileserver-files-<name>`:
-a Deployment, a Service, and an Ingress. The basic auth Secret is named
-`fileserver-credentials` and holds a generated password; the username is `fileserver`.
-All of them are owned by the `FileServer`, so deleting it removes them.
+控制器会在目标命名空间创建名为 `fileserver-files-<name>` 的 `Deployment`、`Service` 与 `Ingress`，以及保存随机密码的 `Secret/fileserver-credentials`（用户名为 `fileserver`），全部由 `FileServer` 设置 OwnerReference 级联管理。
 
-## Compatibility
+## 兼容性说明
 
-The Secret and object names, and the `app.kubernetes.io/managed-by=fileserver` labels are
-From 0.2.0 the API group is `fileserver.scclabs.dev`.
+- 自 `0.2.0` 起 API Group 变更为 `fileserver.scclabs.dev`。
+- 自 `0.3.0` 起项目统一命名为 `fileserver`（包括 Chart、镜像、Go Module 与默认命名空间 `fileserver-system`），忽略卷标签统一为 `fileserver.scclabs.dev/ignore=true`（替代旧版 `fileserver.scclabs.dev/trash`）。
 
-From 0.3.0 the project is named `fileserver`: the chart, the image, the Go module and the
-default namespace `fileserver-system`. The ignore label is `fileserver.scclabs.dev/ignore=true`;
-it replaces `fileserver.scclabs.dev/trash`, which the operator no longer reads. Clients set the
-new label on the volumes it trashes and relabels the ones trashed before 0.3.0.
+## 开发与校验
 
-Because the chart was renamed, `fileserver-operator` 0.2.0 cannot be upgraded in place.
-Uninstall the `fileserver-operator` release first. That deletes its CRD, so it also deletes
-every FileServer, and the Deployment, Service, Ingress and Secret those FileServers owned are
-garbage-collected with them. Then install the `fileserver` chart. The Secret gets a newly
-generated password, and clients recreate the `default` FileServer on the next use of the Files view.
-
-## Development
-
-Requirements: Go (see `go.mod`), Docker, Helm 3, and `make`.
+前置依赖：Go（版本见 `go.mod`）、Docker、Helm 与 `make`。
 
 ```bash
-make test        # generate, format, vet, and run the envtest suite
-make lint        # golangci-lint
-make manifests   # regenerate the CRD and RBAC in config/ after changing the API markers
-make generate    # regenerate DeepCopy methods
-make run   # run against the current kubeconfig, reading the config from CONFIG_NAMESPACE
-make helm-lint helm-template
+make test                    # 生成清单、格式化、vet 并运行 envtest 集成测试
+make lint                    # 运行 golangci-lint
+make manifests               # 修改 API 标记后重新生成 CRD 与 RBAC
+make generate                # 重新生成 DeepCopy 方法
+make run                     # 使用当前 kubeconfig 本地运行（从 CONFIG_NAMESPACE 读取配置）
+make helm-lint helm-template # 校验并渲染 Helm Chart
 ```
 
-`make test` downloads the envtest control plane binaries (`setup-envtest`), so it
-needs network access the first time. The config namespace the operator reads
-from is passed with `--config-namespace` (or the `POD_NAMESPACE` environment
-variable inside a cluster).
+首次运行 `make test` 会通过 `setup-envtest` 下载 K8s 控制面二进制，需要联网。集群内部署时通过 `--config-namespace`（或环境变量 `POD_NAMESPACE`）定位配置所在的命名空间。
 
-Releases: pushing a `vX.Y.Z` tag publishes the image
-`ghcr.io/scclabs/fileserver:X.Y.Z` and the chart
-`oci://ghcr.io/scclabs/charts/fileserver:X.Y.Z`.
+## 发布
 
-## License
+推送 `vX.Y.Z` 标签会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)，发布多架构镜像 `ghcr.io/scclabs/fileserver:X.Y.Z` 与 Helm Chart `oci://ghcr.io/scclabs/charts/fileserver:X.Y.Z`。
 
-Apache License 2.0. See [LICENSE](LICENSE).
+## 许可证
+
+Apache License 2.0，详见 [LICENSE](LICENSE)。

@@ -1,18 +1,18 @@
 # Kubebuilder project metadata; `kubebuilder create api` reads it.
 cliVersion: 4.16.0
-domain: wutz.dev
+domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
 projectName: fileserver
-repo: github.com/wutz/fileserver
+repo: github.com/scclabs/fileserver
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
+  domain: scclabs.dev
   group: fileserver
   kind: FileServer
-  path: github.com/wutz/fileserver/api/v1alpha1
+  path: github.com/scclabs/fileserver/api/v1alpha1
   version: v1alpha1
 version: "3"

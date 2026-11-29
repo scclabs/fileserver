@@ -1,9 +1,9 @@
 apiVersion: v2
 name: fileserver
 description: Kubernetes operator that serves the volumes of a project with dufs, on demand
-home: https://github.com/wutz/fileserver
+home: https://github.com/scclabs/fileserver
 sources:
-  - https://github.com/wutz/fileserver
+  - https://github.com/scclabs/fileserver
 type: application
 version: 0.3.0
 appVersion: "0.3.0"

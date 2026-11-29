@@ -1,5 +1,5 @@
 # Image URL to use all building/pushing image targets
-IMG ?= ghcr.io/wutz/fileserver:latest
+IMG ?= ghcr.io/scclabs/fileserver:latest
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
@@ -78,7 +78,7 @@ docker-push: ## Push the manager image.
 HELM ?= helm
 CHART_DIR ?= charts/fileserver
 CHART_VERSION ?= 0.3.0
-CHART_REPO ?= oci://ghcr.io/wutz/charts
+CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.

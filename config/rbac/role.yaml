@@ -46,7 +46,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - fileserver.wutz.dev
+  - fileserver.scclabs.dev
   resources:
   - fileservers
   verbs:
@@ -58,13 +58,13 @@ rules:
   - update
   - watch
 - apiGroups:
-  - fileserver.wutz.dev
+  - fileserver.scclabs.dev
   resources:
   - fileservers/finalizers
   verbs:
   - update
 - apiGroups:
-  - fileserver.wutz.dev
+  - fileserver.scclabs.dev
   resources:
   - fileservers/status
   verbs:

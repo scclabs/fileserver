@@ -1,4 +1,4 @@
-module github.com/wutz/fileserver
+module github.com/scclabs/fileserver
 
 go 1.26.0
 

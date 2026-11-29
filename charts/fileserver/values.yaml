@@ -1,7 +1,7 @@
 # Default values for fileserver.
 
 image:
-  repository: ghcr.io/wutz/fileserver
+  repository: ghcr.io/scclabs/fileserver
   # Defaults to the chart appVersion.
   tag: ""
   pullPolicy: IfNotPresent

@@ -38,8 +38,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	v1 "github.com/wutz/fileserver/api/v1alpha1"
-	"github.com/wutz/fileserver/internal/config"
+	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+	"github.com/scclabs/fileserver/internal/config"
 )
 
 // These tests use Ginkgo (BDD-style Go testing framework). Refer to

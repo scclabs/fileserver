@@ -23,8 +23,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/wutz/fileserver/api/v1alpha1"
-	"github.com/wutz/fileserver/internal/config"
+	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+	"github.com/scclabs/fileserver/internal/config"
 )
 
 // The image has no shell, so dufs must be started directly. The root emptyDir
@@ -40,7 +40,7 @@ func TestFileServerServesVolumesWritableAndRootReadOnly(t *testing.T) {
 		{Name: "shared", ClaimName: "shared"},
 	}
 
-	spec := fileServerDeployment(fs, cfg, "forgeai-files-default", nil, vols, secret, 1).Spec.Template.Spec
+	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, vols, secret, 1).Spec.Template.Spec
 
 	if len(spec.InitContainers) != 0 {
 		t.Errorf("got %d init containers, want none: the image has no shell to run them", len(spec.InitContainers))
@@ -49,7 +49,7 @@ func TestFileServerServesVolumesWritableAndRootReadOnly(t *testing.T) {
 	if !slices.Equal(main.Command, []string{"dufs"}) {
 		t.Errorf("command %v, want dufs without a shell", main.Command)
 	}
-	if got, want := argValue(main.Args, "--auth"), "forgeai:$(DUFS_PASSWORD)@/:ro,/data:rw,/shared:rw"; got != want {
+	if got, want := argValue(main.Args, "--auth"), "fileserver:$(DUFS_PASSWORD)@/:ro,/data:rw,/shared:rw"; got != want {
 		t.Errorf("auth rule %q, want %q", got, want)
 	}
 	if got := argValue(main.Args, "--port"); got != "5000" {
@@ -80,7 +80,7 @@ func TestFileServerSubPathReadOnlyAndExternalAuth(t *testing.T) {
 		{Name: "inputs", ClaimName: "shared-pvc", SubPath: "datasets", ReadOnly: false},
 	}
 
-	spec := fileServerDeployment(fs, cfg, "forgeai-files-default", nil, mounts, nil, 1).Spec.Template.Spec
+	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, mounts, nil, 1).Spec.Template.Spec
 	if len(spec.Volumes) != 2 {
 		t.Fatalf("got %d pod volumes, want 2 (1 deduplicated PVC + 1 root emptyDir)", len(spec.Volumes))
 	}
@@ -117,7 +117,7 @@ func TestFileServerIngressMergesConfigAnnotations(t *testing.T) {
 			"nginx.ingress.kubernetes.io/proxy-read-timeout": "7200",
 		},
 	}}
-	ing := fileServerIngress(fs, cfg, "forgeai-files-default", "files.example.com", nil)
+	ing := fileServerIngress(fs, cfg, "fileserver-files-default", "files.example.com", nil)
 	if got := ing.Annotations["nginx.ingress.kubernetes.io/auth-url"]; got != "https://auth.example.com/verify" {
 		t.Errorf("auth-url annotation = %q, want custom annotation", got)
 	}
@@ -164,8 +164,8 @@ func TestFileServerWithoutVolumesGrantsNoWrites(t *testing.T) {
 	cfg.FileServer.Image = "docker.io/sigoden/dufs:v0.46.0"
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: v1.SecretName}}
 
-	spec := fileServerDeployment(fs, cfg, "forgeai-files-default", nil, nil, secret, 0).Spec.Template.Spec
-	if got, want := argValue(spec.Containers[0].Args, "--auth"), "forgeai:$(DUFS_PASSWORD)@/:ro"; got != want {
+	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, nil, secret, 0).Spec.Template.Spec
+	if got, want := argValue(spec.Containers[0].Args, "--auth"), "fileserver:$(DUFS_PASSWORD)@/:ro"; got != want {
 		t.Errorf("auth rule %q, want %q", got, want)
 	}
 }

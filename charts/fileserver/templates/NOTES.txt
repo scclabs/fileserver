@@ -12,4 +12,4 @@ server is served at:
 Check the operator:
 
   kubectl -n {{ .Release.Namespace }} get deployment {{ include "fileserver.fullname" . }}
-  kubectl get fileservers.fileserver.wutz.dev -A
+  kubectl get fileservers.fileserver.scclabs.dev -A

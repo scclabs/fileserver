@@ -49,25 +49,24 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/wutz/fileserver/api/v1alpha1"
-	"github.com/wutz/fileserver/internal/config"
+	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+	"github.com/scclabs/fileserver/internal/config"
 )
 
 const (
 	fileServerPort     = 5000
 	fileServerPortName = "http"
-	fileServerUser     = "forgeai"
+	fileServerUser     = "fileserver"
 	// labelInstance identifies the file server pods and service.
 	labelInstance = "app.kubernetes.io/instance"
-	// labelManagedBy and labelComponent mark the objects of a file server. The
-	// values are the ones forgeai uses, so an existing file server is adopted.
+	// labelManagedBy and labelComponent mark the objects of a file server.
 	labelManagedBy      = "app.kubernetes.io/managed-by"
-	managedBy           = "forgeai"
+	managedBy           = "fileserver"
 	labelComponent      = "app.kubernetes.io/component"
 	componentFileServer = "fileserver"
 	kindSecret          = "Secret"
 	// annotationServedVolumes on the pod template restarts dufs when volumes change.
-	annotationServedVolumes = "fileserver.wutz.dev/volumes"
+	annotationServedVolumes = "fileserver.scclabs.dev/volumes"
 	// rootVolumeName is the scratch emptyDir at /data; the volumes are mounted under it.
 	rootVolumeName = "root"
 	// fileServerContainer is the dufs container, also the name of its binary.
@@ -90,9 +89,9 @@ type FileServerReconciler struct {
 	Now      func() time.Time
 }
 
-// +kubebuilder:rbac:groups=fileserver.wutz.dev,resources=fileservers,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=fileserver.wutz.dev,resources=fileservers/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=fileserver.wutz.dev,resources=fileservers/finalizers,verbs=update
+// +kubebuilder:rbac:groups=fileserver.scclabs.dev,resources=fileservers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=fileserver.scclabs.dev,resources=fileservers/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=fileserver.scclabs.dev,resources=fileservers/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
@@ -133,7 +132,7 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 	orig := fs.DeepCopy()
-	name := "forgeai-files-" + fs.Name
+	name := "fileserver-files-" + fs.Name
 	idle := cfg.FileServer.IdleTimeout.Duration
 	if fs.Spec.IdleTimeout != nil {
 		idle = fs.Spec.IdleTimeout.Duration

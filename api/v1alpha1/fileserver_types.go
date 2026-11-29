@@ -56,7 +56,7 @@ type FileServerVolumeMount struct {
 // FileServerSpec defines the desired state of FileServer.
 type FileServerSpec struct {
 	// volumes lists the PVCs to serve. Empty serves every ReadWriteMany volume
-	// of the namespace that does not carry the fileserver.wutz.dev/ignore label.
+	// of the namespace that does not carry the fileserver.scclabs.dev/ignore label.
 	// +optional
 	Volumes []string `json:"volumes,omitempty"`
 	// volumeMounts explicitly names mounted PVCs with optional subPath and readOnly
@@ -113,13 +113,13 @@ type FileServerStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:shortName=ffs,categories=forgeai
+// +kubebuilder:resource:shortName=ffs,categories=fileserver
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="URL",type=string,JSONPath=`.status.url`
 // +kubebuilder:printcolumn:name="Last Active",type=date,JSONPath=`.status.lastActiveTime`
 
 // FileServer is an on-demand file transfer service (dufs) for the volumes of
-// a project. Clients wake it by updating the fileserver.wutz.dev/last-active
+// a project. Clients wake it by updating the fileserver.scclabs.dev/last-active
 // annotation; it scales to zero after idleTimeout.
 type FileServer struct {
 	metav1.TypeMeta `json:",inline"`

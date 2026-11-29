@@ -31,8 +31,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	v1 "github.com/wutz/fileserver/api/v1alpha1"
-	"github.com/wutz/fileserver/internal/config"
+	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+	"github.com/scclabs/fileserver/internal/config"
 )
 
 const (
@@ -67,7 +67,7 @@ func createVolume(name string, ignored bool) {
 
 var _ = Describe("FileServer", Ordered, func() {
 	const name = v1.DefaultName
-	deployment := "forgeai-files-" + name
+	deployment := "fileserver-files-" + name
 	ingressName := deployment
 
 	BeforeAll(func() {
@@ -258,7 +258,7 @@ var _ = Describe("FileServer", Ordered, func() {
 		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
 
 		customName := "mounts-ext"
-		customDepName := "forgeai-files-" + customName
+		customDepName := "fileserver-files-" + customName
 		customFS := &v1.FileServer{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      customName,
@@ -286,7 +286,7 @@ var _ = Describe("FileServer", Ordered, func() {
 			g.Expect(*dep.Spec.Replicas).To(Equal(int32(1)))
 			c := dep.Spec.Template.Spec.Containers[0]
 			g.Expect(c.Env).To(BeEmpty())
-			// rwo-data carries fileserver.wutz.dev/read-only=true, so sub-a stays read-only while sub-b is rw.
+			// rwo-data carries fileserver.scclabs.dev/read-only=true, so sub-a stays read-only while sub-b is rw.
 			g.Expect(argValue(c.Args, "--auth")).To(Equal("@/:ro,/sub-b:rw"))
 
 			ing := &networkingv1.Ingress{}

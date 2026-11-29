@@ -4,12 +4,12 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: fileservers.fileserver.wutz.dev
+  name: fileservers.fileserver.scclabs.dev
 spec:
-  group: fileserver.wutz.dev
+  group: fileserver.scclabs.dev
   names:
     categories:
-    - forgeai
+    - fileserver
     kind: FileServer
     listKind: FileServerList
     plural: fileservers
@@ -33,7 +33,7 @@ spec:
       openAPIV3Schema:
         description: |-
           FileServer is an on-demand file transfer service (dufs) for the volumes of
-          a project. Clients wake it by updating the fileserver.wutz.dev/last-active
+          a project. Clients wake it by updating the fileserver.scclabs.dev/last-active
           annotation; it scales to zero after idleTimeout.
         properties:
           apiVersion:
@@ -109,7 +109,7 @@ spec:
               volumes:
                 description: |-
                   volumes lists the PVCs to serve. Empty serves every ReadWriteMany volume
-                  of the namespace that does not carry the fileserver.wutz.dev/ignore label.
+                  of the namespace that does not carry the fileserver.scclabs.dev/ignore label.
                 items:
                   type: string
                 type: array

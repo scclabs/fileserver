@@ -17,25 +17,24 @@ limitations under the License.
 package v1alpha1
 
 // The names and keys below are a contract with the clients that create and
-// wake file servers, and with the volumes they serve. They are kept from the
-// forgeai platform, so existing file servers and clients keep working.
+// wake file servers, and with the volumes they serve.
 const (
 	// DefaultName is the name of the file server a client creates in a namespace.
 	DefaultName = "default"
 	// SecretName is the Secret that holds the basic auth username and password
 	// of a file server. The operator creates it in the file server's namespace.
-	SecretName = "forgeai-fileserver"
+	SecretName = "fileserver-credentials"
 	// AnnotationLastActive is a client heartbeat on a FileServer (RFC3339).
 	// The file server runs while the heartbeat is recent.
-	AnnotationLastActive = "fileserver.wutz.dev/last-active"
+	AnnotationLastActive = "fileserver.scclabs.dev/last-active"
 	// LabelIgnore marks a PersistentVolumeClaim that file servers must not serve,
 	// with the value "true". Clients set it on volumes they trash; the operator
 	// does not serve them.
-	LabelIgnore = "fileserver.wutz.dev/ignore"
+	LabelIgnore = "fileserver.scclabs.dev/ignore"
 	// AnnotationReadOnly marks a PersistentVolumeClaim (with value "true") so
 	// file servers mount and serve it read-only.
-	AnnotationReadOnly = "fileserver.wutz.dev/read-only"
+	AnnotationReadOnly = "fileserver.scclabs.dev/read-only"
 	// AnnotationSubPath restricts serving a PersistentVolumeClaim to a relative
 	// sub-directory inside the claim.
-	AnnotationSubPath = "fileserver.wutz.dev/subpath"
+	AnnotationSubPath = "fileserver.scclabs.dev/subpath"
 )

@@ -43,9 +43,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	v1 "github.com/wutz/fileserver/api/v1alpha1"
-	"github.com/wutz/fileserver/internal/config"
-	"github.com/wutz/fileserver/internal/controller"
+	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+	"github.com/scclabs/fileserver/internal/config"
+	"github.com/scclabs/fileserver/internal/controller"
 )
 
 var (
@@ -119,7 +119,7 @@ func main() {
 	// config ConfigMap of the operator namespace. Pods and PVCs are cached in
 	// full because the volume ignore labels and instance activity need all of them.
 	managed := cache.ByObject{Label: labels.SelectorFromSet(labels.Set{
-		"app.kubernetes.io/managed-by": "forgeai",
+		"app.kubernetes.io/managed-by": "fileserver",
 	})}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
@@ -139,7 +139,7 @@ func main() {
 		Metrics:                metricsServerOptions,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "fileserver.wutz.dev",
+		LeaderElectionID:       "fileserver.scclabs.dev",
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")

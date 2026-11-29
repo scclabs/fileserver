@@ -45,6 +45,8 @@ config:
     # Optional TLS Secret in each file server namespace; empty uses the
     # ingress controller's default certificate.
     tlsSecret: ""
+    # Extra annotations merged onto generated FileServer Ingresses.
+    annotations: {}
   fileServer:
     # The dufs image that serves the volumes.
     image: docker.io/sigoden/dufs:v0.46.0

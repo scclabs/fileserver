@@ -32,4 +32,10 @@ const (
 	// with the value "true". Clients set it on volumes they trash; the operator
 	// does not serve them.
 	LabelIgnore = "fileserver.wutz.dev/ignore"
+	// AnnotationReadOnly marks a PersistentVolumeClaim (with value "true") so
+	// file servers mount and serve it read-only.
+	AnnotationReadOnly = "fileserver.wutz.dev/read-only"
+	// AnnotationSubPath restricts serving a PersistentVolumeClaim to a relative
+	// sub-directory inside the claim.
+	AnnotationSubPath = "fileserver.wutz.dev/subpath"
 )

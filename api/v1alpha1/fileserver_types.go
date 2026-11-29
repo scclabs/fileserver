@@ -21,12 +21,55 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+// FileServerAuthMode controls how the dufs file server authenticates requests.
+// +kubebuilder:validation:Enum=Basic;External
+type FileServerAuthMode string
+
+const (
+	// AuthModeBasic configures dufs with generated basic-auth credentials stored in a Secret.
+	AuthModeBasic FileServerAuthMode = "Basic"
+	// AuthModeExternal leaves HTTP auth to an external gateway/ingress proxy while keeping
+	// path-level read-only and read-write rules enforced in dufs.
+	AuthModeExternal FileServerAuthMode = "External"
+)
+
+// FileServerVolumeMount declares a named mount backed by a PVC and optional subPath.
+type FileServerVolumeMount struct {
+	// name is the path segment under the file server root (/<name>) and volume mount name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	Name string `json:"name"`
+	// claimName is the PersistentVolumeClaim to mount in the same namespace.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	ClaimName string `json:"claimName"`
+	// subPath mounts a relative subdirectory inside the PVC instead of its root.
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+	// readOnly serves this mount without write/upload/delete permissions.
+	// +optional
+	ReadOnly bool `json:"readOnly,omitempty"`
+}
+
 // FileServerSpec defines the desired state of FileServer.
 type FileServerSpec struct {
 	// volumes lists the PVCs to serve. Empty serves every ReadWriteMany volume
 	// of the namespace that does not carry the fileserver.wutz.dev/ignore label.
 	// +optional
 	Volumes []string `json:"volumes,omitempty"`
+	// volumeMounts explicitly names mounted PVCs with optional subPath and readOnly
+	// controls. Can be combined with or used instead of volumes.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	VolumeMounts []FileServerVolumeMount `json:"volumeMounts,omitempty"`
+	// authMode selects Basic (default generated Secret) or External (proxy-authenticated)
+	// mode for dufs.
+	// +optional
+	// +kubebuilder:default=Basic
+	AuthMode FileServerAuthMode `json:"authMode,omitempty"`
 	// idleTimeout stops the server after no activity for this long. Defaults
 	// to the platform setting.
 	// +optional

@@ -1,14 +1,16 @@
 apiVersion: v2
 name: fileserver
-description: Kubernetes operator that serves the volumes of a project with dufs, on demand
+description: Kubernetes 按需文件服务算子，基于 dufs 将项目共享存储卷暴露为 HTTPS/WebDAV 服务并支持空闲缩容至 0
 home: https://github.com/scclabs/fileserver
 sources:
   - https://github.com/scclabs/fileserver
 type: application
-version: 0.3.0
-appVersion: "0.3.0"
+version: 0.4.0
+appVersion: "0.4.0"
 keywords:
   - kubernetes
   - operator
   - file-server
   - dufs
+annotations:
+  org.opencontainers.image.source: https://github.com/scclabs/fileserver

@@ -13,7 +13,7 @@
 
 ```bash
 helm install fileserver oci://ghcr.io/scclabs/charts/fileserver \
-  --version 0.4.0 \
+  --version 0.5.0 \
   --namespace fileserver-system --create-namespace \
   --set config.ingress.domain=files.example.com
 ```

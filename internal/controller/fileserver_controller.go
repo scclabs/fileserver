@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	klabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -141,6 +142,10 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	mounts, err := r.resolveMounts(ctx, fs)
 	if spe, ok := errors.AsType[*invalidSubPathError](err); ok {
 		r.recordInvalidSubPath(fs, orig, spe.Error(), log)
+		return ctrl.Result{}, r.Status().Patch(ctx, fs, client.MergeFrom(orig))
+	}
+	if selErr, ok := errors.AsType[*invalidVolumeSelectorError](err); ok {
+		recordFailed(fs, orig, "InvalidVolumeSelector", selErr.Error(), log)
 		return ctrl.Result{}, r.Status().Patch(ctx, fs, client.MergeFrom(orig))
 	}
 	if err != nil {
@@ -295,6 +300,16 @@ func (e *invalidSubPathError) Error() string {
 	return fmt.Sprintf("mount %s has invalid subPath: %s", e.mount, e.err)
 }
 
+// invalidVolumeSelectorError reports a spec.volumeSelector that cannot be
+// compiled into a label selector.
+type invalidVolumeSelectorError struct {
+	err error
+}
+
+func (e *invalidVolumeSelectorError) Error() string {
+	return "spec.volumeSelector is invalid: " + e.err.Error()
+}
+
 func cleanSubPath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -316,11 +331,17 @@ func cleanSubPath(raw string) (string, error) {
 }
 
 func (r *FileServerReconciler) recordInvalidSubPath(fs, orig *v1.FileServer, msg string, log logr.Logger) {
+	recordFailed(fs, orig, "InvalidSubPath", msg, log)
+}
+
+// recordFailed marks the file server Failed with a typed condition so clients
+// see the configuration problem instead of an endless reconcile retry.
+func recordFailed(fs, orig *v1.FileServer, reason, msg string, log logr.Logger) {
 	fs.Status.URL = ""
 	fs.Status.Phase = v1.FileServerFailed
 	meta.SetStatusCondition(&fs.Status.Conditions, metav1.Condition{
 		Type: "Ready", Status: metav1.ConditionFalse,
-		Reason: "InvalidSubPath", Message: msg, ObservedGeneration: fs.Generation,
+		Reason: reason, Message: msg, ObservedGeneration: fs.Generation,
 	})
 	if fs.Status.Phase != orig.Status.Phase {
 		log.Info("FileServer changed phase", "phase", fs.Status.Phase)
@@ -387,8 +408,18 @@ func (r *FileServerReconciler) resolveMounts(ctx context.Context, fs *v1.FileSer
 			out = append(out, m)
 		}
 	} else if len(fs.Spec.VolumeMounts) == 0 {
+		selector, err := automaticVolumeSelector(fs)
+		if err != nil {
+			return nil, err
+		}
 		for _, pvc := range pvcs {
 			if !slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany) {
+				continue
+			}
+			if pvc.Labels[v1.LabelExposeFileServer] == "false" {
+				continue
+			}
+			if selector != nil && !selector.Matches(klabels.Set(pvc.Labels)) {
 				continue
 			}
 			m, err := mountFromPVC(pvc.Name, pvc, "", false)
@@ -400,6 +431,20 @@ func (r *FileServerReconciler) resolveMounts(ctx context.Context, fs *v1.FileSer
 	}
 	slices.SortFunc(out, func(a, b resolvedMount) int { return cmp.Compare(a.Name, b.Name) })
 	return out, nil
+}
+
+// automaticVolumeSelector compiles spec.volumeSelector once for discovery.
+// A nil selector means "match every eligible claim"; an invalid selector is a
+// configuration error the reconciler reports as InvalidVolumeSelector.
+func automaticVolumeSelector(fs *v1.FileServer) (klabels.Selector, error) {
+	if fs.Spec.VolumeSelector == nil {
+		return nil, nil
+	}
+	selector, err := metav1.LabelSelectorAsSelector(fs.Spec.VolumeSelector)
+	if err != nil {
+		return nil, &invalidVolumeSelectorError{err: err}
+	}
+	return selector, nil
 }
 
 func (r *FileServerReconciler) ensureSecret(ctx context.Context, fs *v1.FileServer) (*corev1.Secret, error) {

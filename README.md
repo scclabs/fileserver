@@ -2,10 +2,10 @@
 
 面向 Kubernetes 命名空间的按需 HTTPS / WebDAV 文件服务算子，底层基于 [dufs](https://github.com/sigoden/dufs) 运行。单个 `FileServer` 在使用期间拉起一台 `dufs` Pod 提供文件读写访问，并在超过空闲阈值无活动后自动缩容至 `0`，避免长期占用计算资源。
 
-- 自动将命名空间内的全部 `ReadWriteMany` PersistentVolumeClaim（或 `spec.volumes` 指定的子集）挂载至 `/<claim-name>` 路径，提供基于 Basic Auth 认证的读写浏览、上传与 WebDAV 访问。
+- 自动将命名空间内的全部 `ReadWriteMany` PersistentVolumeClaim（可用 `spec.volumeSelector` 按标签收窄，或用 `spec.volumes` 指定精确子集）挂载至 `/<claim-name>` 路径，提供基于 Basic Auth 认证的读写浏览、上传与 WebDAV 访问。
 - 依据 `idleTimeout` 自动缩容至 `0`：活跃判定同时来自客户端心跳（`fileserver.scclabs.dev/last-active` 注解）以及 `dufs` 访问日志中的真实请求。
 - 通过 `Ingress` 将服务暴露在 `https://<prefix><namespace>.<domain>`，支持大文件流式上传。
-- 自动跳过带 `fileserver.scclabs.dev/ignore=true` 标签的 PVC（例如已移入回收站的存储卷）。
+- 自动跳过带 `fileserver.scclabs.dev/ignore=true` 标签的 PVC（例如已移入回收站的存储卷），以及带 `kubeport.scclabs.dev/expose-fileserver=false` 标签的 PVC（保留给 kubeport 等上层平台显式关闭自动暴露）。
 
 ## 安装部署
 
@@ -55,11 +55,14 @@ metadata:
 spec:
   # 可选：仅挂载指定的 PVC；留空则挂载命名空间内全部可用 RWX 卷
   volumes: []
+  # 可选：仅在自动发现（volumes 与 volumeMounts 均留空）时生效，
+  # 按标签收窄自动挂载的 RWX 卷；留空表示匹配全部合规卷
+  volumeSelector: {}
   # 可选：覆盖全局默认的 config.fileServer.idleTimeout
   idleTimeout: 30m
 ```
 
-`status` 会上报当前阶段（`Idle`、`Starting`、`Ready` 或 `Failed`）、对外访问 `url`、Basic Auth 凭据 `secret` 名称、已挂载的 `volumes` 列表、`lastActiveTime` 以及解释失败原因的 `Ready` Condition。
+`status` 会上报当前阶段（`Idle`、`Starting`、`Ready` 或 `Failed`）、对外访问 `url`、Basic Auth 凭据 `secret` 名称、已挂载的 `volumes` 列表、`lastActiveTime` 以及解释失败原因的 `Ready` Condition。`spec.volumeSelector` 无法编译时阶段为 `Failed`，Condition 原因为 `InvalidVolumeSelector`。
 
 控制器会在目标命名空间创建名为 `fileserver-files-<name>` 的 `Deployment`、`Service` 与 `Ingress`，以及保存随机密码的 `Secret/fileserver-credentials`（用户名为 `fileserver`），全部由 `FileServer` 设置 OwnerReference 级联管理。
 

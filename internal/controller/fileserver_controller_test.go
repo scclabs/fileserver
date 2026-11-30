@@ -317,3 +317,101 @@ var _ = Describe("FileServer", Ordered, func() {
 		}, specTimeout, specInterval).Should(Succeed())
 	})
 })
+
+var _ = Describe("FileServer volume discovery", func() {
+	const (
+		ns         = "select-demo"
+		name       = v1.DefaultName
+		deployment = "fileserver-files-" + name
+	)
+
+	createClaim := func(claim string, lbls map[string]string) {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: claim, Namespace: ns, Labels: lbls},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+				Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceStorage: resource.MustParse("1Gi"),
+				}},
+			},
+		}
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, pvc))).To(Succeed())
+	}
+	servedVolumes := func() string {
+		dep := &appsv1.Deployment{}
+		if k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: deployment}, dep) != nil {
+			return ""
+		}
+		return dep.Spec.Template.Annotations[annotationServedVolumes]
+	}
+	updateSpec := func(mutate func(*v1.FileServer)) {
+		Eventually(func(g Gomega) {
+			fs := &v1.FileServer{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, fs)).To(Succeed())
+			mutate(fs)
+			g.Expect(k8sClient.Update(ctx, fs)).To(Succeed())
+		}, specTimeout, specInterval).Should(Succeed())
+	}
+
+	BeforeEach(func() {
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: ns},
+		}))).To(Succeed())
+		createClaim("train-data", map[string]string{"team": "train"})
+		createClaim("infer-data", map[string]string{"team": "infer"})
+		createClaim("private-data", map[string]string{
+			"team": "train", v1.LabelExposeFileServer: "false",
+		})
+		createClaim("unlabeled", nil)
+
+		fs := &v1.FileServer{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec: v1.FileServerSpec{
+				VolumeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "train"}},
+			},
+		}
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, fs))).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, fs))).To(Succeed())
+		})
+	})
+
+	It("narrows automatic discovery with spec.volumeSelector and honors the opt-out label", func() {
+		Eventually(servedVolumes, specTimeout, specInterval).Should(Equal("train-data"))
+
+		updateSpec(func(fs *v1.FileServer) {
+			fs.Spec.VolumeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"team": "infer"}}
+		})
+		Eventually(servedVolumes, specTimeout, specInterval).Should(Equal("infer-data"))
+
+		// Without a selector every eligible claim is served, except opted-out ones.
+		updateSpec(func(fs *v1.FileServer) { fs.Spec.VolumeSelector = nil })
+		Eventually(servedVolumes, specTimeout, specInterval).Should(Equal("infer-data,train-data,unlabeled"))
+
+		// An explicit volumes list still serves an opted-out claim.
+		updateSpec(func(fs *v1.FileServer) { fs.Spec.Volumes = []string{"private-data"} })
+		Eventually(servedVolumes, specTimeout, specInterval).Should(Equal("private-data"))
+	})
+
+	It("reports InvalidVolumeSelector for an uncompilable selector", func() {
+		badName := "bad-selector"
+		badFS := &v1.FileServer{
+			ObjectMeta: metav1.ObjectMeta{Name: badName, Namespace: ns},
+			Spec: v1.FileServerSpec{VolumeSelector: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "team", Operator: "Bogus"},
+				},
+			}},
+		}
+		Expect(k8sClient.Create(ctx, badFS)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, badFS))).To(Succeed())
+		})
+
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: badName}, badFS)).To(Succeed())
+			g.Expect(badFS.Status.Phase).To(Equal(v1.FileServerFailed))
+			g.Expect(badFS.Status.Conditions).To(ContainElement(HaveField("Reason", "InvalidVolumeSelector")))
+		}, specTimeout, specInterval).Should(Succeed())
+	})
+})

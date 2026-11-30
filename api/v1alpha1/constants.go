@@ -27,6 +27,10 @@ const (
 	// AnnotationLastActive is a client heartbeat on a FileServer (RFC3339).
 	// The file server runs while the heartbeat is recent.
 	AnnotationLastActive = "fileserver.scclabs.dev/last-active"
+	// LabelExposeFileServer is the shared exposure contract owned by kubeport.
+	// The value "false" keeps an otherwise eligible ReadWriteMany claim out of
+	// automatic discovery; explicit volumes lists may still serve it.
+	LabelExposeFileServer = "kubeport.scclabs.dev/expose-fileserver"
 	// LabelIgnore marks a PersistentVolumeClaim that file servers must not serve,
 	// with the value "true". Clients set it on volumes they trash; the operator
 	// does not serve them.

@@ -97,6 +97,11 @@ func (in *FileServerSpec) DeepCopyInto(out *FileServerSpec) {
 		*out = make([]FileServerVolumeMount, len(*in))
 		copy(*out, *in)
 	}
+	if in.VolumeSelector != nil {
+		in, out := &in.VolumeSelector, &out.VolumeSelector
+		*out = new(v1.LabelSelector)
+		(*in).DeepCopyInto(*out)
+	}
 	if in.IdleTimeout != nil {
 		in, out := &in.IdleTimeout, &out.IdleTimeout
 		*out = new(v1.Duration)

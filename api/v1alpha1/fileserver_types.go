@@ -65,6 +65,12 @@ type FileServerSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	VolumeMounts []FileServerVolumeMount `json:"volumeMounts,omitempty"`
+	// volumeSelector narrows automatic discovery to ReadWriteMany PVCs whose
+	// labels match. It has no effect when volumes or volumeMounts are set,
+	// because those are explicit lists. An empty selector keeps the default:
+	// every live ReadWriteMany PVC except ignored and opt-out claims.
+	// +optional
+	VolumeSelector *metav1.LabelSelector `json:"volumeSelector,omitempty"`
 	// authMode selects Basic (default generated Secret) or External (proxy-authenticated)
 	// mode for dufs.
 	// +optional

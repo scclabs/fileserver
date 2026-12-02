@@ -4,8 +4,9 @@
 
 - 自动将命名空间内的全部 `ReadWriteMany` PersistentVolumeClaim（可用 `spec.volumeSelector` 按标签收窄，或用 `spec.volumes` 指定精确子集）挂载至 `/<claim-name>` 路径，提供基于 Basic Auth 认证的读写浏览、上传与 WebDAV 访问。
 - 依据 `idleTimeout` 自动缩容至 `0`：活跃判定同时来自客户端心跳（`fileserver.scclabs.dev/last-active` 注解）以及 `dufs` 访问日志中的真实请求。
-- 通过 `Ingress` 将服务暴露在 `https://<prefix><namespace>.<domain>`，支持大文件流式上传。
-- 自动跳过带 `fileserver.scclabs.dev/ignore=true` 标签的 PVC（例如已移入回收站的存储卷），以及带 `kubeport.scclabs.dev/expose-fileserver=false` 标签的 PVC（保留给 kubeport 等上层平台显式关闭自动暴露）。
+- 通过 Gateway API `HTTPRoute` 挂到共享 `Gateway` 上，暴露在 `https://<prefix><namespace>.<domain>`；路由关闭请求超时，支持大文件流式上传。
+- 命名空间带 `fileserver.scclabs.dev/enabled=true` 标签时，为每个可服务的 RWX PVC 自动创建独立的 `FileServer/pvc-<claim>`（初始 0 副本，OwnerReference 指向 PVC），使同一命名空间的不同成员可独立唤醒、独立凭据。
+- 始终跳过 [voltrash](https://github.com/scclabs/voltrash) 回收站中的 PVC（`voltrash.scclabs.dev/trash=true`），即使显式列出也不挂载；自动发现还跳过带 `kubeport.scclabs.dev/expose-fileserver=false` 标签的 PVC。
 
 ## 安装部署
 
@@ -15,10 +16,11 @@
 helm install fileserver oci://ghcr.io/scclabs/charts/fileserver \
   --version 0.5.0 \
   --namespace fileserver-system --create-namespace \
-  --set config.ingress.domain=files.example.com
+  --set config.gateway.name=files --set config.gateway.namespace=gateway-system \
+  --set config.gateway.domain=files.example.com
 ```
 
-请将 `config.ingress.domain` 设置为指向 Ingress Controller 的泛域名后缀（例如 `*.files.example.com`）。若留空，算子仍可正常启动，但不会发布任何文件服务并将对应 `FileServer` 的 `phase` 标记为 `Failed`。
+集群需已安装 Gateway API CRD（`gateway.networking.k8s.io/v1`，standard 通道）及其实现。`config.gateway` 指向的 `Gateway` 需要为 `*.<domain>` 终结 TLS，并允许文件服务所在命名空间的路由挂载（`allowedRoutes.namespaces.from: All` 或按标签选择）。`name` 或 `domain` 留空时，算子仍可正常启动，但不会发布任何文件服务并将对应 `FileServer` 的 `phase` 标记为 `Failed`。
 
 ## 配置说明
 
@@ -26,13 +28,16 @@ Chart 会将 `config` 渲染为 ConfigMap，算子启动时读取并在配置变
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `config.ingress.className` | `nginx` | FileServer Ingress 使用的 IngressClass，留空则使用集群默认 |
-| `config.ingress.domain` | `""` | 泛域名后缀（如 `files.example.com`），留空则不对外发布 |
-| `config.ingress.port` | `443` | 对外暴露的 HTTPS 端口（443 在生成的 URL 中默认省略） |
-| `config.ingress.tlsSecret` | `""` | 可选 TLS Secret 名称（复制到目标命名空间），留空则使用 Ingress 默认证书 |
+| `config.gateway.name` | `""` | 文件服务 HTTPRoute 挂载的 Gateway 名称，留空则不对外发布 |
+| `config.gateway.namespace` | `""` | Gateway 所在命名空间，留空则为各 FileServer 所在命名空间 |
+| `config.gateway.sectionName` | `""` | 可选，指定挂载的 Gateway Listener |
+| `config.gateway.domain` | `""` | 泛域名后缀（如 `files.example.com`），留空则不对外发布 |
+| `config.gateway.port` | `443` | 对外暴露的 HTTPS 端口（443 在生成的 URL 中默认省略） |
+| `config.gateway.labels` / `annotations` | `{}` | 合并到生成的 HTTPRoute 上，例如用于匹配外部鉴权策略 |
 | `config.fileServer.image` | `docker.io/sigoden/dufs:v0.46.0` | `dufs` 容器镜像 |
 | `config.fileServer.idleTimeout` | `30m` | `FileServer` 未单独覆盖时的默认空闲缩容超时时间 |
 | `config.fileServer.hostPrefix` | `files-` | 文件服务子域名前缀 |
+| `config.fileServer.defaultAuthMode` | `Basic` | 自动创建的按 PVC `FileServer` 使用的 `authMode`（`Basic` / `External`） |
 | `image.repository` / `image.tag` | `ghcr.io/scclabs/fileserver` / Chart `appVersion` | 控制器镜像与版本 |
 | `replicas` | `1` | 控制器副本数；多副本运行请配合启用 `leaderElection: true` |
 | `leaderElection` | `false` | 是否开启 Leader 选举 |
@@ -55,20 +60,42 @@ metadata:
 spec:
   # 可选：仅挂载指定的 PVC；留空则挂载命名空间内全部可用 RWX 卷
   volumes: []
+  # 可选：精确挂载，可设置挂载名、subPath 与只读
+  volumeMounts: []
+  #  - {name: inputs, claimName: shared, subPath: datasets, readOnly: true}
   # 可选：仅在自动发现（volumes 与 volumeMounts 均留空）时生效，
   # 按标签收窄自动挂载的 RWX 卷；留空表示匹配全部合规卷
   volumeSelector: {}
+  # 可选：Basic（默认，生成随机密码）或 External（由网关负责鉴权，dufs 仅执行 ro/rw 路径规则）
+  authMode: Basic
   # 可选：覆盖全局默认的 config.fileServer.idleTimeout
   idleTimeout: 30m
 ```
 
-`status` 会上报当前阶段（`Idle`、`Starting`、`Ready` 或 `Failed`）、对外访问 `url`、Basic Auth 凭据 `secret` 名称、已挂载的 `volumes` 列表、`lastActiveTime` 以及解释失败原因的 `Ready` Condition。`spec.volumeSelector` 无法编译时阶段为 `Failed`，Condition 原因为 `InvalidVolumeSelector`。
+PVC 可通过注解设置默认挂载方式：`fileserver.scclabs.dev/read-only: "true"` 只读挂载，`fileserver.scclabs.dev/subpath: <相对路径>` 仅暴露子目录。
 
-控制器会在目标命名空间创建名为 `fileserver-files-<name>` 的 `Deployment`、`Service` 与 `Ingress`，以及保存随机密码的 `Secret/fileserver-credentials`（用户名为 `fileserver`），全部由 `FileServer` 设置 OwnerReference 级联管理。
+`status` 会上报当前阶段（`Idle`、`Starting`、`Ready` 或 `Failed`）、对外访问 `url`、Basic Auth 凭据 `secret` 名称、已挂载的 `volumes` 列表、`lastActiveTime` 以及解释失败原因的 `Ready` Condition。`spec.volumeSelector` 无法编译或 `subPath` 非法时阶段为 `Failed`（Condition 原因分别为 `InvalidVolumeSelector`、`InvalidSubPath`），正在运行的文件服务会被缩容至 0。
+
+控制器会在目标命名空间创建名为 `fileserver-files-<name>` 的 `Deployment`、`Service` 与 `HTTPRoute`（超过 63 字符时截断并追加哈希），以及保存随机密码的 Basic Auth `Secret`（用户名为 `fileserver`）：`default` 实例使用 `fileserver-credentials`，其余实例各自使用 `fileserver-credentials-<name>`。全部由所属 `FileServer` 设置 OwnerReference 级联管理，Secret 被误删后自动重建。
+
+非 `default` 实例的访问地址为 `https://<prefix><name>-<namespace>.<domain>`。
+
+### 按 PVC 自动创建
+
+给命名空间打上 `fileserver.scclabs.dev/enabled=true` 标签后，算子为其中每个可服务的 PVC（RWX、未删除、不在回收站、未设置 `expose-fileserver=false`）维护一个 `FileServer/pvc-<claim>`：
+
+- 仅托管 `ownerReferences`、`spec.volumes: [<claim>]` 与 `spec.authMode`（取 `config.fileServer.defaultAuthMode`），不会覆盖客户端写入的 `last-active` 心跳等注解。
+- 无心跳时保持 0 副本；客户端对该实例写 `fileserver.scclabs.dev/last-active` 注解即可唤醒。
+- PVC 被删除、移入回收站、打上 `expose-fileserver=false`，或命名空间移除标签时，自动删除对应实例。
+- 若同名 `FileServer` 并非由该 PVC 拥有（例如用户手动创建），算子不会改动它。
 
 ## 兼容性说明
 
 - 自 `0.2.0` 起 API Group 变更为 `fileserver.scclabs.dev`。
+- 自 `0.6.0` 起：
+  - 对外暴露改用 Gateway API `HTTPRoute`，移除 `Ingress` 支持；配置项 `config.ingress.*` 改为 `config.gateway.*`，升级后需手动删除遗留的 `fileserver-files-*` Ingress。
+  - 回收站忽略标签改为 voltrash 的 `voltrash.scclabs.dev/trash=true`，不再识别 `fileserver.scclabs.dev/ignore`。
+  - 非 `default` 实例改用各自的 `fileserver-credentials-<name>` Secret，密码会重新生成。
 - 自 `0.3.0` 起项目统一命名为 `fileserver`（包括 Chart、镜像、Go Module 与默认命名空间 `fileserver-system`），忽略卷标签统一为 `fileserver.scclabs.dev/ignore=true`（替代旧版 `fileserver.scclabs.dev/trash`）。
 
 ## 开发与校验

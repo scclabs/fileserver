@@ -37,6 +37,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
@@ -48,7 +49,7 @@ import (
 const configNamespace = "fileserver-system"
 
 const testConfig = `
-ingress: {className: nginx, domain: example.com, port: 7443}
+gateway: {name: files, namespace: gateway-system, domain: example.com, port: 7443}
 fileServer: {idleTimeout: 30m}
 `
 
@@ -87,10 +88,14 @@ var _ = BeforeSuite(func() {
 	var err error
 	err = v1.AddToScheme(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
+	Expect(gwv1.Install(scheme.Scheme)).To(Succeed())
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "config", "crd", "bases"),
+			filepath.Join("..", "..", "config", "crd", "gateway-api"),
+		},
 		ErrorIfCRDPathMissing: true,
 	}
 
@@ -121,6 +126,9 @@ var _ = BeforeSuite(func() {
 	loader := &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
 	Expect((&FileServerReconciler{
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Config: loader, Activity: activity.get,
+	}).SetupWithManager(mgr)).To(Succeed())
+	Expect((&VolumeReconciler{
+		Client: mgr.GetClient(), Config: &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace},
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {

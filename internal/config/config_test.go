@@ -18,23 +18,42 @@ package config
 
 import "testing"
 
-func TestParseIngressAnnotations(t *testing.T) {
+func TestParseGateway(t *testing.T) {
 	raw := []byte(`
-ingress:
-  className: nginx
+gateway:
+  name: files
+  namespace: gateway-system
   domain: files.example.com
   annotations:
-    nginx.ingress.kubernetes.io/auth-url: https://auth.example.com
-    nginx.ingress.kubernetes.io/auth-signin: https://auth.example.com/login
+    example.com/policy: auth
 `)
 	cfg, err := Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
-	if cfg.Ingress.Annotations["nginx.ingress.kubernetes.io/auth-url"] != "https://auth.example.com" {
-		t.Fatalf("got annotations = %+v", cfg.Ingress.Annotations)
+	if !cfg.Gateway.Published() || cfg.Gateway.Annotations["example.com/policy"] != "auth" {
+		t.Fatalf("got gateway = %+v", cfg.Gateway)
 	}
-	if cfg.Ingress.Port != 443 || cfg.FileServer.HostPrefix != "files-" {
+	if cfg.Gateway.Port != 443 || cfg.FileServer.HostPrefix != "files-" || cfg.FileServer.DefaultAuthMode != "Basic" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if got := cfg.Gateway.URL("files-a"); got != "https://files-a.files.example.com" {
+		t.Fatalf("URL() = %q", got)
+	}
+}
+
+func TestParseRejectsUnknownAuthMode(t *testing.T) {
+	if _, err := Parse([]byte("fileServer: {defaultAuthMode: Digest}")); err == nil {
+		t.Fatal("Parse() accepted an unknown defaultAuthMode")
+	}
+}
+
+func TestUnpublishedWithoutGatewayName(t *testing.T) {
+	cfg, err := Parse([]byte("gateway: {domain: files.example.com}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Gateway.Published() {
+		t.Fatal("a config without a Gateway name must not be published")
 	}
 }

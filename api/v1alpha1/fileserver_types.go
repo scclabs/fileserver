@@ -56,7 +56,7 @@ type FileServerVolumeMount struct {
 // FileServerSpec defines the desired state of FileServer.
 type FileServerSpec struct {
 	// volumes lists the PVCs to serve. Empty serves every ReadWriteMany volume
-	// of the namespace that does not carry the fileserver.scclabs.dev/ignore label.
+	// of the namespace that is not in the trash (voltrash.scclabs.dev/trash=true).
 	// +optional
 	Volumes []string `json:"volumes,omitempty"`
 	// volumeMounts explicitly names mounted PVCs with optional subPath and readOnly
@@ -91,7 +91,7 @@ const (
 	FileServerStarting FileServerPhase = "Starting"
 	FileServerReady    FileServerPhase = "Ready"
 	// FileServerFailed means the server cannot be published, because the
-	// platform config has no ingress domain. Waiting does not help.
+	// platform config names no gateway, or its spec is invalid. Waiting does not help.
 	FileServerFailed FileServerPhase = "Failed"
 )
 

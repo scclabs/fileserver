@@ -18,6 +18,7 @@ package controller
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -108,24 +109,65 @@ func TestFileServerSubPathReadOnlyAndExternalAuth(t *testing.T) {
 	}
 }
 
-func TestFileServerIngressMergesConfigAnnotations(t *testing.T) {
+func TestFileServerHTTPRoute(t *testing.T) {
 	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "forge-demo"}}
-	cfg := &config.Config{Ingress: config.Ingress{
-		Domain: "example.com",
-		Annotations: map[string]string{
-			"nginx.ingress.kubernetes.io/auth-url":           "https://auth.example.com/verify",
-			"nginx.ingress.kubernetes.io/proxy-read-timeout": "7200",
-		},
+	cfg := &config.Config{Gateway: config.Gateway{
+		Name: "files", Namespace: "gateway-system", SectionName: "https", Domain: "example.com",
+		Labels:      map[string]string{"policy": "auth", labelManagedBy: "someone-else"},
+		Annotations: map[string]string{"example.com/auth": "external"},
 	}}
-	ing := fileServerIngress(fs, cfg, "fileserver-files-default", "files.example.com", nil)
-	if got := ing.Annotations["nginx.ingress.kubernetes.io/auth-url"]; got != "https://auth.example.com/verify" {
-		t.Errorf("auth-url annotation = %q, want custom annotation", got)
+	labels := map[string]string{labelManagedBy: managedBy}
+	route := fileServerHTTPRoute(fs, cfg, "fileserver-files-default", "files-forge-demo.example.com", labels)
+
+	p := route.Spec.ParentRefs[0]
+	if p.Name != "files" || *p.Namespace != "gateway-system" || *p.SectionName != "https" {
+		t.Errorf("parentRef = %+v", p)
 	}
-	if got := ing.Annotations["nginx.ingress.kubernetes.io/proxy-read-timeout"]; got != "7200" {
-		t.Errorf("proxy-read-timeout = %q, want override 7200", got)
+	if route.Labels["policy"] != "auth" || route.Labels[labelManagedBy] != managedBy {
+		t.Errorf("labels = %v, want config labels without overriding the operator's", route.Labels)
 	}
-	if got := ing.Annotations["nginx.ingress.kubernetes.io/proxy-body-size"]; got != "0" {
-		t.Errorf("proxy-body-size = %q, want default 0", got)
+	if route.Annotations["example.com/auth"] != "external" {
+		t.Errorf("annotations = %v", route.Annotations)
+	}
+	rule := route.Spec.Rules[0]
+	if *rule.Timeouts.Request != "0s" {
+		t.Errorf("request timeout = %v, want disabled for large transfers", *rule.Timeouts.Request)
+	}
+	be := rule.BackendRefs[0]
+	if be.Name != "fileserver-files-default" || *be.Port != fileServerServicePort {
+		t.Errorf("backendRef = %+v", be)
+	}
+}
+
+func TestBoundedNames(t *testing.T) {
+	long := strings.Repeat("a", 80)
+	w := workloadName("pvc-" + long)
+	if len(w) > 63 || !strings.HasPrefix(w, "fileserver-files-pvc-aaa") {
+		t.Errorf("workloadName = %q (%d chars)", w, len(w))
+	}
+	if workloadName("pvc-"+long+"b") == w {
+		t.Error("distinct long names must not collide")
+	}
+	if got := workloadName("default"); got != "fileserver-files-default" {
+		t.Errorf("short names must stay unchanged, got %q", got)
+	}
+	if v := podVolumeName(long); len(v) > 63 {
+		t.Errorf("podVolumeName = %q", v)
+	}
+	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-" + long, Namespace: "team-a"}}
+	if h := hostLabel("files-", fs); len(h) > 63 {
+		t.Errorf("hostLabel = %q (%d chars)", h, len(h))
+	}
+}
+
+func TestSecretNamePerFileServer(t *testing.T) {
+	def := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName}}
+	if got := secretName(def); got != v1.SecretName {
+		t.Errorf("default secret = %q, want the historic %q", got, v1.SecretName)
+	}
+	other := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-data"}}
+	if got := secretName(other); got != v1.SecretName+"-pvc-data" {
+		t.Errorf("secret = %q", got)
 	}
 }
 

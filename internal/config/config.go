@@ -45,37 +45,44 @@ const (
 
 // Config is the operator configuration.
 type Config struct {
-	Ingress    Ingress    `json:"ingress"`
+	Gateway    Gateway    `json:"gateway"`
 	FileServer FileServer `json:"fileServer"`
 }
 
-// Ingress is how the file servers are exposed.
-type Ingress struct {
-	ClassName string `json:"className,omitempty"`
-	// Domain is the wildcard DNS suffix, e.g. dev1.example.com. Empty means
-	// the file servers cannot be published.
+// Gateway is how the file servers are exposed: one Gateway API HTTPRoute per
+// file server, attached to a shared Gateway that terminates TLS.
+type Gateway struct {
+	// Name of the parent Gateway. Empty means the file servers cannot be published.
+	Name string `json:"name,omitempty"`
+	// Namespace of the parent Gateway. Empty means the file server's namespace.
+	Namespace string `json:"namespace,omitempty"`
+	// SectionName optionally pins the routes to one listener of the Gateway.
+	SectionName string `json:"sectionName,omitempty"`
+	// Domain is the wildcard DNS suffix served by the Gateway listener, e.g.
+	// dev1.example.com. Empty means the file servers cannot be published.
 	Domain string `json:"domain,omitempty"`
 	// Port is the external HTTPS port (443 is omitted from URLs).
 	Port int `json:"port,omitempty"`
-	// TLSSecret is an optional certificate Secret in each file server's
-	// namespace; empty uses the ingress controller default certificate.
-	TLSSecret string `json:"tlsSecret,omitempty"`
-	// Annotations merges extra annotations onto each materialized Ingress
-	// (e.g. external-auth headers or proxy overrides).
+	// Labels and Annotations are merged onto each HTTPRoute, e.g. to select
+	// gateway policies such as external authentication.
+	Labels      map[string]string `json:"labels,omitempty"`
 	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
+// Published reports whether the config names a Gateway and a domain.
+func (g Gateway) Published() bool { return g.Name != "" && g.Domain != "" }
+
 // URL returns the external URL of host <sub>.<domain>.
-func (i Ingress) URL(sub string) string {
-	u := "https://" + i.Host(sub)
-	if i.Port != 0 && i.Port != 443 {
-		u += fmt.Sprintf(":%d", i.Port)
+func (g Gateway) URL(sub string) string {
+	u := "https://" + g.Host(sub)
+	if g.Port != 0 && g.Port != 443 {
+		u += fmt.Sprintf(":%d", g.Port)
 	}
 	return u
 }
 
 // Host returns <sub>.<domain>.
-func (i Ingress) Host(sub string) string { return sub + "." + i.Domain }
+func (g Gateway) Host(sub string) string { return sub + "." + g.Domain }
 
 // FileServer configures the on-demand file transfer service.
 type FileServer struct {
@@ -83,8 +90,11 @@ type FileServer struct {
 	Image string `json:"image,omitempty"`
 	// IdleTimeout stops a file server after no activity for this long.
 	IdleTimeout metav1.Duration `json:"idleTimeout,omitzero"`
-	// HostPrefix builds the host <prefix><namespace>.<ingress domain>.
+	// HostPrefix builds the host <prefix><namespace>.<gateway domain>.
 	HostPrefix string `json:"hostPrefix,omitempty"`
+	// DefaultAuthMode is the authMode (Basic or External) of the per-claim
+	// file servers the operator creates. Defaults to Basic.
+	DefaultAuthMode string `json:"defaultAuthMode,omitempty"`
 }
 
 // Parse decodes the YAML document and fills in the defaults.
@@ -93,8 +103,15 @@ func Parse(data []byte) (*Config, error) {
 	if err := yaml.Unmarshal(data, c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if c.Ingress.Port == 0 {
-		c.Ingress.Port = 443
+	if c.Gateway.Port == 0 {
+		c.Gateway.Port = 443
+	}
+	switch c.FileServer.DefaultAuthMode {
+	case "":
+		c.FileServer.DefaultAuthMode = "Basic"
+	case "Basic", "External":
+	default:
+		return nil, fmt.Errorf("parse config: fileServer.defaultAuthMode %q must be Basic or External", c.FileServer.DefaultAuthMode)
 	}
 	if c.FileServer.Image == "" {
 		c.FileServer.Image = DefaultImage

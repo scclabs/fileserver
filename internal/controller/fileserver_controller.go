@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -33,7 +34,6 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -49,6 +49,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
@@ -57,7 +58,9 @@ import (
 const (
 	fileServerPort     = 5000
 	fileServerPortName = "http"
-	fileServerUser     = "fileserver"
+	// fileServerServicePort is the port of the file server Service.
+	fileServerServicePort = 80
+	fileServerUser        = "fileserver"
 	// labelInstance identifies the file server pods and service.
 	labelInstance = "app.kubernetes.io/instance"
 	// labelManagedBy and labelComponent mark the objects of a file server.
@@ -66,6 +69,8 @@ const (
 	labelComponent      = "app.kubernetes.io/component"
 	componentFileServer = "fileserver"
 	kindSecret          = "Secret"
+	// labelTrue is the "true" value of boolean labels and annotations.
+	labelTrue = "true"
 	// annotationServedVolumes on the pod template restarts dufs when volumes change.
 	annotationServedVolumes = "fileserver.scclabs.dev/volumes"
 	// rootVolumeName is the scratch emptyDir at /data; the volumes are mounted under it.
@@ -99,7 +104,7 @@ type FileServerReconciler struct {
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
-// +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
 
 func (r *FileServerReconciler) now() time.Time {
 	if r.Now != nil {
@@ -133,7 +138,7 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 	orig := fs.DeepCopy()
-	name := "fileserver-files-" + fs.Name
+	name := workloadName(fs.Name)
 	idle := cfg.FileServer.IdleTimeout.Duration
 	if fs.Spec.IdleTimeout != nil {
 		idle = fs.Spec.IdleTimeout.Duration
@@ -142,11 +147,11 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	mounts, err := r.resolveMounts(ctx, fs)
 	if spe, ok := errors.AsType[*invalidSubPathError](err); ok {
 		r.recordInvalidSubPath(fs, orig, spe.Error(), log)
-		return ctrl.Result{}, r.Status().Patch(ctx, fs, client.MergeFrom(orig))
+		return ctrl.Result{}, r.failAndStop(ctx, fs, orig, name)
 	}
 	if selErr, ok := errors.AsType[*invalidVolumeSelectorError](err); ok {
 		recordFailed(fs, orig, "InvalidVolumeSelector", selErr.Error(), log)
-		return ctrl.Result{}, r.Status().Patch(ctx, fs, client.MergeFrom(orig))
+		return ctrl.Result{}, r.failAndStop(ctx, fs, orig, name)
 	}
 	if err != nil {
 		return ctrl.Result{}, err
@@ -166,10 +171,7 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	wantUp := !active.IsZero() && now.Sub(active) < idle && len(mounts) > 0
 
-	host := cfg.Ingress.Host(cfg.FileServer.HostPrefix + fs.Namespace)
-	if fs.Name != v1.DefaultName {
-		host = cfg.Ingress.Host(cfg.FileServer.HostPrefix + fs.Name + "-" + fs.Namespace)
-	}
+	sub := hostLabel(cfg.FileServer.HostPrefix, fs)
 	labels := map[string]string{
 		labelManagedBy: managedBy, labelComponent: componentFileServer,
 		labelInstance: name,
@@ -178,14 +180,14 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if wantUp {
 		replicas = 1
 	}
-	// Without an ingress domain the hosts are invalid, so no Ingress is applied.
-	published := cfg.Ingress.Domain != ""
+	// Without a Gateway and a domain the hosts are invalid, so no HTTPRoute is applied.
+	published := cfg.Gateway.Published()
 	objs := []client.Object{
 		fileServerDeployment(fs, cfg, name, labels, mounts, secret, replicas),
 		fileServerService(fs, name, labels),
 	}
 	if published {
-		objs = append(objs, fileServerIngress(fs, cfg, name, host, labels))
+		objs = append(objs, fileServerHTTPRoute(fs, cfg, name, cfg.Gateway.Host(sub), labels))
 	}
 	for _, o := range objs {
 		if err := ctrl.SetControllerReference(fs, o, r.Scheme); err != nil {
@@ -208,7 +210,7 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	fs.Status.Volumes = volNames
 	ready := running && dep.Status.UpdatedReplicas == dep.Status.Replicas && dep.Generation == dep.Status.ObservedGeneration
 	recordPhase(fs, orig, published, wantUp, ready, len(mounts) == 0,
-		cfg.Ingress.URL(strings.TrimSuffix(host, "."+cfg.Ingress.Domain)), log)
+		cfg.Gateway.URL(sub), log)
 	if err := r.Status().Patch(ctx, fs, client.MergeFrom(orig)); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -263,7 +265,7 @@ func recordPhase(fs *v1.FileServer, orig *v1.FileServer, published, wantUp, read
 	msg := ""
 	switch {
 	case !published:
-		msg = "the operator config sets no ingress domain (ingress.domain), so the file server has no address"
+		msg = "the operator config sets no gateway (gateway.name and gateway.domain), so the file server has no address"
 	case noVolumes:
 		msg = "no ReadWriteMany volumes to serve"
 	}
@@ -349,10 +351,19 @@ func recordFailed(fs, orig *v1.FileServer, reason, msg string, log logr.Logger) 
 }
 
 // ignored reports whether a claim carries the ignore label, which keeps it from being served.
-func ignored(pvc *corev1.PersistentVolumeClaim) bool { return pvc.Labels[v1.LabelIgnore] == "true" }
+// trashed reports whether voltrash moved the claim to the trash.
+func trashed(pvc *corev1.PersistentVolumeClaim) bool { return pvc.Labels[v1.LabelTrash] == labelTrue }
+
+// autoServable reports whether automatic discovery may serve the claim: a live
+// ReadWriteMany claim that is neither trashed nor opted out.
+func autoServable(pvc *corev1.PersistentVolumeClaim) bool {
+	return pvc.DeletionTimestamp.IsZero() && !trashed(pvc) &&
+		slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany) &&
+		pvc.Labels[v1.LabelExposeFileServer] != "false"
+}
 
 func mountFromPVC(name string, pvc *corev1.PersistentVolumeClaim, subPath string, readOnly bool) (resolvedMount, error) {
-	ro := readOnly || pvc.Annotations[v1.AnnotationReadOnly] == "true"
+	ro := readOnly || pvc.Annotations[v1.AnnotationReadOnly] == labelTrue
 	spRaw := subPath
 	if spRaw == "" {
 		spRaw = pvc.Annotations[v1.AnnotationSubPath]
@@ -374,7 +385,7 @@ func (r *FileServerReconciler) resolveMounts(ctx context.Context, fs *v1.FileSer
 	pvcs := make(map[string]*corev1.PersistentVolumeClaim, len(list.Items))
 	for i := range list.Items {
 		pvc := &list.Items[i]
-		if ignored(pvc) || !pvc.DeletionTimestamp.IsZero() {
+		if trashed(pvc) || !pvc.DeletionTimestamp.IsZero() {
 			continue
 		}
 		pvcs[pvc.Name] = pvc
@@ -413,10 +424,7 @@ func (r *FileServerReconciler) resolveMounts(ctx context.Context, fs *v1.FileSer
 			return nil, err
 		}
 		for _, pvc := range pvcs {
-			if !slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany) {
-				continue
-			}
-			if pvc.Labels[v1.LabelExposeFileServer] == "false" {
+			if !autoServable(pvc) {
 				continue
 			}
 			if selector != nil && !selector.Matches(klabels.Set(pvc.Labels)) {
@@ -449,7 +457,7 @@ func automaticVolumeSelector(fs *v1.FileServer) (klabels.Selector, error) {
 
 func (r *FileServerReconciler) ensureSecret(ctx context.Context, fs *v1.FileServer) (*corev1.Secret, error) {
 	s := &corev1.Secret{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: v1.SecretName}, s)
+	err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: secretName(fs)}, s)
 	if err == nil && len(s.Data["password"]) > 0 {
 		return s, nil
 	}
@@ -463,7 +471,7 @@ func (r *FileServerReconciler) ensureSecret(ctx context.Context, fs *v1.FileServ
 	s = &corev1.Secret{
 		TypeMeta: metav1.TypeMeta{APIVersion: corev1.SchemeGroupVersion.String(), Kind: kindSecret},
 		ObjectMeta: metav1.ObjectMeta{
-			Name: v1.SecretName, Namespace: fs.Namespace,
+			Name: secretName(fs), Namespace: fs.Namespace,
 			Labels: map[string]string{labelManagedBy: managedBy, labelComponent: componentFileServer},
 		},
 		Type: corev1.SecretTypeBasicAuth,
@@ -506,7 +514,7 @@ func fileServerDeployment(fs *v1.FileServer, cfg *config.Config, name string, la
 	var volMounts []corev1.VolumeMount
 	seenClaims := make(map[string]bool, len(mounts))
 	for _, m := range mounts {
-		volName := "v-" + m.ClaimName
+		volName := podVolumeName(m.ClaimName)
 		if !seenClaims[m.ClaimName] {
 			seenClaims[m.ClaimName] = true
 			podVols = append(podVols, corev1.Volume{Name: volName, VolumeSource: corev1.VolumeSource{
@@ -536,7 +544,7 @@ func fileServerDeployment(fs *v1.FileServer, cfg *config.Config, name string, la
 	if externalAuth {
 		auth = "@" + strings.Join(rules, ",")
 	} else {
-		secretName := v1.SecretName
+		secretName := secretName(fs)
 		if secret != nil {
 			secretName = secret.Name
 		}
@@ -612,43 +620,105 @@ func fileServerService(fs *v1.FileServer, name string, labels map[string]string)
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fs.Namespace, Labels: labels},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{labelInstance: name},
-			Ports:    []corev1.ServicePort{{Name: fileServerPortName, Port: 80, TargetPort: intstr.FromString(fileServerPortName)}},
+			Ports:    []corev1.ServicePort{{Name: fileServerPortName, Port: fileServerServicePort, TargetPort: intstr.FromString(fileServerPortName)}},
 		},
 	}
 }
 
-func fileServerIngress(fs *v1.FileServer, cfg *config.Config, name, host string, labels map[string]string) *networkingv1.Ingress {
-	pt := networkingv1.PathTypePrefix
-	annotations := map[string]string{
-		// Large uploads: no body limit, stream instead of buffering, long timeouts.
-		"nginx.ingress.kubernetes.io/proxy-body-size":         "0",
-		"nginx.ingress.kubernetes.io/proxy-request-buffering": "off",
-		"nginx.ingress.kubernetes.io/proxy-buffering":         "off",
-		"nginx.ingress.kubernetes.io/proxy-read-timeout":      "3600",
-		"nginx.ingress.kubernetes.io/proxy-send-timeout":      "3600",
+// fileServerHTTPRoute routes host on the configured Gateway to the file
+// server Service. The Gateway terminates TLS. Request timeouts are disabled so
+// large uploads and downloads can stream for as long as they take.
+func fileServerHTTPRoute(fs *v1.FileServer, cfg *config.Config, name, host string, labels map[string]string) *gwv1.HTTPRoute {
+	routeLabels := maps.Clone(labels)
+	maps.Copy(routeLabels, cfg.Gateway.Labels)
+	maps.Copy(routeLabels, labels) // the operator labels select its own cache
+	parent := gwv1.ParentReference{Name: gwv1.ObjectName(cfg.Gateway.Name)}
+	if cfg.Gateway.Namespace != "" {
+		parent.Namespace = new(gwv1.Namespace(cfg.Gateway.Namespace))
 	}
-	if len(cfg.Ingress.Annotations) > 0 {
-		maps.Copy(annotations, cfg.Ingress.Annotations)
+	if cfg.Gateway.SectionName != "" {
+		parent.SectionName = new(gwv1.SectionName(cfg.Gateway.SectionName))
 	}
-	ing := &networkingv1.Ingress{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "Ingress"},
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fs.Namespace, Labels: labels, Annotations: annotations},
-		Spec: networkingv1.IngressSpec{
-			TLS: []networkingv1.IngressTLS{{Hosts: []string{host}, SecretName: cfg.Ingress.TLSSecret}},
-			Rules: []networkingv1.IngressRule{{Host: host, IngressRuleValue: networkingv1.IngressRuleValue{
-				HTTP: &networkingv1.HTTPIngressRuleValue{Paths: []networkingv1.HTTPIngressPath{{
-					Path: "/", PathType: &pt,
-					Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{
-						Name: name, Port: networkingv1.ServiceBackendPort{Name: fileServerPortName},
-					}},
+	var annotations map[string]string
+	if len(cfg.Gateway.Annotations) > 0 {
+		annotations = maps.Clone(cfg.Gateway.Annotations)
+	}
+	return &gwv1.HTTPRoute{
+		TypeMeta: metav1.TypeMeta{APIVersion: gwv1.GroupVersion.String(), Kind: "HTTPRoute"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: fs.Namespace, Labels: routeLabels, Annotations: annotations,
+		},
+		Spec: gwv1.HTTPRouteSpec{
+			CommonRouteSpec: gwv1.CommonRouteSpec{ParentRefs: []gwv1.ParentReference{parent}},
+			Hostnames:       []gwv1.Hostname{gwv1.Hostname(host)},
+			Rules: []gwv1.HTTPRouteRule{{
+				Matches: []gwv1.HTTPRouteMatch{{Path: &gwv1.HTTPPathMatch{
+					Type: new(gwv1.PathMatchPathPrefix), Value: new("/"),
 				}}},
-			}}},
+				BackendRefs: []gwv1.HTTPBackendRef{{BackendRef: gwv1.BackendRef{
+					BackendObjectReference: gwv1.BackendObjectReference{
+						Name: gwv1.ObjectName(name), Port: new(gwv1.PortNumber(fileServerServicePort)),
+					},
+				}}},
+				Timeouts: &gwv1.HTTPRouteTimeouts{Request: new(gwv1.Duration("0s"))},
+			}},
 		},
 	}
-	if cfg.Ingress.ClassName != "" {
-		ing.Spec.IngressClassName = &cfg.Ingress.ClassName
+}
+
+// failAndStop records a Failed status and scales a running file server down:
+// it serves an invalid spec otherwise.
+func (r *FileServerReconciler) failAndStop(ctx context.Context, fs, orig *v1.FileServer, name string) error {
+	dep := &appsv1.Deployment{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, dep)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return err
+	case dep.Spec.Replicas == nil || *dep.Spec.Replicas > 0:
+		before := dep.DeepCopy()
+		dep.Spec.Replicas = new(int32(0))
+		if err := r.Patch(ctx, dep, client.MergeFrom(before)); err != nil {
+			return err
+		}
 	}
-	return ing
+	return r.Status().Patch(ctx, fs, client.MergeFrom(orig))
+}
+
+// boundedName returns s, or when it is longer than limit, a prefix of s with
+// an 8 character hash of s appended, so distinct long names stay distinct.
+func boundedName(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	return strings.TrimRight(s[:limit-9], "-.") + "-" + hex.EncodeToString(sum[:])[:8]
+}
+
+// workloadName names the Deployment, Service and HTTPRoute of a file server.
+// It is also a label value and a DNS label, so it is at most 63 characters.
+func workloadName(fsName string) string { return boundedName("fileserver-files-"+fsName, 63) }
+
+// podVolumeName names the pod volume of a claim (a DNS label).
+func podVolumeName(claim string) string { return boundedName("v-"+claim, 63) }
+
+// secretName is the credentials Secret of a file server. The default file
+// server keeps the historic name; every other one gets its own Secret.
+func secretName(fs *v1.FileServer) string {
+	if fs.Name == v1.DefaultName {
+		return v1.SecretName
+	}
+	return boundedName(v1.SecretName+"-"+fs.Name, 253)
+}
+
+// hostLabel is the first DNS label of a file server's host:
+// <prefix><namespace> for the default file server, <prefix><name>-<namespace>
+// otherwise, bounded to 63 characters.
+func hostLabel(prefix string, fs *v1.FileServer) string {
+	if fs.Name == v1.DefaultName {
+		return boundedName(prefix+fs.Namespace, 63)
+	}
+	return boundedName(prefix+fs.Name+"-"+fs.Namespace, 63)
 }
 
 func (r *FileServerReconciler) podActivity(ctx context.Context, ns, name string, since time.Time) (time.Time, error) {
@@ -704,7 +774,8 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
-		Owns(&networkingv1.Ingress{}).
+		Owns(&gwv1.HTTPRoute{}).
+		Owns(&corev1.Secret{}).
 		Watches(&corev1.PersistentVolumeClaim{}, byNamespace, builder.WithPredicates(predicate.Or(
 			predicate.LabelChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.GenerationChangedPredicate{}))).
 		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {

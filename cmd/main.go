@@ -29,7 +29,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -42,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
@@ -56,6 +56,7 @@ var (
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(v1.AddToScheme(scheme))
+	utilruntime.Must(gwv1.Install(scheme))
 }
 
 func main() {
@@ -126,10 +127,10 @@ func main() {
 		Cache: cache.Options{
 			DefaultTransform: cache.TransformStripManagedFields(),
 			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Secret{}:        managed,
-				&corev1.Service{}:       managed,
-				&appsv1.Deployment{}:    managed,
-				&networkingv1.Ingress{}: managed,
+				&corev1.Secret{}:     managed,
+				&corev1.Service{}:    managed,
+				&appsv1.Deployment{}: managed,
+				&gwv1.HTTPRoute{}:    managed,
 				&corev1.ConfigMap{}: {Namespaces: map[string]cache.Config{
 					configNamespace: {},
 				}},
@@ -158,6 +159,14 @@ func main() {
 		Activity: controller.LogActivity(clientset),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "fileserver")
+		os.Exit(1)
+	}
+
+	if err := (&controller.VolumeReconciler{
+		Client: mgr.GetClient(),
+		Config: &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace, Name: configName},
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "volume")
 		os.Exit(1)
 	}
 

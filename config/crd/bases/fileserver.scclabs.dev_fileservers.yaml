@@ -159,7 +159,7 @@ spec:
               volumes:
                 description: |-
                   volumes lists the PVCs to serve. Empty serves every ReadWriteMany volume
-                  of the namespace that does not carry the fileserver.scclabs.dev/ignore label.
+                  of the namespace that is not in the trash (voltrash.scclabs.dev/trash=true).
                 items:
                   type: string
                 type: array

@@ -1,12 +1,14 @@
 fileserver {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
-Each namespace gets a FileServer named "default" from its client. The file
-server is served at:
+Each namespace gets a FileServer named "default" from its client. Label a
+namespace fileserver.scclabs.dev/enabled=true to also get one FileServer per
+ReadWriteMany claim (pvc-<claim>). The file servers are served at:
 
-  {{- if .Values.config.ingress.domain }}
-  https://{{ .Values.config.fileServer.hostPrefix }}<namespace>.{{ .Values.config.ingress.domain }}{{ if and .Values.config.ingress.port (ne (int .Values.config.ingress.port) 443) }}:{{ .Values.config.ingress.port }}{{ end }}
+  {{- if and .Values.config.gateway.name .Values.config.gateway.domain }}
+  https://{{ .Values.config.fileServer.hostPrefix }}<namespace>.{{ .Values.config.gateway.domain }}{{ if and .Values.config.gateway.port (ne (int .Values.config.gateway.port) 443) }}:{{ .Values.config.gateway.port }}{{ end }}
+  through the Gateway {{ .Values.config.gateway.namespace | default "<namespace>" }}/{{ .Values.config.gateway.name }}
   {{- else }}
-  Not published: set config.ingress.domain to publish the file servers.
+  Not published: set config.gateway.name and config.gateway.domain to publish the file servers.
   {{- end }}
 
 Check the operator:

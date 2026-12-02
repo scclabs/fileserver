@@ -25,11 +25,11 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
@@ -40,7 +40,7 @@ const (
 	specInterval = 200 * time.Millisecond
 	testNS       = "forge-demo"
 	// fileServerURL is the address of the default file server in testNS, given
-	// testConfig (the ingress domain example.com on port 7443).
+	// testConfig (the gateway domain example.com on port 7443).
 	fileServerURL = "https://files-" + testNS + ".example.com:7443"
 )
 
@@ -60,7 +60,7 @@ func createVolume(name string, ignored bool) {
 		},
 	}
 	if ignored {
-		pvc.Labels = map[string]string{v1.LabelIgnore: "true"}
+		pvc.Labels = map[string]string{v1.LabelTrash: "true"}
 	}
 	Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
 }
@@ -68,7 +68,7 @@ func createVolume(name string, ignored bool) {
 var _ = Describe("FileServer", Ordered, func() {
 	const name = v1.DefaultName
 	deployment := "fileserver-files-" + name
-	ingressName := deployment
+	routeName := deployment
 
 	BeforeAll(func() {
 		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
@@ -100,9 +100,11 @@ var _ = Describe("FileServer", Ordered, func() {
 			_ = getObject(fs, name)()
 			return fs.Status.URL
 		}, specTimeout, specInterval).Should(Equal(fileServerURL))
-		ing := &networkingv1.Ingress{}
-		Expect(getObject(ing, ingressName)()).To(Succeed())
-		Expect(ing.Spec.Rules[0].Host).To(Equal("files-" + testNS + ".example.com"))
+		route := &gwv1.HTTPRoute{}
+		Expect(getObject(route, routeName)()).To(Succeed())
+		Expect(route.Spec.Hostnames).To(Equal([]gwv1.Hostname{gwv1.Hostname("files-" + testNS + ".example.com")}))
+		Expect(string(route.Spec.ParentRefs[0].Name)).To(Equal("files"))
+		Expect(string(*route.Spec.ParentRefs[0].Namespace)).To(Equal("gateway-system"))
 		Expect(getObject(&corev1.Secret{}, v1.SecretName)()).To(Succeed())
 
 		// No heartbeat: scaled to zero after the idle timeout.
@@ -133,7 +135,7 @@ var _ = Describe("FileServer", Ordered, func() {
 		}, specTimeout, specInterval).Should(Equal(int32(1)))
 	})
 
-	It("reports Failed without an ingress domain and publishes again once it is set", func() {
+	It("reports Failed without a gateway domain and publishes again once it is set", func() {
 		fs := &v1.FileServer{}
 		key := client.ObjectKey{Namespace: configNamespace, Name: config.DefaultConfigMapName}
 		setConfig := func(data string) {
@@ -153,16 +155,16 @@ var _ = Describe("FileServer", Ordered, func() {
 			return fs.Status.Phase
 		}, specTimeout, specInterval).Should(Equal(v1.FileServerFailed))
 		Expect(fs.Status.URL).To(BeEmpty())
-		Expect(fs.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("ingress.domain"))))
+		Expect(fs.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("gateway.domain"))))
 
-		// The Ingress from the earlier spec is removed, and no reconcile applies it
+		// The HTTPRoute from the earlier spec is removed, and no reconcile applies it
 		// again while the domain is unset. The Failed phase is patched after the
 		// applies of its reconcile, so a stale apply cannot follow it.
-		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &networkingv1.Ingress{
-			ObjectMeta: metav1.ObjectMeta{Name: ingressName, Namespace: testNS},
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &gwv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: routeName, Namespace: testNS},
 		}))).To(Succeed())
 		Consistently(func() bool {
-			return apierrors.IsNotFound(getObject(&networkingv1.Ingress{}, ingressName)())
+			return apierrors.IsNotFound(getObject(&gwv1.HTTPRoute{}, routeName)())
 		}, 2*time.Second, specInterval).Should(BeTrue())
 
 		setConfig(original)
@@ -171,10 +173,10 @@ var _ = Describe("FileServer", Ordered, func() {
 			return fs.Status.URL
 		}, specTimeout, specInterval).Should(Equal(fileServerURL))
 		Expect(fs.Status.Phase).NotTo(Equal(v1.FileServerFailed))
-		Eventually(getObject(&networkingv1.Ingress{}, ingressName), specTimeout, specInterval).Should(Succeed())
+		Eventually(getObject(&gwv1.HTTPRoute{}, routeName), specTimeout, specInterval).Should(Succeed())
 	})
 
-	It("stops serving a volume once it is ignored", func() {
+	It("stops serving a volume once voltrash moves it to the trash", func() {
 		createVolume("shared", false)
 		dep := &appsv1.Deployment{}
 		Eventually(func() string {
@@ -205,7 +207,7 @@ var _ = Describe("FileServer", Ordered, func() {
 		if pvc.Labels == nil {
 			pvc.Labels = map[string]string{}
 		}
-		pvc.Labels[v1.LabelIgnore] = "true"
+		pvc.Labels[v1.LabelTrash] = "true"
 		Expect(k8sClient.Update(ctx, pvc)).To(Succeed())
 		Eventually(func() string {
 			if getObject(dep, deployment)() != nil {
@@ -216,7 +218,7 @@ var _ = Describe("FileServer", Ordered, func() {
 		Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
 	})
 
-	It("supports volumeMounts, PVC read-only/subpath annotations, External auth, and ingress annotations", func() {
+	It("supports volumeMounts, PVC read-only/subpath annotations, External auth, and route annotations", func() {
 		rwoPVC := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "rwo-data",
@@ -252,7 +254,7 @@ var _ = Describe("FileServer", Ordered, func() {
 		cm.Data[config.ConfigKey] = strings.Replace(
 			originalCfg,
 			"port: 7443}",
-			"port: 7443, annotations: {nginx.ingress.kubernetes.io/auth-url: https://auth.example.com}}",
+			"port: 7443, annotations: {example.com/auth: external}}",
 			1,
 		)
 		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
@@ -289,9 +291,10 @@ var _ = Describe("FileServer", Ordered, func() {
 			// rwo-data carries fileserver.scclabs.dev/read-only=true, so sub-a stays read-only while sub-b is rw.
 			g.Expect(argValue(c.Args, "--auth")).To(Equal("@/:ro,/sub-b:rw"))
 
-			ing := &networkingv1.Ingress{}
-			g.Expect(getObject(ing, customDepName)()).To(Succeed())
-			g.Expect(ing.Annotations).To(HaveKeyWithValue("nginx.ingress.kubernetes.io/auth-url", "https://auth.example.com"))
+			route := &gwv1.HTTPRoute{}
+			g.Expect(getObject(route, customDepName)()).To(Succeed())
+			g.Expect(route.Annotations).To(HaveKeyWithValue("example.com/auth", "external"))
+			g.Expect(route.Spec.Hostnames).To(ConsistOf(gwv1.Hostname("files-" + customName + "-" + testNS + ".example.com")))
 		}, specTimeout, specInterval).Should(Succeed())
 	})
 
@@ -391,6 +394,30 @@ var _ = Describe("FileServer volume discovery", func() {
 		// An explicit volumes list still serves an opted-out claim.
 		updateSpec(func(fs *v1.FileServer) { fs.Spec.Volumes = []string{"private-data"} })
 		Eventually(servedVolumes, specTimeout, specInterval).Should(Equal("private-data"))
+	})
+
+	It("scales a running file server down when its spec becomes invalid", func() {
+		updateSpec(func(fs *v1.FileServer) {
+			if fs.Annotations == nil {
+				fs.Annotations = map[string]string{}
+			}
+			fs.Annotations[v1.AnnotationLastActive] = time.Now().UTC().Format(time.RFC3339)
+		})
+		replicas := func() int32 {
+			dep := &appsv1.Deployment{}
+			if k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: deployment}, dep) != nil {
+				return -1
+			}
+			return *dep.Spec.Replicas
+		}
+		Eventually(replicas, specTimeout, specInterval).Should(Equal(int32(1)))
+
+		updateSpec(func(fs *v1.FileServer) {
+			fs.Spec.VolumeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "team", Operator: "Bogus"},
+			}}
+		})
+		Eventually(replicas, specTimeout, specInterval).Should(Equal(int32(0)))
 	})
 
 	It("reports InvalidVolumeSelector for an uncompilable selector", func() {

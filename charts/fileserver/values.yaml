@@ -33,19 +33,25 @@ podLabels: {}
 
 # The operator configuration, rendered to the ConfigMap read at startup.
 config:
-  ingress:
-    # Ingress class of the file server Ingresses; empty uses the cluster default.
-    className: nginx
+  gateway:
+    # Parent Gateway (Gateway API) of the file server HTTPRoutes. It must
+    # terminate TLS for *.<domain> and allow routes from the file server
+    # namespaces. Empty name or domain means the file servers are not
+    # published, and their status reports Failed.
+    name: ""
+    # Namespace of the Gateway; empty means each file server's namespace.
+    namespace: ""
+    # Optional listener of the Gateway to attach to.
+    sectionName: ""
     # Wildcard DNS suffix, e.g. dev1.example.com. The file servers are served
-    # at <hostPrefix><namespace>.<domain>. Empty means the file servers are
-    # not published, and their status reports Failed.
+    # at <hostPrefix><namespace>.<domain> (default) or
+    # <hostPrefix><name>-<namespace>.<domain>.
     domain: ""
-    # External HTTPS port of the ingress; 443 is left out of the URLs.
+    # External HTTPS port of the Gateway listener; 443 is left out of the URLs.
     port: 443
-    # Optional TLS Secret in each file server namespace; empty uses the
-    # ingress controller's default certificate.
-    tlsSecret: ""
-    # Extra annotations merged onto generated FileServer Ingresses.
+    # Extra labels and annotations merged onto generated HTTPRoutes, e.g. to
+    # attach external-auth policies.
+    labels: {}
     annotations: {}
   fileServer:
     # The dufs image that serves the volumes.
@@ -54,3 +60,6 @@ config:
     idleTimeout: 30m
     # Prefix of the file server host name.
     hostPrefix: files-
+    # authMode (Basic or External) of the per-claim file servers the operator
+    # creates in namespaces labelled fileserver.scclabs.dev/enabled=true.
+    defaultAuthMode: Basic

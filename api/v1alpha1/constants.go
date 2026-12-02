@@ -31,10 +31,16 @@ const (
 	// The value "false" keeps an otherwise eligible ReadWriteMany claim out of
 	// automatic discovery; explicit volumes lists may still serve it.
 	LabelExposeFileServer = "kubeport.scclabs.dev/expose-fileserver"
-	// LabelIgnore marks a PersistentVolumeClaim that file servers must not serve,
-	// with the value "true". Clients set it on volumes they trash; the operator
-	// does not serve them.
-	LabelIgnore = "fileserver.scclabs.dev/ignore"
+	// LabelTrash is the voltrash contract: a PersistentVolumeClaim labelled
+	// voltrash.scclabs.dev/trash=true is in the trash. File servers never serve
+	// it, even when it is listed explicitly.
+	LabelTrash = "voltrash.scclabs.dev/trash"
+	// LabelAutoFileServer on a Namespace (value "true") makes the operator
+	// create one FileServer per servable ReadWriteMany claim of the namespace,
+	// named AutoFileServerPrefix+<claim> and owned by the claim.
+	LabelAutoFileServer = "fileserver.scclabs.dev/enabled"
+	// AutoFileServerPrefix is the name prefix of the per-claim file servers.
+	AutoFileServerPrefix = "pvc-"
 	// AnnotationReadOnly marks a PersistentVolumeClaim (with value "true") so
 	// file servers mount and serve it read-only.
 	AnnotationReadOnly = "fileserver.scclabs.dev/read-only"

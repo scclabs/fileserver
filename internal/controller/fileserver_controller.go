@@ -363,7 +363,6 @@ func recordFailed(fs, orig *v1.FileServer, reason, msg string, log logr.Logger) 
 	}
 }
 
-// ignored reports whether a claim carries the ignore label, which keeps it from being served.
 // trashed reports whether voltrash moved the claim to the trash.
 func trashed(pvc *corev1.PersistentVolumeClaim) bool { return pvc.Labels[v1.LabelTrash] == labelTrue }
 

@@ -63,3 +63,11 @@ config:
     # authMode (Basic or External) of the per-claim file servers the operator
     # creates in namespaces labelled fileserver.scclabs.dev/enabled=true.
     defaultAuthMode: Basic
+  externalAuth:
+    # Base URL of the ext-authz server (for example
+    # http://kp-kp-apiserver.kubeport-system.svc). Required when any FileServer
+    # uses authMode: External; empty fails closed.
+    verifyURL: ""
+    verifyPath: "/v1/auth/verify"
+    audience: "fileserver"
+    scope: "files:rw"

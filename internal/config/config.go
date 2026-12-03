@@ -45,9 +45,31 @@ const (
 
 // Config is the operator configuration.
 type Config struct {
-	Gateway    Gateway    `json:"gateway"`
-	FileServer FileServer `json:"fileServer"`
+	Gateway      Gateway      `json:"gateway"`
+	FileServer   FileServer   `json:"fileServer"`
+	ExternalAuth ExternalAuth `json:"externalAuth"`
 }
+
+// ExternalAuth configures gateway-enforced forward authentication for
+// FileServers with authMode: External. When configured, the operator attaches
+// an AgentgatewayPolicy to each External FileServer's HTTPRoute calling
+// VerifyURL with namespace, audience, scope, and require_namespace pinned.
+// Without VerifyURL, External FileServers fail closed rather than exposing
+// unauthenticated dufs.
+type ExternalAuth struct {
+	// VerifyURL is the base URL of the ext-authz server, for example
+	// "http://kp-kp-apiserver.kubeport-system.svc".
+	VerifyURL string `json:"verifyURL,omitempty"`
+	// VerifyPath is the path sent to VerifyURL (defaults to "/v1/auth/verify").
+	VerifyPath string `json:"verifyPath,omitempty"`
+	// Audience is the expected STS JWT audience (defaults to "fileserver").
+	Audience string `json:"audience,omitempty"`
+	// Scope is the required credential/STS scope (defaults to "files:rw").
+	Scope string `json:"scope,omitempty"`
+}
+
+// Configured reports whether external auth is configured.
+func (e ExternalAuth) Configured() bool { return e.VerifyURL != "" }
 
 // Gateway is how the file servers are exposed: one Gateway API HTTPRoute per
 // file server, attached to a shared Gateway that terminates TLS.
@@ -121,6 +143,15 @@ func Parse(data []byte) (*Config, error) {
 	}
 	if c.FileServer.IdleTimeout.Duration == 0 {
 		c.FileServer.IdleTimeout.Duration = 30 * time.Minute
+	}
+	if c.ExternalAuth.VerifyPath == "" {
+		c.ExternalAuth.VerifyPath = "/v1/auth/verify"
+	}
+	if c.ExternalAuth.Audience == "" {
+		c.ExternalAuth.Audience = "fileserver"
+	}
+	if c.ExternalAuth.Scope == "" {
+		c.ExternalAuth.Scope = "files:rw"
 	}
 	return c, nil
 }

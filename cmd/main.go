@@ -118,7 +118,7 @@ func main() {
 
 	// Cache only the managed instances of the high-volume kinds, and only the
 	// config ConfigMap of the operator namespace. Pods and PVCs are cached in
-	// full because the volume ignore labels and instance activity need all of them.
+	// full because the trash and opt-out labels and instance activity need all of them.
 	managed := cache.ByObject{Label: labels.SelectorFromSet(labels.Set{
 		"app.kubernetes.io/managed-by": "fileserver",
 	})}

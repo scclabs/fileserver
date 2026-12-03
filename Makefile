@@ -11,8 +11,10 @@ endif
 # CONTAINER_TOOL defines the container tool to be used for building images.
 CONTAINER_TOOL ?= docker
 
-# CONFIG_NAMESPACE is where `make run` reads the operator config ConfigMap.
+# CONFIG_NAMESPACE and CONFIG_NAME locate the operator config ConfigMap that
+# `make run` reads; the defaults match a chart release named fileserver.
 CONFIG_NAMESPACE ?= fileserver-system
+CONFIG_NAME ?= fileserver-config
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
 SHELL = /usr/bin/env bash -o pipefail
@@ -63,7 +65,7 @@ build: manifests generate fmt vet ## Build the manager binary.
 
 .PHONY: run
 run: manifests generate fmt vet ## Run the operator from your host against the current kubeconfig context.
-	go run ./cmd/main.go --config-namespace "$(CONFIG_NAMESPACE)"
+	go run ./cmd/main.go --config-namespace "$(CONFIG_NAMESPACE)" --config-name "$(CONFIG_NAME)"
 
 .PHONY: docker-build
 docker-build: ## Build the manager image.
@@ -77,7 +79,8 @@ docker-push: ## Push the manager image.
 
 HELM ?= helm
 CHART_DIR ?= charts/fileserver
-CHART_VERSION ?= 0.3.0
+# Defaults to the chart version; the release workflow passes the tag version.
+CHART_VERSION ?= $(shell awk '/^version:/ {print $$2}' $(CHART_DIR)/Chart.yaml)
 CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint

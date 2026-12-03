@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	klabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -105,6 +106,7 @@ type FileServerReconciler struct {
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=agentgateway.dev,resources=agentgatewaypolicies,verbs=get;list;watch;create;update;patch;delete
 
 func (r *FileServerReconciler) now() time.Time {
 	if r.Now != nil {
@@ -157,7 +159,15 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 	var secret *corev1.Secret
-	if fs.Spec.AuthMode != v1.AuthModeExternal {
+	if fs.Spec.AuthMode == v1.AuthModeExternal {
+		externalProtected := cfg.ExternalAuth.Configured() || len(cfg.Gateway.Labels) > 0 || len(cfg.Gateway.Annotations) > 0
+		if !externalProtected {
+			recordFailed(fs, orig, "ExternalAuthUnconfigured",
+				"authMode is External but neither externalAuth.verifyURL nor gateway policy labels/annotations are configured", log)
+			_ = r.Delete(ctx, &gwv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fs.Namespace}})
+			return ctrl.Result{}, r.failAndStop(ctx, fs, orig, name)
+		}
+	} else {
 		secret, err = r.ensureSecret(ctx, fs)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -187,6 +197,9 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		fileServerService(fs, name, labels),
 	}
 	if published {
+		if fs.Spec.AuthMode == v1.AuthModeExternal && cfg.ExternalAuth.Configured() {
+			objs = append(objs, fileServerExternalAuthPolicy(fs, cfg, name, labels))
+		}
 		objs = append(objs, fileServerHTTPRoute(fs, cfg, name, cfg.Gateway.Host(sub), labels))
 	}
 	for _, o := range objs {
@@ -664,6 +677,54 @@ func fileServerHTTPRoute(fs *v1.FileServer, cfg *config.Config, name, host strin
 			}},
 		},
 	}
+}
+
+// fileServerExternalAuthPolicy attaches an AgentgatewayPolicy to the
+// FileServer's HTTPRoute so every request is verified fail-closed by
+// kp-apiserver /v1/auth/verify with namespace, audience, scope, and
+// require_namespace pinned by the gateway.
+func fileServerExternalAuthPolicy(fs *v1.FileServer, cfg *config.Config, name string, labels map[string]string) *unstructured.Unstructured {
+	const (
+		fieldGroup = "group"
+		fieldKind  = "kind"
+		fieldName  = "name"
+	)
+	pol := &unstructured.Unstructured{
+		Object: map[string]any{
+			"spec": map[string]any{
+				"targetRefs": []any{
+					map[string]any{
+						fieldGroup: gwv1.GroupName,
+						fieldKind:  "HTTPRoute",
+						fieldName:  name,
+					},
+				},
+				"traffic": map[string]any{
+					"extAuth": map[string]any{
+						"url":         cfg.ExternalAuth.VerifyURL,
+						"failureMode": "FailClosed",
+						"http": map[string]any{
+							"path":                   strconv.Quote(cfg.ExternalAuth.VerifyPath),
+							"allowedRequestHeaders":  []any{"Authorization", "X-Api-Key"},
+							"allowedResponseHeaders": []any{"X-Kubeport-User", "X-Kubeport-Namespace"},
+							"addRequestHeaders": map[string]any{
+								"X-Kubeport-Namespace":         strconv.Quote(fs.Namespace),
+								"X-Kubeport-Expected-Audience": strconv.Quote(cfg.ExternalAuth.Audience),
+								"X-Kubeport-Required-Scope":    strconv.Quote(cfg.ExternalAuth.Scope),
+								"X-Kubeport-Require-Namespace": strconv.Quote("true"),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	pol.SetAPIVersion("agentgateway.dev/v1alpha1")
+	pol.SetKind("AgentgatewayPolicy")
+	pol.SetName(name)
+	pol.SetNamespace(fs.Namespace)
+	pol.SetLabels(labels)
+	return pol
 }
 
 // failAndStop records a Failed status and scales a running file server down:

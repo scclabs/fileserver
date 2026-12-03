@@ -84,3 +84,15 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - agentgateway.dev
+  resources:
+  - agentgatewaypolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch

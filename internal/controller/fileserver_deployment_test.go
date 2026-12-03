@@ -23,6 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
@@ -209,6 +210,32 @@ func TestFileServerWithoutVolumesGrantsNoWrites(t *testing.T) {
 	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, nil, secret, 0).Spec.Template.Spec
 	if got, want := argValue(spec.Containers[0].Args, "--auth"), "fileserver:$(DUFS_PASSWORD)@/:ro"; got != want {
 		t.Errorf("auth rule %q, want %q", got, want)
+	}
+}
+
+func TestFileServerExternalAuthPolicy(t *testing.T) {
+	fs := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "team-a"},
+		Spec:       v1.FileServerSpec{AuthMode: v1.AuthModeExternal},
+	}
+	cfg, err := config.Parse([]byte("externalAuth:\n  verifyURL: http://kp-kp-apiserver.kubeport-system.svc\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	pol := fileServerExternalAuthPolicy(fs, cfg, "fileserver-files-default", map[string]string{labelManagedBy: managedBy})
+	if pol.GetAPIVersion() != "agentgateway.dev/v1alpha1" || pol.GetKind() != "AgentgatewayPolicy" {
+		t.Fatalf("unexpected gvk: %s %s", pol.GetAPIVersion(), pol.GetKind())
+	}
+	urlVal, _, _ := unstructured.NestedString(pol.Object, "spec", "traffic", "extAuth", "url")
+	mode, _, _ := unstructured.NestedString(pol.Object, "spec", "traffic", "extAuth", "failureMode")
+	nsHdr, _, _ := unstructured.NestedString(pol.Object, "spec", "traffic", "extAuth", "http", "addRequestHeaders", "X-Kubeport-Namespace")
+	audHdr, _, _ := unstructured.NestedString(pol.Object, "spec", "traffic", "extAuth", "http", "addRequestHeaders", "X-Kubeport-Expected-Audience")
+	scopeHdr, _, _ := unstructured.NestedString(pol.Object, "spec", "traffic", "extAuth", "http", "addRequestHeaders", "X-Kubeport-Required-Scope")
+	reqNSHdr, _, _ := unstructured.NestedString(pol.Object, "spec", "traffic", "extAuth", "http", "addRequestHeaders", "X-Kubeport-Require-Namespace")
+	if urlVal != "http://kp-kp-apiserver.kubeport-system.svc" || mode != "FailClosed" ||
+		nsHdr != `"team-a"` || audHdr != `"fileserver"` || scopeHdr != `"files:rw"` || reqNSHdr != `"true"` {
+		t.Fatalf("unexpected extAuth policy: url=%q mode=%q ns=%q aud=%q scope=%q reqNS=%q",
+			urlVal, mode, nsHdr, audHdr, scopeHdr, reqNSHdr)
 	}
 }
 

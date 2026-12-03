@@ -319,6 +319,30 @@ var _ = Describe("FileServer", Ordered, func() {
 			g.Expect(badFS.Status.Conditions).To(ContainElement(HaveField("Reason", "InvalidSubPath")))
 		}, specTimeout, specInterval).Should(Succeed())
 	})
+
+	It("fails closed with ExternalAuthUnconfigured when External auth has no policy configured", func() {
+		extName := "ext-unconfigured"
+		extFS := &v1.FileServer{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      extName,
+				Namespace: testNS,
+				Annotations: map[string]string{
+					v1.AnnotationLastActive: time.Now().UTC().Format(time.RFC3339),
+				},
+			},
+			Spec: v1.FileServerSpec{AuthMode: v1.AuthModeExternal},
+		}
+		Expect(k8sClient.Create(ctx, extFS)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, extFS))).To(Succeed())
+		})
+
+		Eventually(func(g Gomega) {
+			g.Expect(getObject(extFS, extName)()).To(Succeed())
+			g.Expect(extFS.Status.Phase).To(Equal(v1.FileServerFailed))
+			g.Expect(extFS.Status.Conditions).To(ContainElement(HaveField("Reason", "ExternalAuthUnconfigured")))
+		}, specTimeout, specInterval).Should(Succeed())
+	})
 })
 
 var _ = Describe("FileServer volume discovery", func() {

@@ -5,8 +5,8 @@ home: https://github.com/scclabs/fileserver
 sources:
   - https://github.com/scclabs/fileserver
 type: application
-version: 0.6.0
-appVersion: "0.6.0"
+version: 0.6.1
+appVersion: "0.6.1"
 keywords:
   - kubernetes
   - operator

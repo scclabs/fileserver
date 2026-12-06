@@ -222,7 +222,7 @@ func TestFileServerExternalAuthPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	pol := fileServerExternalAuthPolicy(fs, cfg, "fileserver-files-default", map[string]string{labelManagedBy: managedBy})
+	pol := fileServerExternalAuthPolicy(fs, cfg, "fileserver-files-default", map[string]string{labelManagedBy: managedBy}, nil)
 	if pol.GetAPIVersion() != "agentgateway.dev/v1alpha1" || pol.GetKind() != "AgentgatewayPolicy" {
 		t.Fatalf("unexpected gvk: %s %s", pol.GetAPIVersion(), pol.GetKind())
 	}

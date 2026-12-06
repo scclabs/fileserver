@@ -1,0 +1,17 @@
+{{- if .Values.leaderElection }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "fileserver.fullname" . }}-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fileserver.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "fileserver.fullname" . }}-leader-election
+subjects:
+- kind: ServiceAccount
+  name: {{ include "fileserver.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}

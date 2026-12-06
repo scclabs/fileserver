@@ -29,19 +29,17 @@ const fieldOwner = client.FieldOwner("fileserver")
 
 // apply server-side applies obj (typed or unstructured) as the operator field owner.
 func apply(ctx context.Context, c client.Client, obj client.Object) error {
-	u := &unstructured.Unstructured{}
-	if uo, ok := obj.(*unstructured.Unstructured); ok {
-		u = uo
-	} else {
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
 		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 		if err != nil {
 			return err
 		}
-		u.Object = m
 		gvk, err := c.GroupVersionKindFor(obj)
 		if err != nil {
 			return err
 		}
+		u = &unstructured.Unstructured{Object: m}
 		u.SetGroupVersionKind(gvk)
 	}
 	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")

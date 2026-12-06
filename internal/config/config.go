@@ -21,6 +21,9 @@ package config
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +51,7 @@ type Config struct {
 	Gateway      Gateway      `json:"gateway"`
 	FileServer   FileServer   `json:"fileServer"`
 	ExternalAuth ExternalAuth `json:"externalAuth"`
+	Version      uint64       `json:"-"`
 }
 
 // ExternalAuth configures gateway-enforced forward authentication for
@@ -127,6 +131,8 @@ func Parse(data []byte) (*Config, error) {
 	}
 	if c.Gateway.Port == 0 {
 		c.Gateway.Port = 443
+	} else if c.Gateway.Port < 1 || c.Gateway.Port > 65535 {
+		return nil, fmt.Errorf("parse config: gateway.port %d must be between 1 and 65535", c.Gateway.Port)
 	}
 	switch c.FileServer.DefaultAuthMode {
 	case "":
@@ -141,19 +147,46 @@ func Parse(data []byte) (*Config, error) {
 	if c.FileServer.HostPrefix == "" {
 		c.FileServer.HostPrefix = "files-"
 	}
+	if c.FileServer.IdleTimeout.Duration < 0 {
+		return nil, fmt.Errorf("parse config: fileServer.idleTimeout %s must not be negative", c.FileServer.IdleTimeout.Duration)
+	}
 	if c.FileServer.IdleTimeout.Duration == 0 {
 		c.FileServer.IdleTimeout.Duration = 30 * time.Minute
 	}
+	if c.ExternalAuth.VerifyURL != "" {
+		u, err := url.Parse(c.ExternalAuth.VerifyURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("parse config: externalAuth.verifyURL %q must be an http(s) URL with a host", c.ExternalAuth.VerifyURL)
+		}
+	}
 	if c.ExternalAuth.VerifyPath == "" {
 		c.ExternalAuth.VerifyPath = "/v1/auth/verify"
+	} else if err := validateHeaderSafe("externalAuth.verifyPath", c.ExternalAuth.VerifyPath); err != nil {
+		return nil, err
+	} else if !strings.HasPrefix(c.ExternalAuth.VerifyPath, "/") || strings.Contains(c.ExternalAuth.VerifyPath, "..") || path.Clean(c.ExternalAuth.VerifyPath) == "." {
+		return nil, fmt.Errorf("parse config: externalAuth.verifyPath %q must be an absolute path without dot segments", c.ExternalAuth.VerifyPath)
 	}
 	if c.ExternalAuth.Audience == "" {
 		c.ExternalAuth.Audience = "fileserver"
+	} else if err := validateHeaderSafe("externalAuth.audience", c.ExternalAuth.Audience); err != nil {
+		return nil, err
 	}
 	if c.ExternalAuth.Scope == "" {
 		c.ExternalAuth.Scope = "files:rw"
+	} else if err := validateHeaderSafe("externalAuth.scope", c.ExternalAuth.Scope); err != nil {
+		return nil, err
 	}
 	return c, nil
+}
+
+func validateHeaderSafe(field, val string) error {
+	for i := range len(val) {
+		b := val[i]
+		if b <= 0x20 || b == 0x7f {
+			return fmt.Errorf("parse config: %s must not contain whitespace or control characters", field)
+		}
+	}
+	return nil
 }
 
 // Loader reads the configuration ConfigMap and caches it for a short time.
@@ -166,6 +199,7 @@ type Loader struct {
 	mu   sync.Mutex
 	cfg  *Config
 	time time.Time
+	ver  uint64
 }
 
 // ConfigMapName returns the ConfigMap the loader reads.
@@ -191,6 +225,8 @@ func (l *Loader) Get(ctx context.Context) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	l.ver++
+	cfg.Version = l.ver
 	l.cfg, l.time = cfg, time.Now()
 	return cfg, nil
 }

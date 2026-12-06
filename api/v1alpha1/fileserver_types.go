@@ -102,10 +102,10 @@ type FileServerStatus struct {
 	// url is the external URL of the server.
 	// +optional
 	URL string `json:"url,omitempty"`
-	// secret holds the basic auth username and password.
+	// secret is the name of the Secret holding the basic auth username and password.
 	// +optional
 	Secret string `json:"secret,omitempty"`
-	// volumes are the PVCs currently served, under /<name>.
+	// volumes are the mount path names currently served, under /<name>.
 	// +optional
 	Volumes []string `json:"volumes,omitempty"`
 	// lastActiveTime is the latest activity seen (client heartbeat or request).

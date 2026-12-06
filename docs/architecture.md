@@ -64,9 +64,10 @@ dufs Pod 规格由算子固定生成（不可配置）：
 
 `External` 模式下遵循 fail-closed 原则：
 
-- 若配置了 `config.externalAuth.verifyURL`，算子为该实例创建 `AgentgatewayPolicy`（`agentgateway.dev/v1alpha1`，`targetRefs` 指向其 `HTTPRoute`），`extAuth` 设为 `FailClosed`，调用 `<verifyURL><verifyPath>`，转发 `Authorization`、`X-Api-Key`，并固定注入 `X-Kubeport-Namespace`、`X-Kubeport-Expected-Audience`、`X-Kubeport-Required-Scope`、`X-Kubeport-Require-Namespace: true`，透传响应头 `X-Kubeport-User`、`X-Kubeport-Namespace`。
+- 若配置了 `config.externalAuth.verifyURL`，算子为该实例创建 `AgentgatewayPolicy`（`agentgateway.dev/v1alpha1`，`targetRefs` 指向其 `HTTPRoute`），`extAuth` 设为 `FailClosed`，调用 `<verifyURL><verifyPath>`，仅转发 `Authorization`、`X-Api-Key`，并固定注入 `X-Kubeport-Namespace`、`X-Kubeport-Expected-Audience`、`X-Kubeport-Required-Scope`（若存在任意可写挂载，即使配置为 `files:ro` 也会强制提升为 `files:rw`）、`X-Kubeport-Require-Namespace: true`，透传响应头 `X-Kubeport-User`、`X-Kubeport-Namespace`。
 - 若未配置 `verifyURL`，但配置了 `config.gateway.labels` / `annotations`，算子认为由这些标签选中的网关策略负责鉴权，正常发布。
-- 两者都没有时，实例进入 `Failed`（`ExternalAuthUnconfigured`），删除 `HTTPRoute` 并缩容到 `0`，避免暴露无鉴权的 dufs。
+- 两者都没有时，或 `authMode` 非法时，实例进入 `Failed`（`ExternalAuthUnconfigured` / `InvalidAuthMode`），删除 `HTTPRoute` 与 `AgentgatewayPolicy` 并缩容到 `0`，避免暴露无鉴权的 dufs；切换回 `Basic` 或取消网关发布时同样会清理遗留的 `AgentgatewayPolicy` 与 `HTTPRoute`。
+- 注意：`External` 模式下 `dufs` 自身不校验用户身份，多租户集群需配合网关策略或 `NetworkPolicy` 限制直接访问 `dufs` Service 端口的跨命名空间 Pod 流量。
 
 ## 相关文档
 

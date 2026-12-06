@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,6 +30,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlpkg "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -94,6 +98,12 @@ func (r *VolumeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if owned &&
+		len(fs.Spec.Volumes) == 1 && fs.Spec.Volumes[0] == pvc.Name &&
+		string(fs.Spec.AuthMode) == cfg.FileServer.DefaultAuthMode &&
+		fs.Labels[labelManagedBy] == managedBy {
+		return ctrl.Result{}, nil
+	}
 	// Apply only the fields the operator owns, so client heartbeats
 	// (annotations) and other spec fields set by users are kept.
 	u := &unstructured.Unstructured{Object: map[string]any{
@@ -136,10 +146,14 @@ func claimOfFileServer(_ context.Context, o client.Object) []reconcile.Request {
 }
 
 func (r *VolumeReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// A namespace label change adds or removes the FileServers of all its claims.
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.PersistentVolumeClaim{}, idxPVCRWXNamespace, pvcRWXNamespaceIndexKey); err != nil {
+		return err
+	}
+
+	// A namespace label change adds or removes the FileServers of all its RWX claims.
 	claimsOf := func(ctx context.Context, ns string) []reconcile.Request {
 		list := &corev1.PersistentVolumeClaimList{}
-		if err := mgr.GetClient().List(ctx, list, client.InNamespace(ns)); err != nil {
+		if err := mgr.GetClient().List(ctx, list, client.MatchingFields{idxPVCRWXNamespace: ns}); err != nil {
 			return nil
 		}
 		out := make([]reconcile.Request, 0, len(list.Items))
@@ -160,22 +174,51 @@ func (r *VolumeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return nil
 		}
 		var out []reconcile.Request
-		for _, ns := range nss.Items {
-			out = append(out, claimsOf(ctx, ns.Name)...)
+		for i := range nss.Items {
+			out = append(out, claimsOf(ctx, nss.Items[i].Name)...)
 		}
 		return out
 	})
+
+	isRWX := func(o client.Object) bool {
+		pvc, ok := o.(*corev1.PersistentVolumeClaim)
+		return ok && slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany)
+	}
+	pvcPredicate := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool { return isRWX(e.Object) },
+		DeleteFunc: func(e event.DeleteEvent) bool { return isRWX(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPVC, ok1 := e.ObjectOld.(*corev1.PersistentVolumeClaim)
+			newPVC, ok2 := e.ObjectNew.(*corev1.PersistentVolumeClaim)
+			if !ok1 || !ok2 || !slices.Contains(newPVC.Spec.AccessModes, corev1.ReadWriteMany) {
+				return false
+			}
+			return oldPVC.Generation != newPVC.Generation ||
+				oldPVC.DeletionTimestamp.IsZero() != newPVC.DeletionTimestamp.IsZero() ||
+				!maps.Equal(oldPVC.Labels, newPVC.Labels)
+		},
+	}
+	nsPredicate := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return e.Object.GetLabels()[v1.LabelAutoFileServer] == labelTrue
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object.GetLabels()[v1.LabelAutoFileServer] == labelTrue
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld.GetLabels()[v1.LabelAutoFileServer] != e.ObjectNew.GetLabels()[v1.LabelAutoFileServer]
+		},
+	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(predicate.Or(
-			predicate.LabelChangedPredicate{}, predicate.GenerationChangedPredicate{}))).
+		For(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(pvcPredicate)).
 		// Recreate a FileServer deleted by hand, restore its owned fields, and
 		// take over the name once a FileServer the claim does not own is gone.
 		Watches(&v1.FileServer{}, handler.EnqueueRequestsFromMapFunc(claimOfFileServer),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		Watches(&corev1.Namespace{}, byNamespace, builder.WithPredicates(predicate.LabelChangedPredicate{})).
-		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
-			return o.GetNamespace() == r.Config.Namespace && o.GetName() == r.Config.ConfigMapName()
-		}))).
+		Watches(&corev1.Namespace{}, byNamespace, builder.WithPredicates(nsPredicate)).
+		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(
+			configMapChangedPredicate(r.Config.Namespace, r.Config.ConfigMapName()))).
+		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: defaultMaxConcurrentReconciles}).
 		Named("volume").
 		Complete(r)
 }

@@ -119,8 +119,8 @@ var _ = BeforeSuite(func() {
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
+		Cache:   CacheOptions(configNamespace),
 		Metrics: metricsserver.Options{BindAddress: "0"},
-		Client:  client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 	})
 	Expect(err).NotTo(HaveOccurred())
 	loader := &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
@@ -128,7 +128,7 @@ var _ = BeforeSuite(func() {
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Config: loader, Activity: activity.get,
 	}).SetupWithManager(mgr)).To(Succeed())
 	Expect((&VolumeReconciler{
-		Client: mgr.GetClient(), Config: &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace},
+		Client: mgr.GetClient(), Config: loader,
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {

@@ -27,7 +27,9 @@ curl -u fileserver:<password> https://files-my-project.files.example.com/
 |---|---|---|
 | `Failed`，URL 为空 | `Failed` / `the operator config sets no gateway ...` | 设置 `config.gateway.name` 与 `config.gateway.domain` |
 | `Failed` | `InvalidSubPath` | 修正 `volumeMounts[].subPath` 或 PVC 的 `subpath` 注解 |
+| `Failed` | `InvalidMountName` | 修正 `volumeMounts[].name` 或 `volumes[]` 名称（仅允许小写字母、数字、`-`、`.` 且无 `..`） |
 | `Failed` | `InvalidVolumeSelector` | 修正 `spec.volumeSelector` |
+| `Failed` | `InvalidAuthMode` | 将 `spec.authMode` 设为 `Basic` 或 `External` |
 | `Failed` | `ExternalAuthUnconfigured` | 配置 `config.externalAuth.verifyURL`，或改用 `Basic` |
 | 写了心跳仍为 `Idle` | `Idle` / `no ReadWriteMany volumes to serve` | 检查 PVC 访问模式、回收站标签、`expose-fileserver`、`volumeSelector` |
 | 一直 `Starting` | `Starting` | `kubectl -n <ns> describe deploy fileserver-files-<name>`，常见原因：镜像拉取失败、PVC 无法挂载 |

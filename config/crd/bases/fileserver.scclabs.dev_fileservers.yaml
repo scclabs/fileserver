@@ -240,13 +240,15 @@ spec:
                 - Failed
                 type: string
               secret:
-                description: secret holds the basic auth username and password.
+                description: secret is the name of the Secret holding the basic auth
+                  username and password.
                 type: string
               url:
                 description: url is the external URL of the server.
                 type: string
               volumes:
-                description: volumes are the PVCs currently served, under /<name>.
+                description: volumes are the mount path names currently served, under
+                  /<name>.
                 items:
                   type: string
                 type: array

@@ -189,7 +189,7 @@ var _ = Describe("FileServer", Ordered, func() {
 		// A running file server pod mounts the volume.
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: deployment + "-0", Namespace: testNS, Labels: map[string]string{
-				labelComponent: componentFileServer, labelInstance: deployment,
+				labelManagedBy: managedBy, labelComponent: componentFileServer, labelInstance: deployment,
 			}},
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{Name: fileServerContainer, Image: "dufs"}},

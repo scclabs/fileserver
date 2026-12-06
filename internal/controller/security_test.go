@@ -1,0 +1,365 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bufio"
+	"context"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+	"github.com/scclabs/fileserver/internal/config"
+)
+
+func TestSecurityExternalAuthHeaderSpoofingAndScopeEnforcement(t *testing.T) {
+	fs := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "tenant-a"},
+		Spec:       v1.FileServerSpec{AuthMode: v1.AuthModeExternal},
+	}
+
+	// Even if config specifies files:ro, writable mounts MUST escalate required scope to files:rw.
+	cfg, err := config.Parse([]byte("externalAuth:\n  verifyURL: http://kp-apiserver.kubeport-system.svc\n  scope: files:ro\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	rwMounts := []resolvedMount{
+		{Name: "ro-dir", ClaimName: "pvc1", ReadOnly: true},
+		{Name: "rw-dir", ClaimName: "pvc2", ReadOnly: false},
+	}
+	pol := fileServerExternalAuthPolicy(fs, cfg, "fileserver-files-default", map[string]string{labelManagedBy: managedBy}, rwMounts)
+
+	reqHdrs, _, _ := unstructured.NestedStringSlice(pol.Object, "spec", "traffic", "extAuth", "http", "allowedRequestHeaders")
+	if slices.Contains(reqHdrs, "X-Kubeport-Namespace") || slices.Contains(reqHdrs, "X-Kubeport-Required-Scope") || slices.Contains(reqHdrs, "X-Kubeport-User") {
+		t.Fatalf("client-spoofable X-Kubeport-* headers must never be forwarded in allowedRequestHeaders: %v", reqHdrs)
+	}
+	if !slices.Equal(reqHdrs, []string{"Authorization", "X-Api-Key"}) {
+		t.Fatalf("unexpected allowedRequestHeaders: %v", reqHdrs)
+	}
+
+	scopeHdr, _, _ := unstructured.NestedString(pol.Object, "spec", "traffic", "extAuth", "http", "addRequestHeaders", "X-Kubeport-Required-Scope")
+	if scopeHdr != `"files:rw"` {
+		t.Fatalf("writable mounts with files:ro config got scope %s, want %q", scopeHdr, `"files:rw"`)
+	}
+	nsHdr, _, _ := unstructured.NestedString(pol.Object, "spec", "traffic", "extAuth", "http", "addRequestHeaders", "X-Kubeport-Namespace")
+	reqNSHdr, _, _ := unstructured.NestedString(pol.Object, "spec", "traffic", "extAuth", "http", "addRequestHeaders", "X-Kubeport-Require-Namespace")
+	if nsHdr != `"tenant-a"` || reqNSHdr != `"true"` {
+		t.Fatalf("namespace binding headers not pinned: ns=%s reqNS=%s", nsHdr, reqNSHdr)
+	}
+
+	// All read-only mounts may keep files:ro when explicitly configured.
+	roOnly := []resolvedMount{{Name: "ro-dir", ClaimName: "pvc1", ReadOnly: true}}
+	roPol := fileServerExternalAuthPolicy(fs, cfg, "fileserver-files-default", map[string]string{labelManagedBy: managedBy}, roOnly)
+	roScopeHdr, _, _ := unstructured.NestedString(roPol.Object, "spec", "traffic", "extAuth", "http", "addRequestHeaders", "X-Kubeport-Required-Scope")
+	if roScopeHdr != `"files:ro"` {
+		t.Fatalf("read-only mounts got scope %s, want %q", roScopeHdr, `"files:ro"`)
+	}
+}
+
+func TestSecurityFailClosedExternalAuthAndInvalidAuthMode(t *testing.T) {
+	s := benchScheme()
+	const ns = "tenant-b"
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: ns},
+		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}},
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: config.DefaultConfigMapName, Namespace: configNamespace},
+		Data:       map[string]string{config.ConfigKey: testConfig},
+	}
+
+	t.Run("ExternalAuthUnconfigured deletes HTTPRoute and scales Deployment to 0", func(t *testing.T) {
+		fs := &v1.FileServer{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        v1.DefaultName,
+				Namespace:   ns,
+				Annotations: map[string]string{v1.AnnotationLastActive: time.Now().UTC().Format(time.RFC3339)},
+			},
+			Spec: v1.FileServerSpec{AuthMode: v1.AuthModeExternal},
+		}
+		name := workloadName(fs.Name)
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(1))},
+		}
+		route := &gwv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
+		cl := fake.NewClientBuilder().WithScheme(s).
+			WithObjects(cm, pvc, fs, dep, route).
+			WithStatusSubresource(&v1.FileServer{}).Build()
+		r := &FileServerReconciler{
+			Client: cl, Scheme: s, Config: &config.Loader{Reader: cl, Namespace: configNamespace},
+		}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fs)}); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		gotFS := &v1.FileServer{}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(fs), gotFS); err != nil {
+			t.Fatal(err)
+		}
+		if gotFS.Status.Phase != v1.FileServerFailed {
+			t.Fatalf("Phase = %s, want Failed", gotFS.Status.Phase)
+		}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(dep), dep); err != nil || *dep.Spec.Replicas != 0 {
+			t.Fatalf("Deployment replicas = %v (err=%v), want 0", dep.Spec.Replicas, err)
+		}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(route), route); !apierrors.IsNotFound(err) {
+			t.Fatalf("HTTPRoute still exists (err=%v), want deleted", err)
+		}
+	})
+
+	t.Run("InvalidAuthMode fails closed", func(t *testing.T) {
+		fs := &v1.FileServer{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "bad-auth",
+				Namespace:   ns,
+				Annotations: map[string]string{v1.AnnotationLastActive: time.Now().UTC().Format(time.RFC3339)},
+			},
+			Spec: v1.FileServerSpec{AuthMode: v1.FileServerAuthMode("None")},
+		}
+		name := workloadName(fs.Name)
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(1))},
+		}
+		route := &gwv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
+		cl := fake.NewClientBuilder().WithScheme(s).
+			WithObjects(cm, pvc, fs, dep, route).
+			WithStatusSubresource(&v1.FileServer{}).Build()
+		r := &FileServerReconciler{
+			Client: cl, Scheme: s, Config: &config.Loader{Reader: cl, Namespace: configNamespace},
+		}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fs)}); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		gotFS := &v1.FileServer{}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(fs), gotFS); err != nil {
+			t.Fatal(err)
+		}
+		if gotFS.Status.Phase != v1.FileServerFailed {
+			t.Fatalf("Phase = %s, want Failed", gotFS.Status.Phase)
+		}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(dep), dep); err != nil || *dep.Spec.Replicas != 0 {
+			t.Fatalf("Deployment replicas = %v (err=%v), want 0", dep.Spec.Replicas, err)
+		}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(route), route); !apierrors.IsNotFound(err) {
+			t.Fatalf("HTTPRoute still exists (err=%v), want deleted", err)
+		}
+	})
+}
+
+func TestSecurityCrossNamespaceIsolationAndTrashEnforcement(t *testing.T) {
+	s := benchScheme()
+	pvcVictim := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "secret-pvc", Namespace: "victim-ns"},
+		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}},
+	}
+	pvcTrashed := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "trashed-pvc",
+			Namespace: "attacker-ns",
+			Labels:    map[string]string{v1.LabelTrash: "true"},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(pvcVictim, pvcTrashed).Build()
+	r := &FileServerReconciler{Client: cl, Scheme: s}
+
+	fs := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "attacker-ns"},
+		Spec: v1.FileServerSpec{
+			Volumes: []string{"secret-pvc", "trashed-pvc"},
+		},
+	}
+	mounts, err := r.resolveMounts(context.Background(), fs)
+	if err != nil {
+		t.Fatalf("resolveMounts() error = %v", err)
+	}
+	if len(mounts) != 0 {
+		t.Fatalf("got mounts %+v, want none (cross-ns and trashed PVCs must never be mounted)", mounts)
+	}
+}
+
+func TestSecurityDufsInjectionGuardsAndSecretOwnership(t *testing.T) {
+	// 1. SubPath control-char / traversal rejection.
+	for _, bad := range []string{"../etc", "/abs", `a\b`, "a\x00b", "a\nb", ".", "a/./b"} {
+		if _, err := cleanSubPath(bad); err == nil {
+			t.Errorf("cleanSubPath(%q) succeeded, want error", bad)
+		}
+	}
+
+	// 2. Mount name injection rejection (dufs --auth delimiters / path traversal).
+	for _, bad := range []string{"", ".", "..", "a,b", "a:rw", "a@b", "a/b", `a\b`, "a\nb", "Upper", "-lead", "trail-", "a..b"} {
+		if isValidMountName(bad) {
+			t.Errorf("isValidMountName(%q) = true, want false", bad)
+		}
+	}
+	for _, good := range []string{"data", "a", "my-pvc-1", "data.v1"} {
+		if !isValidMountName(good) {
+			t.Errorf("isValidMountName(%q) = false, want true", good)
+		}
+	}
+
+	// 3. boundedName never starts with '-'.
+	if got := boundedName(strings.Repeat("-", 80), 63); strings.HasPrefix(got, "-") {
+		t.Errorf("boundedName produced leading dash: %q", got)
+	}
+
+	// 4. ensureSecret refuses foreign-controlled secret and rejects unsafe passwords.
+	s := benchScheme()
+	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "ns-a", UID: "uid-fs"}}
+	foreignSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      v1.SecretName,
+			Namespace: "ns-a",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "uid-other", Controller: new(true),
+			}},
+		},
+		Type: corev1.SecretTypeBasicAuth,
+		Data: map[string][]byte{corev1.BasicAuthPasswordKey: []byte("hijacked")},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, foreignSecret).Build()
+	r := &FileServerReconciler{Client: cl, Scheme: s}
+	if _, err := r.ensureSecret(context.Background(), fs); err == nil {
+		t.Fatal("ensureSecret adopted a Secret controlled by another object")
+	}
+
+	if isSafePassword([]byte("bad@/:rw")) || isSafePassword([]byte("bad,pass")) || isSafePassword([]byte("bad\npass")) || isSafePassword(nil) {
+		t.Fatal("isSafePassword accepted unsafe password characters")
+	}
+	if !isSafePassword([]byte("0123456789abcdef")) {
+		t.Fatal("isSafePassword rejected valid hex password")
+	}
+}
+
+func TestSecurityPodHardeningAndNoAllowSymlink(t *testing.T) {
+	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "tenant-a"}}
+	cfg := &config.Config{}
+	cfg.FileServer.Image = config.DefaultImage
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: v1.SecretName}}
+	dep := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, []resolvedMount{{Name: "data", ClaimName: "data"}}, secret, 1)
+
+	podSpec := dep.Spec.Template.Spec
+	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
+		t.Fatalf("AutomountServiceAccountToken = %v, want false", podSpec.AutomountServiceAccountToken)
+	}
+	if podSpec.EnableServiceLinks == nil || *podSpec.EnableServiceLinks {
+		t.Fatalf("EnableServiceLinks = %v, want false", podSpec.EnableServiceLinks)
+	}
+	psc := podSpec.SecurityContext
+	if psc == nil || psc.RunAsNonRoot == nil || !*psc.RunAsNonRoot ||
+		psc.SeccompProfile == nil || psc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("PodSecurityContext not hardened: %+v", psc)
+	}
+	csc := podSpec.Containers[0].SecurityContext
+	if csc == nil || csc.AllowPrivilegeEscalation == nil || *csc.AllowPrivilegeEscalation ||
+		csc.ReadOnlyRootFilesystem == nil || !*csc.ReadOnlyRootFilesystem ||
+		csc.Capabilities == nil || !slices.Equal(csc.Capabilities.Drop, []corev1.Capability{"ALL"}) {
+		t.Fatalf("Container SecurityContext not hardened: %+v", csc)
+	}
+	if slices.Contains(podSpec.Containers[0].Args, "--allow-symlink") {
+		t.Fatalf("dufs args must not contain --allow-symlink: %v", podSpec.Containers[0].Args)
+	}
+}
+
+func TestLastRequestLongLinesAndHealthCheckFilter(t *testing.T) {
+	longPath := strings.Repeat("a", 80*1024)
+	logs := strings.Join([]string{
+		`2026-12-06T10:00:00Z fileserver "GET /data/` + longPath + ` HTTP/1.1" 200`,
+		`2026-12-06T10:05:00Z - "GET /__dufs__/health HTTP/1.1" 200`,
+		`2026-12-06T10:03:00Z fileserver "GET /vol/__dufs__/health-report.txt HTTP/1.1" 200`,
+	}, "\n")
+	sc := bufio.NewScanner(strings.NewReader(logs))
+	sc.Buffer(make([]byte, 4096), 256*1024)
+	got := lastRequest(sc)
+	if sc.Err() != nil {
+		t.Fatalf("scanner error: %v", sc.Err())
+	}
+	want := time.Date(2026, 12, 6, 10, 3, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("lastRequest() = %v, want %v", got, want)
+	}
+}
+
+func TestCacheTransformsAndFieldIndexes(t *testing.T) {
+	opts := CacheOptions(configNamespace)
+	if len(opts.ByObject) != 8 {
+		t.Fatalf("CacheOptions.ByObject len = %d, want 8", len(opts.ByObject))
+	}
+
+	// Pod transform strips Spec, Annotations, ManagedFields, heavy Status, keeps Phase and Labels.
+	pods := makeBenchPods("ns1", 1)
+	out, err := podCacheTransform(pods[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := out.(*corev1.Pod)
+	if len(pod.Spec.Containers) != 0 || pod.Annotations != nil || pod.ManagedFields != nil || len(pod.Status.Conditions) != 0 {
+		t.Fatalf("Pod transform left heavy fields: %+v", pod)
+	}
+	if pod.Status.Phase != corev1.PodRunning || pod.Labels[labelInstance] == "" {
+		t.Fatalf("Pod transform dropped required fields: %+v", pod)
+	}
+
+	// PVC transform preserves fileserver annotations & user labels, strips Status, Resources, and kubectl annotations.
+	pvcs := makeBenchPVCs("ns1", 1)
+	pvc := pvcs[0].(*corev1.PersistentVolumeClaim)
+	pvc.Annotations[v1.AnnotationReadOnly] = "true"
+	out, err = pvcCacheTransform(pvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpvc := out.(*corev1.PersistentVolumeClaim)
+	if tpvc.ManagedFields != nil || tpvc.Status.Phase != "" || tpvc.Spec.StorageClassName != nil ||
+		tpvc.Annotations[corev1.LastAppliedConfigAnnotation] != "" || tpvc.Annotations["pv.kubernetes.io/bind-completed"] != "" {
+		t.Fatalf("PVC transform left heavy fields: %+v", tpvc)
+	}
+	if tpvc.Annotations[v1.AnnotationReadOnly] != "true" || tpvc.Labels["team"] != "train" || len(tpvc.Spec.AccessModes) != 1 {
+		t.Fatalf("PVC transform dropped required fields: %+v", tpvc)
+	}
+
+	// FieldIndex O(1) PVC watch fan-out.
+	s := benchScheme()
+	fss := makeBenchFileServers("ns1", 10)
+	autoFS := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "ns1"}}
+	all := append(fss, autoFS)
+	cl := fake.NewClientBuilder().WithScheme(s).
+		WithIndex(&v1.FileServer{}, idxFileServerClaim, fileServerClaimIndexKeys).
+		WithObjects(all...).Build()
+	reqs := fileServerRequestsForPVC(context.Background(), cl, "ns1", "claim-00003")
+	if len(reqs) != 2 {
+		t.Fatalf("got %d enqueued FileServers for 1 PVC, want 2 (pvc-claim-00003 + default): %+v", len(reqs), reqs)
+	}
+	gotNames := []types.NamespacedName{reqs[0].NamespacedName, reqs[1].NamespacedName}
+	if !slices.Contains(gotNames, types.NamespacedName{Namespace: "ns1", Name: "pvc-claim-00003"}) ||
+		!slices.Contains(gotNames, types.NamespacedName{Namespace: "ns1", Name: v1.DefaultName}) {
+		t.Fatalf("unexpected enqueued FileServers: %+v", gotNames)
+	}
+}

@@ -57,3 +57,23 @@ func TestUnpublishedWithoutGatewayName(t *testing.T) {
 		t.Fatal("a config without a Gateway name must not be published")
 	}
 }
+
+func TestParseValidationRejectsUnsafeValues(t *testing.T) {
+	invalid := []string{
+		`gateway: {port: -1}`,
+		`gateway: {port: 70000}`,
+		`fileServer: {idleTimeout: -5s}`,
+		`externalAuth: {verifyURL: "ftp://bad.local"}`,
+		`externalAuth: {verifyURL: "http:///nohost"}`,
+		`externalAuth: {verifyPath: "relative/path"}`,
+		`externalAuth: {verifyPath: "/v1/../escape"}`,
+		`externalAuth: {verifyPath: "/v1/auth\nX-Injected: 1"}`,
+		`externalAuth: {audience: "fileserver bad"}`,
+		`externalAuth: {scope: "files:rw\r\n"}`,
+	}
+	for _, raw := range invalid {
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Errorf("Parse(%s) succeeded, want error", raw)
+		}
+	}
+}

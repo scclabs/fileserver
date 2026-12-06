@@ -42,7 +42,9 @@ func LogActivity(cs kubernetes.Interface) ActivityFunc {
 			return time.Time{}, err
 		}
 		defer func() { _ = rc.Close() }()
-		return lastRequest(bufio.NewScanner(rc)), nil
+		sc := bufio.NewScanner(rc)
+		sc.Buffer(make([]byte, 4096), 256*1024)
+		return lastRequest(sc), sc.Err()
 	}
 }
 
@@ -52,7 +54,7 @@ func lastRequest(sc *bufio.Scanner) time.Time {
 	for sc.Scan() {
 		line := sc.Text()
 		ts, rest, ok := strings.Cut(line, " ")
-		if !ok || strings.Contains(rest, "/__dufs__/health") {
+		if !ok || strings.Contains(rest, "/__dufs__/health ") {
 			continue
 		}
 		t, err := time.Parse(time.RFC3339, ts)

@@ -55,7 +55,7 @@ kubectl get ffs -A
 |---|---|---|
 | `image.repository` / `image.tag` / `image.pullPolicy` | `ghcr.io/scclabs/fileserver` / Chart `appVersion` / `IfNotPresent` | 算子镜像 |
 | `replicas` | `1` | 算子副本数 |
-| `leaderElection` | `false` | `--leader-elect`；多副本时开启。注意 Chart 的 ClusterRole 未授予 `coordination.k8s.io/leases`，开启前需自行补充权限 |
+| `leaderElection` | `false` | `--leader-elect`；多副本时开启，同时在释放命名空间内创建仅限 `leases` / `events` 的 `Role` 与 `RoleBinding` |
 | `extraArgs` | `[]` | 追加的算子命令行参数 |
 | `resources` | requests `10m`/`64Mi`，limits `256Mi` 内存 | 算子资源 |
 | `imagePullSecrets`、`nodeSelector`、`tolerations`、`affinity`、`podAnnotations`、`podLabels` | 空 | 常规调度与元数据 |
@@ -76,4 +76,6 @@ kubectl get ffs -A
 
 ## 权限与缓存
 
-Chart 的 ClusterRole 授予：`configmaps`/`namespaces`/`persistentvolumeclaims`/`pods` 只读，`pods/log` get，`secrets`/`services`/`deployments`/`httproutes`/`agentgatewaypolicies`/`fileservers` 读写。算子的缓存只保存带 `app.kubernetes.io/managed-by=fileserver` 的 Secret / Service / Deployment / HTTPRoute 和算子命名空间的 ConfigMap。
+Chart 的 ClusterRole 遵循最小权限原则：`configmaps`/`namespaces`/`persistentvolumeclaims`/`pods` 只读，`pods/log` get，`secrets`/`services`/`deployments` 仅 `get/list/watch/create/patch`（依靠 `OwnerReference` 级联删除），`httproutes`/`fileservers` 读写（无 `update`），`agentgatewaypolicies` 仅 `create/patch/delete`。开启 `leaderElection` 时仅在算子命名空间内授予 `coordination.k8s.io/leases` 与 `events`。
+
+算子缓存仅保留带 `app.kubernetes.io/managed-by=fileserver` 的 `Pod` / `Secret` / `Service` / `Deployment` / `HTTPRoute` 及算子命名空间的 `ConfigMap`，通过 `DefaultTransform` 剥离 `ManagedFields` 与 `last-applied-configuration`，按对象裁剪未使用的 `Pod.Spec`、`PVC.Status/Resources`、`Deployment.Spec.Template.Spec`、`HTTPRoute.Status` 等大字段，并通过 `FieldIndexer` 对 `FileServer` 引用和 `ReadWriteMany`/可服务 `PVC` 建立 $O(1)$ 索引；两个控制器均以 `MaxConcurrentReconciles=16`、客户端 `QPS=50`/`Burst=100` 并发运行。

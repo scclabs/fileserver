@@ -28,11 +28,9 @@ rules:
   - services
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - agentgateway.dev
@@ -41,22 +39,16 @@ rules:
   verbs:
   - create
   - delete
-  - get
-  - list
   - patch
-  - update
-  - watch
 - apiGroups:
   - apps
   resources:
   - deployments
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - fileserver.scclabs.dev
@@ -68,7 +60,6 @@ rules:
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - fileserver.scclabs.dev
@@ -94,5 +85,4 @@ rules:
   - get
   - list
   - patch
-  - update
   - watch

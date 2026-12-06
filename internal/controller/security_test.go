@@ -33,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
@@ -134,7 +135,7 @@ func TestSecurityFailClosedExternalAuthAndInvalidAuthMode(t *testing.T) {
 		}
 	})
 
-	t.Run("InvalidAuthMode fails closed", func(t *testing.T) {
+	t.Run("InvalidAuthMode fails closed and deletes HTTPRoute and AgentgatewayPolicy", func(t *testing.T) {
 		fs := &v1.FileServer{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "bad-auth",
@@ -149,8 +150,9 @@ func TestSecurityFailClosedExternalAuthAndInvalidAuthMode(t *testing.T) {
 			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(1))},
 		}
 		route := &gwv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
+		pol := externalAuthPolicyRef(ns, name)
 		cl := fake.NewClientBuilder().WithScheme(s).
-			WithObjects(cm, pvc, fs, dep, route).
+			WithObjects(cm, pvc, fs, dep, route, pol).
 			WithStatusSubresource(&v1.FileServer{}).Build()
 		r := &FileServerReconciler{
 			Client: cl, Scheme: s, Config: &config.Loader{Reader: cl, Namespace: configNamespace},
@@ -170,6 +172,9 @@ func TestSecurityFailClosedExternalAuthAndInvalidAuthMode(t *testing.T) {
 		}
 		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(route), route); !apierrors.IsNotFound(err) {
 			t.Fatalf("HTTPRoute still exists (err=%v), want deleted", err)
+		}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(pol), externalAuthPolicyRef(ns, name)); !apierrors.IsNotFound(err) {
+			t.Fatalf("AgentgatewayPolicy still exists (err=%v), want deleted", err)
 		}
 	})
 }
@@ -226,12 +231,15 @@ func TestSecurityDufsInjectionGuardsAndSecretOwnership(t *testing.T) {
 		}
 	}
 
-	// 3. boundedName never starts with '-'.
+	// 3. boundedName never starts with '-' or '.'.
 	if got := boundedName(strings.Repeat("-", 80), 63); strings.HasPrefix(got, "-") {
 		t.Errorf("boundedName produced leading dash: %q", got)
 	}
+	if got := boundedName("-."+strings.Repeat("a", 80), 63); strings.HasPrefix(got, "-") || strings.HasPrefix(got, ".") {
+		t.Errorf("boundedName did not trim leading -/.: %q", got)
+	}
 
-	// 4. ensureSecret refuses foreign-controlled secret and rejects unsafe passwords.
+	// 4. ensureSecret refuses foreign-controlled secret (even when unlabelled / hidden from filtered cache).
 	s := benchScheme()
 	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "ns-a", UID: "uid-fs"}}
 	foreignSecret := &corev1.Secret{
@@ -249,6 +257,25 @@ func TestSecurityDufsInjectionGuardsAndSecretOwnership(t *testing.T) {
 	r := &FileServerReconciler{Client: cl, Scheme: s}
 	if _, err := r.ensureSecret(context.Background(), fs); err == nil {
 		t.Fatal("ensureSecret adopted a Secret controlled by another object")
+	}
+
+	// Simulate filtered cache (empty) + APIReader seeing an unlabelled foreign/opaque Secret.
+	emptyCache := fake.NewClientBuilder().WithScheme(s).WithObjects(fs).Build()
+	apiWithForeign := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, foreignSecret).Build()
+	rFiltered := &FileServerReconciler{Client: emptyCache, APIReader: apiWithForeign, Scheme: s}
+	if _, err := rFiltered.ensureSecret(context.Background(), fs); err == nil {
+		t.Fatal("ensureSecret bypassed foreign-controller guard when filtered cache returned NotFound")
+	}
+
+	opaqueSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: v1.SecretName, Namespace: "ns-a"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"token": []byte("unrelated")},
+	}
+	apiWithOpaque := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, opaqueSecret).Build()
+	rOpaque := &FileServerReconciler{Client: emptyCache, APIReader: apiWithOpaque, Scheme: s}
+	if _, err := rOpaque.ensureSecret(context.Background(), fs); err == nil {
+		t.Fatal("ensureSecret overwrote an unlabelled Opaque Secret")
 	}
 
 	if isSafePassword([]byte("bad@/:rw")) || isSafePassword([]byte("bad,pass")) || isSafePassword([]byte("bad\npass")) || isSafePassword(nil) {
@@ -361,5 +388,61 @@ func TestCacheTransformsAndFieldIndexes(t *testing.T) {
 	if !slices.Contains(gotNames, types.NamespacedName{Namespace: "ns1", Name: "pvc-claim-00003"}) ||
 		!slices.Contains(gotNames, types.NamespacedName{Namespace: "ns1", Name: v1.DefaultName}) {
 		t.Fatalf("unexpected enqueued FileServers: %+v", gotNames)
+	}
+}
+
+func TestSecurityHTTPRouteDriftHealingAndCacheTransform(t *testing.T) {
+	route := &gwv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "fileserver-files-default",
+			Namespace:   "tenant-a",
+			Generation:  1,
+			Labels:      map[string]string{labelManagedBy: managedBy, "policy": "ext-auth"},
+			Annotations: map[string]string{"example.com/auth": "external", corev1.LastAppliedConfigAnnotation: `{"big":"json"}`},
+		},
+		Spec: gwv1.HTTPRouteSpec{
+			Hostnames: []gwv1.Hostname{"files-tenant-a.example.com"},
+		},
+		Status: gwv1.HTTPRouteStatus{
+			RouteStatus: gwv1.RouteStatus{
+				Parents: []gwv1.RouteParentStatus{{ControllerName: "gateway.example.com"}},
+			},
+		},
+	}
+
+	out, err := httpRouteCacheTransform(route.DeepCopy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := out.(*gwv1.HTTPRoute)
+	if tr.Annotations["example.com/auth"] != "external" || tr.Labels["policy"] != "ext-auth" {
+		t.Fatalf("httpRouteCacheTransform dropped policy metadata: labels=%v annotations=%v", tr.Labels, tr.Annotations)
+	}
+	if tr.Annotations[corev1.LastAppliedConfigAnnotation] != "" || len(tr.Status.Parents) != 0 || len(tr.Spec.Hostnames) != 0 {
+		t.Fatalf("httpRouteCacheTransform kept heavy fields: %+v", tr)
+	}
+
+	pred := httpRouteWatchPredicate()
+	// Status-only update (same generation, labels, annotations) is ignored.
+	statusOnly := route.DeepCopy()
+	statusOnly.Status.Parents = append(statusOnly.Status.Parents, gwv1.RouteParentStatus{ControllerName: "other"})
+	if pred.Update(event.UpdateEvent{ObjectOld: route, ObjectNew: statusOnly}) {
+		t.Fatal("httpRouteWatchPredicate fired on status-only update")
+	}
+	// Label tampering triggers heal.
+	labelTampered := route.DeepCopy()
+	delete(labelTampered.Labels, "policy")
+	if !pred.Update(event.UpdateEvent{ObjectOld: route, ObjectNew: labelTampered}) {
+		t.Fatal("httpRouteWatchPredicate ignored label drift")
+	}
+	// Annotation tampering triggers heal.
+	annTampered := route.DeepCopy()
+	delete(annTampered.Annotations, "example.com/auth")
+	if !pred.Update(event.UpdateEvent{ObjectOld: route, ObjectNew: annTampered}) {
+		t.Fatal("httpRouteWatchPredicate ignored annotation drift")
+	}
+	// Delete triggers recreate.
+	if !pred.Delete(event.DeleteEvent{Object: route}) {
+		t.Fatal("httpRouteWatchPredicate ignored delete")
 	}
 }

@@ -125,7 +125,7 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	loader := &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
 	Expect((&FileServerReconciler{
-		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Config: loader, Activity: activity.get,
+		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Config: loader, Activity: activity.get,
 	}).SetupWithManager(mgr)).To(Succeed())
 	Expect((&VolumeReconciler{
 		Client: mgr.GetClient(), Config: loader,

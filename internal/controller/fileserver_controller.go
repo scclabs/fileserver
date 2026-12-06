@@ -115,10 +115,11 @@ type appliedSnapshot struct {
 // in use and scales it to zero after idleTimeout.
 type FileServerReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Config   *config.Loader
-	Activity ActivityFunc
-	Now      func() time.Time
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+	Config    *config.Loader
+	Activity  ActivityFunc
+	Now       func() time.Time
 
 	indexed bool
 	applied sync.Map // types.NamespacedName -> appliedSnapshot
@@ -256,9 +257,6 @@ func (r *FileServerReconciler) reconcileAuth(
 		if !externalProtected {
 			recordFailed(fs, orig, "ExternalAuthUnconfigured",
 				"authMode is External but neither externalAuth.verifyURL nor gateway policy labels/annotations are configured", log)
-			if err := r.deleteRouteAndPolicy(ctx, fs.Namespace, name, true); err != nil {
-				return nil, true, err
-			}
 			return nil, true, r.failAndStop(ctx, fs, orig, name)
 		}
 		return nil, false, nil
@@ -670,12 +668,21 @@ func isSafePassword(pw []byte) bool {
 }
 
 func (r *FileServerReconciler) ensureSecret(ctx context.Context, fs *v1.FileServer) (*corev1.Secret, error) {
+	key := types.NamespacedName{Namespace: fs.Namespace, Name: secretName(fs)}
 	s := &corev1.Secret{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: secretName(fs)}, s)
+	err := r.Get(ctx, key, s)
+	if apierrors.IsNotFound(err) && r.APIReader != nil {
+		// Secret cache is filtered by managed-by label, so fall back to an
+		// uncached read on cold creation to detect foreign-owned or unlabelled Secrets.
+		err = r.APIReader.Get(ctx, key, s)
+	}
 	if err == nil {
 		ref := metav1.GetControllerOf(s)
 		if ref != nil && (ref.Kind != "FileServer" || ref.Name != fs.Name) {
 			return nil, fmt.Errorf("secret %s/%s is controlled by %s/%s", fs.Namespace, s.Name, ref.Kind, ref.Name)
+		}
+		if ref == nil && s.Type != corev1.SecretTypeBasicAuth {
+			return nil, fmt.Errorf("secret %s/%s already exists with type %q", fs.Namespace, s.Name, s.Type)
 		}
 		if (ref == nil || metav1.IsControlledBy(s, fs)) && s.Type == corev1.SecretTypeBasicAuth && isSafePassword(s.Data[corev1.BasicAuthPasswordKey]) {
 			return s, nil
@@ -1101,7 +1108,7 @@ func (r *FileServerReconciler) failAndStop(ctx context.Context, fs, orig *v1.Fil
 			return err
 		}
 	}
-	if err := r.deleteRouteAndPolicy(ctx, fs.Namespace, name, false); err != nil {
+	if err := r.deleteRouteAndPolicy(ctx, fs.Namespace, name, true); err != nil {
 		return err
 	}
 	if statusEqual(orig.Status, fs.Status) {
@@ -1117,7 +1124,7 @@ func boundedName(s string, limit int) string {
 		return s
 	}
 	sum := sha256.Sum256([]byte(s))
-	prefix := strings.TrimRight(s[:limit-9], "-.")
+	prefix := strings.Trim(s[:limit-9], "-.")
 	if prefix == "" {
 		prefix = "x"
 	}
@@ -1303,7 +1310,7 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
 		Owns(&appsv1.Deployment{}, builder.WithPredicates(deploymentPredicate)).
 		Owns(&corev1.Service{}, builder.WithPredicates(servicePredicate)).
-		Owns(&gwv1.HTTPRoute{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Owns(&gwv1.HTTPRoute{}, builder.WithPredicates(httpRouteWatchPredicate())).
 		Owns(&corev1.Secret{}, builder.WithPredicates(secretPredicate)).
 		Watches(&corev1.PersistentVolumeClaim{}, byPVC, builder.WithPredicates(pvcPredicate)).
 		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(
@@ -1311,4 +1318,21 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: defaultMaxConcurrentReconciles}).
 		Named("fileserver").
 		Complete(r)
+}
+
+func httpRouteWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldRoute, ok1 := e.ObjectOld.(*gwv1.HTTPRoute)
+			newRoute, ok2 := e.ObjectNew.(*gwv1.HTTPRoute)
+			if !ok1 || !ok2 {
+				return false
+			}
+			return oldRoute.Generation != newRoute.Generation ||
+				!maps.Equal(oldRoute.Labels, newRoute.Labels) ||
+				!maps.Equal(oldRoute.Annotations, newRoute.Annotations)
+		},
+	}
 }

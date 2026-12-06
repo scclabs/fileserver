@@ -138,10 +138,11 @@ func main() {
 	}
 	loader := &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace, Name: configName}
 	if err := (&controller.FileServerReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Config:   loader,
-		Activity: controller.LogActivity(clientset),
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+		Config:    loader,
+		Activity:  controller.LogActivity(clientset),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "fileserver")
 		os.Exit(1)

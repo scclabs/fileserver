@@ -234,7 +234,6 @@ func httpRouteCacheTransform(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	route.Annotations = nil
 	route.Finalizers = nil
 	route.Spec = gwv1.HTTPRouteSpec{}
 	route.Status = gwv1.HTTPRouteStatus{}

@@ -63,6 +63,10 @@ test: manifests generate fmt vet setup-envtest ## Run the tests against envtest.
 build: manifests generate fmt vet ## Build the manager binary.
 	go build -o bin/manager cmd/main.go
 
+.PHONY: build-cli
+build-cli: ## Build the kubectl-ffs CLI binary.
+	go build -o bin/kubectl-ffs ./cmd/kubectl-ffs
+
 .PHONY: run
 run: manifests generate fmt vet ## Run the operator from your host against the current kubeconfig context.
 	go run ./cmd/main.go --config-namespace "$(CONFIG_NAMESPACE)" --config-name "$(CONFIG_NAME)"

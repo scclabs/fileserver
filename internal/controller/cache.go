@@ -23,7 +23,9 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -44,6 +46,10 @@ const (
 	idxPVCAutoServable = "status.autoServable"
 	// idxPVCRWXNamespace indexes ReadWriteMany PVCs by namespace for VolumeReconciler.
 	idxPVCRWXNamespace = "spec.rwxNamespace"
+	// idxFileServerHostname indexes FileServer objects by lowercased spec.hostname.
+	idxFileServerHostname = "spec.hostname"
+	// idxFileServerSecret indexes FileServer objects by "<ns>/<credentialsSecretRef.name>".
+	idxFileServerSecret = "spec.credentialsSecretRef"
 
 	fileServerAnnotationPrefix = "fileserver.scclabs.dev/"
 )
@@ -78,9 +84,17 @@ func CacheOptions(configNamespace string) cache.Options {
 				Label:     managed,
 				Transform: serviceCacheTransform,
 			},
+			&networkingv1.NetworkPolicy{}: {
+				Label:     managed,
+				Transform: stripCommonMetadata,
+			},
 			&gwv1.HTTPRoute{}: {
 				Label:     managed,
 				Transform: httpRouteCacheTransform,
+			},
+			&gwv1.ReferenceGrant{}: {
+				Label:     managed,
+				Transform: stripCommonMetadata,
 			},
 			&corev1.Namespace{}: {
 				Transform: namespaceCacheTransform,
@@ -130,7 +144,39 @@ func podCacheTransform(obj any) (any, error) {
 	pod.OwnerReferences = nil
 	pod.Finalizers = nil
 	pod.Spec = corev1.PodSpec{}
-	pod.Status = corev1.PodStatus{Phase: pod.Status.Phase}
+
+	var conds []corev1.PodCondition
+	for i := range pod.Status.Conditions {
+		c := &pod.Status.Conditions[i]
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse {
+			conds = append(conds, corev1.PodCondition{
+				Type:    c.Type,
+				Status:  c.Status,
+				Reason:  c.Reason,
+				Message: c.Message,
+			})
+		}
+	}
+	var cStatuses []corev1.ContainerStatus
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			cStatuses = append(cStatuses, corev1.ContainerStatus{
+				Name: cs.Name,
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{
+						Reason:  cs.State.Waiting.Reason,
+						Message: cs.State.Waiting.Message,
+					},
+				},
+			})
+		}
+	}
+	pod.Status = corev1.PodStatus{
+		Phase:             pod.Status.Phase,
+		Conditions:        conds,
+		ContainerStatuses: cStatuses,
+	}
 	return pod, nil
 }
 
@@ -155,7 +201,9 @@ func pvcCacheTransform(obj any) (any, error) {
 	pvc.Spec = corev1.PersistentVolumeClaimSpec{
 		AccessModes: pvc.Spec.AccessModes,
 	}
-	pvc.Status = corev1.PersistentVolumeClaimStatus{}
+	pvc.Status = corev1.PersistentVolumeClaimStatus{
+		Phase: pvc.Status.Phase,
+	}
 	return pvc, nil
 }
 
@@ -169,10 +217,14 @@ func deploymentCacheTransform(obj any) (any, error) {
 	}
 	dep.Annotations = nil
 	dep.Finalizers = nil
-	served := dep.Spec.Template.Annotations[annotationServedVolumes]
-	var tmplAnns map[string]string
-	if served != "" {
-		tmplAnns = map[string]string{annotationServedVolumes: served}
+	tmplAnns := make(map[string]string)
+	for _, k := range []string{annotationServedVolumes, annotationCredentialsHash, annotationWorkloadConfig} {
+		if val := dep.Spec.Template.Annotations[k]; val != "" {
+			tmplAnns[k] = val
+		}
+	}
+	if len(tmplAnns) == 0 {
+		tmplAnns = nil
 	}
 	dep.Spec = appsv1.DeploymentSpec{
 		Replicas: dep.Spec.Replicas,
@@ -198,9 +250,19 @@ func secretCacheTransform(obj any) (any, error) {
 	sec.Annotations = nil
 	sec.Finalizers = nil
 	if len(sec.Data) > 0 {
-		pw := sec.Data[corev1.BasicAuthPasswordKey]
-		if len(pw) > 0 {
-			sec.Data = map[string][]byte{corev1.BasicAuthPasswordKey: pw}
+		kept := make(map[string][]byte, 4)
+		for _, k := range []string{
+			corev1.BasicAuthUsernameKey,
+			corev1.BasicAuthPasswordKey,
+			v1.SecretReadOnlyUsernameKey,
+			v1.SecretReadOnlyPasswordKey,
+		} {
+			if len(sec.Data[k]) > 0 {
+				kept[k] = sec.Data[k]
+			}
+		}
+		if len(kept) > 0 {
+			sec.Data = kept
 		} else {
 			sec.Data = nil
 		}
@@ -236,7 +298,33 @@ func httpRouteCacheTransform(obj any) (any, error) {
 	}
 	route.Finalizers = nil
 	route.Spec = gwv1.HTTPRouteSpec{}
-	route.Status = gwv1.HTTPRouteStatus{}
+	var parents []gwv1.RouteParentStatus
+	if len(route.Status.Parents) > 0 {
+		parents = make([]gwv1.RouteParentStatus, 0, len(route.Status.Parents))
+		for i := range route.Status.Parents {
+			p := &route.Status.Parents[i]
+			var conds []metav1.Condition
+			for j := range p.Conditions {
+				c := &p.Conditions[j]
+				if c.Type == string(gwv1.RouteConditionAccepted) || c.Type == string(gwv1.RouteConditionResolvedRefs) {
+					conds = append(conds, metav1.Condition{
+						Type:    c.Type,
+						Status:  c.Status,
+						Reason:  c.Reason,
+						Message: c.Message,
+					})
+				}
+			}
+			parents = append(parents, gwv1.RouteParentStatus{
+				ParentRef:      p.ParentRef,
+				ControllerName: p.ControllerName,
+				Conditions:     conds,
+			})
+		}
+	}
+	route.Status = gwv1.HTTPRouteStatus{
+		RouteStatus: gwv1.RouteStatus{Parents: parents},
+	}
 	return route, nil
 }
 
@@ -302,6 +390,22 @@ func pvcRWXNamespaceIndexKey(obj client.Object) []string {
 		return nil
 	}
 	return []string{pvc.Namespace}
+}
+
+func fileServerHostnameIndexKey(obj client.Object) []string {
+	fs, ok := obj.(*v1.FileServer)
+	if !ok || fs.Spec.Hostname == "" {
+		return nil
+	}
+	return []string{strings.ToLower(fs.Spec.Hostname)}
+}
+
+func fileServerSecretIndexKey(obj client.Object) []string {
+	fs, ok := obj.(*v1.FileServer)
+	if !ok || fs.Spec.CredentialsSecretRef == nil || fs.Spec.CredentialsSecretRef.Name == "" {
+		return nil
+	}
+	return []string{claimIndexKey(fs.Namespace, fs.Spec.CredentialsSecretRef.Name)}
 }
 
 func configMapChangedPredicate(ns, name string) predicate.Predicate {

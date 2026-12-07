@@ -56,7 +56,7 @@ type VolumeReconciler struct {
 
 // AutoFileServerName is the FileServer the operator creates for a claim.
 func AutoFileServerName(claim string) string {
-	return boundedName(v1.AutoFileServerPrefix+claim, 253)
+	return config.BoundedName(v1.AutoFileServerPrefix+claim, 253)
 }
 
 func (r *VolumeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -108,18 +108,18 @@ func (r *VolumeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// (annotations) and other spec fields set by users are kept.
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": v1.GroupVersion.String(),
-		"kind":       "FileServer",
+		fieldKind:    "FileServer",
 		"metadata": map[string]any{
-			"name":      key.Name,
+			fieldName:   key.Name,
 			"namespace": key.Namespace,
 			"labels":    map[string]any{labelManagedBy: managedBy},
 			"ownerReferences": []any{map[string]any{
-				"apiVersion": "v1", "kind": "PersistentVolumeClaim",
-				"name": pvc.Name, "uid": string(pvc.UID),
+				"apiVersion": "v1", fieldKind: "PersistentVolumeClaim",
+				fieldName: pvc.Name, "uid": string(pvc.UID),
 				"controller": true, "blockOwnerDeletion": true,
 			}},
 		},
-		"spec": map[string]any{
+		fieldSpec: map[string]any{
 			"volumes":  []any{pvc.Name},
 			"authMode": cfg.FileServer.DefaultAuthMode,
 		},

@@ -24,6 +24,10 @@ const (
 	// SecretName is the Secret that holds the basic auth username and password
 	// of a file server. The operator creates it in the file server's namespace.
 	SecretName = "fileserver-credentials"
+	// SecretReadOnlyUsernameKey is the optional Secret data key for a read-only Basic user.
+	SecretReadOnlyUsernameKey = "readOnlyUsername"
+	// SecretReadOnlyPasswordKey is the optional Secret data key for a read-only Basic password.
+	SecretReadOnlyPasswordKey = "readOnlyPassword"
 	// AnnotationLastActive is a client heartbeat on a FileServer (RFC3339).
 	// The file server runs while the heartbeat is recent.
 	AnnotationLastActive = "fileserver.scclabs.dev/last-active"
@@ -47,4 +51,18 @@ const (
 	// AnnotationSubPath restricts serving a PersistentVolumeClaim to a relative
 	// sub-directory inside the claim.
 	AnnotationSubPath = "fileserver.scclabs.dev/subpath"
+	// AnnotationRunAsUser overrides the dufs container UID from a PVC annotation
+	// when not explicitly set in FileServer.spec.pod.securityContext.
+	AnnotationRunAsUser = "fileserver.scclabs.dev/run-as-user"
+	// AnnotationRunAsGroup overrides the dufs container GID from a PVC annotation
+	// when not explicitly set in FileServer.spec.pod.securityContext.
+	AnnotationRunAsGroup = "fileserver.scclabs.dev/run-as-group"
+	// AnnotationFSGroup overrides the dufs pod fsGroup from a PVC annotation
+	// when not explicitly set in FileServer.spec.pod.securityContext.
+	AnnotationFSGroup = "fileserver.scclabs.dev/fs-group"
+
+	// ConditionReady reports whether the FileServer workload is ready to serve requests.
+	ConditionReady = "Ready"
+	// ConditionRouteAccepted reports whether the Gateway accepted and resolved the HTTPRoute.
+	ConditionRouteAccepted = "RouteAccepted"
 )

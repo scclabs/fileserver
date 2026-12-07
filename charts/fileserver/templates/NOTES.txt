@@ -5,7 +5,11 @@ namespace fileserver.scclabs.dev/enabled=true to also get one FileServer per
 ReadWriteMany claim (pvc-<claim>). The file servers are served at:
 
   {{- if and .Values.config.gateway.name .Values.config.gateway.domain }}
+  {{- if eq (.Values.config.gateway.routingMode | default "Subdomain") "Path" }}
+  https://{{ .Values.config.gateway.domain }}{{ if and .Values.config.gateway.port (ne (int .Values.config.gateway.port) 443) }}:{{ .Values.config.gateway.port }}{{ end }}{{ trimSuffix "/" (.Values.config.gateway.pathPrefix | default "") }}/<namespace>
+  {{- else }}
   https://{{ .Values.config.fileServer.hostPrefix }}<namespace>.{{ .Values.config.gateway.domain }}{{ if and .Values.config.gateway.port (ne (int .Values.config.gateway.port) 443) }}:{{ .Values.config.gateway.port }}{{ end }}
+  {{- end }}
   through the Gateway {{ .Values.config.gateway.namespace | default "<namespace>" }}/{{ .Values.config.gateway.name }}
   {{- else }}
   Not published: set config.gateway.name and config.gateway.domain to publish the file servers.

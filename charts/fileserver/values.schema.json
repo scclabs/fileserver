@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "nameOverride": { "type": "string" },
+    "fullnameOverride": { "type": "string" },
+    "replicas": { "type": "integer", "minimum": 0 },
+    "leaderElection": { "type": "boolean" },
+    "podDisruptionBudget": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minAvailable": { "type": ["integer", "string", "null"] },
+        "maxUnavailable": { "type": ["integer", "string", "null"] }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "secure": { "type": "boolean" },
+        "serviceMonitor": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "interval": { "type": "string" },
+            "scrapeTimeout": { "type": "string" },
+            "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "operatorNetworkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "metricsFrom": { "type": "array" }
+      }
+    },
+    "extraArgs": { "type": "array", "items": { "type": "string" } },
+    "resources": { "type": "object" },
+    "imagePullSecrets": { "type": "array" },
+    "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
+    "tolerations": { "type": "array" },
+    "affinity": { "type": "object" },
+    "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
+    "podLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+    "config": {
+      "type": "object",
+      "properties": {
+        "gateway": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "namespace": { "type": "string" },
+            "sectionName": { "type": "string" },
+            "domain": { "type": "string" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "routingMode": { "type": "string", "enum": ["Subdomain", "Path"] },
+            "pathPrefix": { "type": "string" },
+            "allowCustomHostname": { "type": "boolean" },
+            "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+            "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        },
+        "fileServer": {
+          "type": "object",
+          "properties": {
+            "image": { "type": "string", "minLength": 1 },
+            "idleTimeout": { "type": "string" },
+            "hostPrefix": { "type": "string" },
+            "defaultAuthMode": { "type": "string", "enum": ["Basic", "External"] },
+            "mountAtRoot": { "type": "boolean" },
+            "capabilities": {
+              "type": "object",
+              "properties": {
+                "allowUpload": { "type": "boolean" },
+                "allowDelete": { "type": "boolean" },
+                "allowSearch": { "type": "boolean" },
+                "allowArchive": { "type": "boolean" },
+                "allowSymlink": { "type": "boolean" },
+                "enableCORS": { "type": "boolean" },
+                "hidden": {
+                  "type": "array",
+                  "maxItems": 64,
+                  "items": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^-,$][^,$]*$" }
+                }
+              }
+            },
+            "pod": {
+              "type": "object",
+              "properties": {
+                "resources": { "type": "object" },
+                "securityContext": {
+                  "type": "object",
+                  "properties": {
+                    "runAsUser": { "type": ["integer", "null"], "minimum": 0 },
+                    "runAsGroup": { "type": ["integer", "null"], "minimum": 0 },
+                    "fsGroup": { "type": ["integer", "null"], "minimum": 0 },
+                    "fsGroupChangePolicy": { "type": ["string", "null"], "enum": ["OnRootMismatch", "Always", null] },
+                    "runAsNonRoot": { "type": ["boolean", "null"] }
+                  }
+                },
+                "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
+                "tolerations": { "type": "array" },
+                "affinity": { "type": "object" },
+                "priorityClassName": { "type": "string" },
+                "imagePullSecrets": { "type": "array" },
+                "terminationGracePeriodSeconds": { "type": ["integer", "null"], "minimum": 0 }
+              }
+            }
+          }
+        },
+        "externalAuth": {
+          "type": "object",
+          "properties": {
+            "provider": { "type": "string", "enum": ["Agentgateway", "EnvoyGateway"] },
+            "verifyURL": { "type": "string" },
+            "verifyPath": { "type": "string" },
+            "audience": { "type": "string" },
+            "scope": { "type": "string" }
+          }
+        },
+        "networkPolicy": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "gatewayNamespaceSelector": { "type": "object", "additionalProperties": { "type": "string" } },
+            "gatewayPodSelector": { "type": "object", "additionalProperties": { "type": "string" } },
+            "allowActivator": { "type": "boolean" },
+            "allowSameNamespace": { "type": "boolean" },
+            "egressPolicy": { "type": "string", "enum": ["DenyAll", "AllowAll"] }
+          }
+        },
+        "activator": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "serviceName": { "type": "string" },
+            "serviceNamespace": { "type": "string" },
+            "servicePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "wakeTimeout": { "type": "string" },
+            "proxyAllTraffic": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}

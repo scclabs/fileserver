@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -28,7 +27,6 @@ import (
 	"maps"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,16 +34,18 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	klabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -59,6 +59,7 @@ import (
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
+	"github.com/scclabs/fileserver/internal/metrics"
 )
 
 const (
@@ -67,6 +68,7 @@ const (
 	// fileServerServicePort is the port of the file server Service.
 	fileServerServicePort = 80
 	fileServerUser        = "fileserver"
+	defaultReadOnlyUser   = "fileserver-ro"
 	// labelInstance identifies the file server pods and service.
 	labelInstance = "app.kubernetes.io/instance"
 	// labelManagedBy and labelComponent mark the objects of a file server.
@@ -79,6 +81,10 @@ const (
 	labelTrue = "true"
 	// annotationServedVolumes on the pod template restarts dufs when volumes change.
 	annotationServedVolumes = "fileserver.scclabs.dev/volumes"
+	// annotationCredentialsHash triggers a pod rollout whenever credentials change.
+	annotationCredentialsHash = "fileserver.scclabs.dev/credentials-hash"
+	// annotationWorkloadConfig triggers a pod rollout whenever pod/capabilities/path config changes.
+	annotationWorkloadConfig = "fileserver.scclabs.dev/config-hash"
 	// rootVolumeName is the scratch emptyDir at /data; the volumes are mounted under it.
 	rootVolumeName = "root"
 	// fileServerContainer is the dufs container, also the name of its binary.
@@ -89,59 +95,100 @@ const (
 	podLogTimeout = 5 * time.Second
 	// defaultMaxConcurrentReconciles tunes parallel controller worker throughput.
 	defaultMaxConcurrentReconciles = 16
+
+	fieldGroup          = "group"
+	fieldKind           = "kind"
+	fieldName           = "name"
+	fieldSpec           = "spec"
+	kindHTTPRoute       = "HTTPRoute"
+	kindService         = "Service"
+	headerAuthorization = "Authorization"
+	headerKubeportNS    = "X-Kubeport-Namespace"
+	dufsDataDir         = "/data"
 )
 
 // ActivityFunc returns the time of the latest request served by a running
 // file server pod (zero when unknown). It reads the dufs access log.
 type ActivityFunc func(ctx context.Context, namespace, pod string, since time.Time) (time.Time, error)
 
+// InFlightChecker reports whether the activator currently has active proxied requests
+// for a FileServer so it is not scaled to zero mid-transfer.
+type InFlightChecker interface {
+	IsActive(namespace, name string) bool
+}
+
 type appliedSnapshot struct {
-	fsUID       types.UID
-	fsGen       int64
-	authMode    v1.FileServerAuthMode
-	cfgVer      uint64
-	mountsFP    string
-	replicas    int32
-	published   bool
-	extPolicy   bool
-	secretRV    string
-	depRV       string
-	depReplicas int32
-	svcRV       string
-	routeRV     string
+	fsUID            types.UID
+	fsGen            int64
+	authMode         v1.FileServerAuthMode
+	cfgVer           uint64
+	mountsFP         string
+	workloadFP       string
+	credHash         string
+	replicas         int32
+	published        bool
+	extPolicy        bool
+	extProvider      string
+	netPolEnabled    bool
+	backendActivator bool
+	routePath        string
+	secretRV         string
+	depRV            string
+	depReplicas      int32
+	svcRV            string
+	routeGen         int64
+	routeMetaHash    string
+	netPolRV         string
+	extPolicyRV      string
 }
 
 // FileServerReconciler runs dufs for the volumes of a namespace while it is
 // in use and scales it to zero after idleTimeout.
 type FileServerReconciler struct {
 	client.Client
-	APIReader client.Reader
-	Scheme    *runtime.Scheme
-	Config    *config.Loader
-	Activity  ActivityFunc
-	Now       func() time.Time
+	APIReader         client.Reader
+	Scheme            *runtime.Scheme
+	Config            *config.Loader
+	Activity          ActivityFunc
+	Now               func() time.Time
+	Recorder          events.EventRecorder
+	InFlight          InFlightChecker
+	Metrics           *metrics.Collector
+	OperatorNamespace string
 
-	indexed bool
-	applied sync.Map // types.NamespacedName -> appliedSnapshot
+	indexed   bool
+	applied   sync.Map // types.NamespacedName -> appliedSnapshot
+	conflicts sync.Map // types.NamespacedName -> string (joined SecurityContext conflict keys)
 }
 
 // +kubebuilder:rbac:groups=fileserver.scclabs.dev,resources=fileservers,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=fileserver.scclabs.dev,resources=fileservers/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=fileserver.scclabs.dev,resources=fileservers/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;secrets,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
+// +kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;patch;delete
-// +kubebuilder:rbac:groups=agentgateway.dev,resources=agentgatewaypolicies,verbs=create;patch;delete
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=referencegrants,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=agentgateway.dev,resources=agentgatewaypolicies,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=gateway.envoyproxy.io,resources=securitypolicies,verbs=get;list;watch;create;patch;delete
 
 func (r *FileServerReconciler) now() time.Time {
 	if r.Now != nil {
 		return r.Now()
 	}
 	return time.Now()
+}
+
+func clientInNamespace(ns string) client.InNamespace {
+	return client.InNamespace(ns)
 }
 
 func lastActive(fs *v1.FileServer) time.Time {
@@ -160,31 +207,51 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	fs := &v1.FileServer{}
 	if err := r.Get(ctx, req.NamespacedName, fs); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.applied.Delete(req.NamespacedName)
+			if cleanErr := r.cleanupOnDelete(ctx, req.NamespacedName); cleanErr != nil {
+				return ctrl.Result{}, cleanErr
+			}
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !fs.DeletionTimestamp.IsZero() {
-		r.applied.Delete(req.NamespacedName)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.cleanupOnDelete(ctx, req.NamespacedName)
 	}
 	cfg, err := r.Config.Get(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	orig := fs.DeepCopy()
-	name := workloadName(fs.Name)
+	name := config.WorkloadName(fs.Name)
 
-	if fs.Spec.AuthMode != "" && fs.Spec.AuthMode != v1.AuthModeBasic && fs.Spec.AuthMode != v1.AuthModeExternal {
-		recordFailed(fs, orig, "InvalidAuthMode", fmt.Sprintf("unsupported authMode %q", fs.Spec.AuthMode), log)
-		return ctrl.Result{}, r.failAndStop(ctx, fs, orig, name)
+	caps, failed, err := r.validateSpecAndCapabilities(ctx, fs, orig, name, cfg, log)
+	if err != nil || failed {
+		return ctrl.Result{}, err
+	}
+	if failed, err := r.validateCustomHostname(ctx, fs, orig, name, cfg, log); err != nil || failed {
+		return ctrl.Result{}, err
 	}
 
-	mounts, err := r.resolveMounts(ctx, fs)
+	mounts, skipped, pvcMap, err := r.resolveMounts(ctx, fs)
 	if err != nil {
-		return ctrl.Result{}, r.handleMountError(ctx, fs, orig, name, err, log)
+		return ctrl.Result{}, r.handleMountError(ctx, fs, orig, name, cfg, err, log)
 	}
-	secret, failed, err := r.reconcileAuth(ctx, fs, orig, cfg, name, log)
+	mountAtRoot := effectiveMountAtRoot(cfg, fs)
+	if mountAtRoot && len(mounts) > 1 {
+		msg := fmt.Sprintf("mountAtRoot requires at most 1 served volume, got %d", len(mounts))
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "InvalidMountAtRoot", msg)
+		recordFailed(fs, orig, "InvalidMountAtRoot", msg, log)
+		return ctrl.Result{}, r.failAndStop(ctx, fs, orig, name, cfg)
+	}
+
+	podCfg, scConflicts, err := resolvePodSettings(cfg, fs, mounts, pvcMap)
+	if err != nil {
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "InvalidSecurityContext", err.Error())
+		recordFailed(fs, orig, "InvalidSecurityContext", err.Error(), log)
+		return ctrl.Result{}, r.failAndStop(ctx, fs, orig, name, cfg)
+	}
+	r.syncSecurityContextEvents(req.NamespacedName, fs, scConflicts)
+
+	creds, failed, err := r.reconcileAuth(ctx, fs, orig, cfg, name, log)
 	if err != nil || failed {
 		return ctrl.Result{}, err
 	}
@@ -194,89 +261,244 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	idle := idleTimeoutFor(fs, cfg)
-	wantUp := !active.IsZero() && idle > 0 && now.Sub(active) < idle && len(mounts) > 0
-
-	sub := hostLabel(cfg.FileServer.HostPrefix, fs)
-	if err := r.reconcileWorkloads(ctx, req.NamespacedName, fs, cfg, name, sub, mounts, secret, dep, depFound, wantUp); err != nil {
-		return ctrl.Result{}, err
+	inFlight := r.InFlight != nil && r.InFlight.IsActive(fs.Namespace, fs.Name)
+	if inFlight && now.After(active) {
+		active = now
 	}
+	if !active.IsZero() {
+		fs.Status.LastActiveTime = &metav1.Time{Time: active.UTC().Truncate(time.Second)}
+	}
+
+	idle := idleTimeoutFor(fs, cfg)
+	wantUp := wantServerUp(fs, mounts, inFlight, idle, now, active)
 
 	externalAuth := fs.Spec.AuthMode == v1.AuthModeExternal
 	fp := servedMountsFingerprint(mounts, externalAuth)
-	updateFileServerStatus(fs, orig, cfg, sub, mounts, secret, dep, depFound, running, wantUp, fp, log)
+	pathPrefix := config.RoutePathPrefix(cfg, fs)
+	workloadFP := workloadConfigFingerprint(cfg, fs, mountAtRoot, caps, podCfg, pathPrefix)
+	credHash := ""
+	if creds != nil {
+		credHash = creds.CredHash
+	}
+
+	ready := isDeploymentReady(dep, depFound, running, fp, workloadFP, credHash)
+	useActivator := cfg.Activator.Enabled && (!wantUp || !ready || cfg.Activator.ProxyAllTraffic)
+
+	host := config.RouteHost(cfg, fs)
+	extURL := config.ExternalURL(cfg, fs)
+
+	if err := r.reconcileWorkloads(
+		ctx, req.NamespacedName, fs, cfg, name, host, pathPrefix,
+		mounts, creds, mountAtRoot, caps, podCfg, fp, workloadFP, credHash,
+		dep, depFound, wantUp, useActivator,
+	); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	r.computeFileServerStatus(ctx, fs, cfg, name, extURL, mounts, skipped, creds, wantUp, ready, pvcMap)
 	if !statusEqual(orig.Status, fs.Status) {
 		if err := r.Status().Patch(ctx, fs, client.MergeFrom(orig)); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	return nextReconcileResult(wantUp, running, r.Activity != nil, idle, now, active), nil
+	r.recordStatusSideEffects(fs, orig, now, log)
+	pollCreds := fs.Spec.CredentialsSecretRef != nil && wantUp
+	return nextReconcileResult(wantUp, fs.Spec.AlwaysOn, running, r.Activity != nil, pollCreds, idle, now, active), nil
+}
+
+func (r *FileServerReconciler) cleanupOnDelete(ctx context.Context, key types.NamespacedName) error {
+	r.applied.Delete(key)
+	r.conflicts.Delete(key)
+	r.Metrics.Delete(key)
+	cfg, err := r.Config.Get(ctx)
+	if err != nil {
+		return nil
+	}
+	if err := r.reconcileReferenceGrant(ctx, key.Namespace, cfg, false, key.Name); err != nil {
+		return err
+	}
+	return r.reconcileExtAuthReferenceGrant(ctx, key.Namespace, cfg, false, key.Name)
+}
+
+func (r *FileServerReconciler) syncSecurityContextEvents(key types.NamespacedName, fs *v1.FileServer, scConflicts []string) {
+	if len(scConflicts) == 0 {
+		r.conflicts.Delete(key)
+		return
+	}
+	conflictKey := strings.Join(scConflicts, ",")
+	if prev, loaded := r.conflicts.Load(key); loaded && prev.(string) == conflictKey {
+		return
+	}
+	for _, cKey := range scConflicts {
+		r.emitEvent(fs, corev1.EventTypeWarning, "SecurityContextConflict", "ResolveSecurityContext",
+			"Mounted PVCs have conflicting %s annotations; keeping default", cKey)
+	}
+	r.conflicts.Store(key, conflictKey)
+}
+
+func (r *FileServerReconciler) validateSpecAndCapabilities(
+	ctx context.Context, fs, orig *v1.FileServer, name string, cfg *config.Config, log logr.Logger,
+) (resolvedCapabilities, bool, error) {
+	if fs.Spec.AuthMode != "" && fs.Spec.AuthMode != v1.AuthModeBasic && fs.Spec.AuthMode != v1.AuthModeExternal {
+		msg := fmt.Sprintf("unsupported authMode %q", fs.Spec.AuthMode)
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "InvalidAuthMode", msg)
+		recordFailed(fs, orig, "InvalidAuthMode", msg, log)
+		return resolvedCapabilities{}, true, r.failAndStop(ctx, fs, orig, name, cfg)
+	}
+	if fs.Spec.Suspend && fs.Spec.AlwaysOn {
+		const msg = "spec.suspend and spec.alwaysOn cannot both be true"
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "InvalidSpec", msg)
+		recordFailed(fs, orig, "InvalidSpec", msg, log)
+		return resolvedCapabilities{}, true, r.failAndStop(ctx, fs, orig, name, cfg)
+	}
+	if fs.Spec.IdleTimeout != nil && fs.Spec.IdleTimeout.Duration <= 0 {
+		const msg = "spec.idleTimeout must be positive"
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "InvalidSpec", msg)
+		recordFailed(fs, orig, "InvalidSpec", msg, log)
+		return resolvedCapabilities{}, true, r.failAndStop(ctx, fs, orig, name, cfg)
+	}
+	caps, err := resolveCapabilities(cfg, fs)
+	if err != nil {
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "InvalidCapabilities", err.Error())
+		recordFailed(fs, orig, "InvalidCapabilities", err.Error(), log)
+		return resolvedCapabilities{}, true, r.failAndStop(ctx, fs, orig, name, cfg)
+	}
+	return caps, false, nil
+}
+
+func (r *FileServerReconciler) validateCustomHostname(
+	ctx context.Context, fs, orig *v1.FileServer, name string, cfg *config.Config, log logr.Logger,
+) (bool, error) {
+	if fs.Spec.Hostname == "" {
+		return false, nil
+	}
+	if !cfg.Gateway.AllowCustomHostname {
+		const msg = "spec.hostname is disabled by platform config (gateway.allowCustomHostname=false)"
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "HostnameNotAllowed", msg)
+		recordFailed(fs, orig, "HostnameNotAllowed", msg, log)
+		return true, r.failAndStop(ctx, fs, orig, name, cfg)
+	}
+	h := strings.ToLower(fs.Spec.Hostname)
+	d := strings.ToLower(cfg.Gateway.Domain)
+	if d != "" {
+		ownAuto := strings.ToLower(cfg.Gateway.Host(config.HostLabel(cfg.FileServer.HostPrefix, fs.Name, fs.Namespace)))
+		if h == d || (strings.HasSuffix(h, "."+d) &&
+			strings.HasPrefix(strings.TrimSuffix(h, "."+d), strings.ToLower(cfg.FileServer.HostPrefix)) &&
+			h != ownAuto) {
+			msg := fmt.Sprintf("spec.hostname %q collides with reserved operator domain/prefix", fs.Spec.Hostname)
+			r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "HostnameReserved", msg)
+			recordFailed(fs, orig, "HostnameReserved", msg, log)
+			return true, r.failAndStop(ctx, fs, orig, name, cfg)
+		}
+	}
+	list := &v1.FileServerList{}
+	if r.indexed {
+		if err := r.List(ctx, list, client.MatchingFields{idxFileServerHostname: h}); err != nil {
+			return false, err
+		}
+	} else {
+		if err := r.List(ctx, list); err != nil {
+			return false, err
+		}
+	}
+	for i := range list.Items {
+		other := &list.Items[i]
+		if !other.DeletionTimestamp.IsZero() || (other.Namespace == fs.Namespace && other.Name == fs.Name) ||
+			!strings.EqualFold(other.Spec.Hostname, fs.Spec.Hostname) {
+			continue
+		}
+		if fileServerTakesHostnamePrecedence(other, fs) {
+			msg := fmt.Sprintf("spec.hostname %q conflicts with FileServer %s/%s", fs.Spec.Hostname, other.Namespace, other.Name)
+			r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "HostnameConflict", msg)
+			recordFailed(fs, orig, "HostnameConflict", msg, log)
+			return true, r.failAndStop(ctx, fs, orig, name, cfg)
+		}
+	}
+	return false, nil
+}
+
+func fileServerTakesHostnamePrecedence(other, cur *v1.FileServer) bool {
+	if !other.CreationTimestamp.Equal(&cur.CreationTimestamp) {
+		return other.CreationTimestamp.Before(&cur.CreationTimestamp)
+	}
+	return other.Namespace+"/"+other.Name < cur.Namespace+"/"+cur.Name
+}
+
+func isDeploymentReady(dep *appsv1.Deployment, depFound, running bool, fp, workloadFP, credHash string) bool {
+	return running && depFound &&
+		dep.Status.UpdatedReplicas == dep.Status.Replicas &&
+		dep.Generation == dep.Status.ObservedGeneration &&
+		dep.Spec.Template.Annotations[annotationServedVolumes] == fp &&
+		dep.Spec.Template.Annotations[annotationWorkloadConfig] == workloadFP &&
+		(credHash == "" || dep.Spec.Template.Annotations[annotationCredentialsHash] == credHash)
+}
+
+func wantServerUp(fs *v1.FileServer, mounts []resolvedMount, inFlight bool, idle time.Duration, now, active time.Time) bool {
+	if fs.Spec.Suspend || len(mounts) == 0 {
+		return false
+	}
+	if fs.Spec.AlwaysOn || inFlight {
+		return true
+	}
+	return !active.IsZero() && idle > 0 && now.Sub(active) < idle
 }
 
 func idleTimeoutFor(fs *v1.FileServer, cfg *config.Config) time.Duration {
-	if fs.Spec.IdleTimeout != nil {
+	if fs.Spec.IdleTimeout != nil && fs.Spec.IdleTimeout.Duration > 0 {
 		return fs.Spec.IdleTimeout.Duration
 	}
 	return cfg.FileServer.IdleTimeout.Duration
 }
 
-func nextReconcileResult(wantUp, running, hasActivity bool, idle time.Duration, now, active time.Time) ctrl.Result {
+func nextReconcileResult(wantUp, alwaysOn, running, hasActivity, pollCreds bool, idle time.Duration, now, active time.Time) ctrl.Result {
 	if !wantUp {
 		return ctrl.Result{}
 	}
+	if alwaysOn {
+		if pollCreds {
+			return ctrl.Result{RequeueAfter: activityProbeInterval}
+		}
+		return ctrl.Result{}
+	}
+	if idle <= 0 {
+		if pollCreds {
+			return ctrl.Result{RequeueAfter: activityProbeInterval}
+		}
+		return ctrl.Result{}
+	}
 	remaining := max(idle-now.Sub(active)+10*time.Millisecond, time.Millisecond)
-	if running && hasActivity {
+	if (running && hasActivity) || pollCreds {
 		return ctrl.Result{RequeueAfter: min(remaining, activityProbeInterval)}
 	}
 	return ctrl.Result{RequeueAfter: remaining}
 }
 
 func (r *FileServerReconciler) handleMountError(
-	ctx context.Context, fs, orig *v1.FileServer, name string, err error, log logr.Logger,
+	ctx context.Context, fs, orig *v1.FileServer, name string, cfg *config.Config, err error, log logr.Logger,
 ) error {
 	if spe, ok := errors.AsType[*invalidSubPathError](err); ok {
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "InvalidSubPath", spe.Error())
 		recordFailed(fs, orig, "InvalidSubPath", spe.Error(), log)
-		return r.failAndStop(ctx, fs, orig, name)
+		return r.failAndStop(ctx, fs, orig, name, cfg)
 	}
 	if mne, ok := errors.AsType[*invalidMountNameError](err); ok {
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "InvalidMountName", mne.Error())
 		recordFailed(fs, orig, "InvalidMountName", mne.Error(), log)
-		return r.failAndStop(ctx, fs, orig, name)
+		return r.failAndStop(ctx, fs, orig, name, cfg)
 	}
 	if selErr, ok := errors.AsType[*invalidVolumeSelectorError](err); ok {
+		r.emitEvent(fs, corev1.EventTypeWarning, "Failed", "InvalidVolumeSelector", selErr.Error())
 		recordFailed(fs, orig, "InvalidVolumeSelector", selErr.Error(), log)
-		return r.failAndStop(ctx, fs, orig, name)
+		return r.failAndStop(ctx, fs, orig, name, cfg)
 	}
 	return err
 }
 
-func (r *FileServerReconciler) reconcileAuth(
-	ctx context.Context, fs, orig *v1.FileServer, cfg *config.Config, name string, log logr.Logger,
-) (*corev1.Secret, bool, error) {
-	if fs.Spec.AuthMode == v1.AuthModeExternal {
-		externalProtected := cfg.ExternalAuth.Configured() || len(cfg.Gateway.Labels) > 0 || len(cfg.Gateway.Annotations) > 0
-		if !externalProtected {
-			recordFailed(fs, orig, "ExternalAuthUnconfigured",
-				"authMode is External but neither externalAuth.verifyURL nor gateway policy labels/annotations are configured", log)
-			return nil, true, r.failAndStop(ctx, fs, orig, name)
-		}
-		return nil, false, nil
-	}
-	secret, err := r.ensureSecret(ctx, fs)
-	if err != nil {
-		return nil, false, err
-	}
-	if orig.Status.Phase != "" && orig.Status.Secret == "" {
-		if err := deleteIfExists(ctx, r.Client, externalAuthPolicyRef(fs.Namespace, name)); err != nil {
-			return nil, false, err
-		}
-	}
-	return secret, false, nil
-}
-
 func (r *FileServerReconciler) reconcileWorkloads(
 	ctx context.Context, key types.NamespacedName, fs *v1.FileServer, cfg *config.Config,
-	name, sub string, mounts []resolvedMount, secret *corev1.Secret,
-	dep *appsv1.Deployment, depFound, wantUp bool,
+	name, host, pathPrefix string, mounts []resolvedMount, creds *resolvedCredentials,
+	mountAtRoot bool, caps resolvedCapabilities, podCfg resolvedPodSettings,
+	fp, workloadFP, credHash string, dep *appsv1.Deployment, depFound, wantUp, useActivator bool,
 ) error {
 	replicas := int32(0)
 	if wantUp {
@@ -286,52 +508,57 @@ func (r *FileServerReconciler) reconcileWorkloads(
 	published := cfg.Gateway.Published()
 	externalAuth := fs.Spec.AuthMode == v1.AuthModeExternal
 	extPolicy := published && externalAuth && cfg.ExternalAuth.Configured()
-	if !published {
-		if err := r.deleteRouteAndPolicy(ctx, fs.Namespace, name, externalAuth); err != nil {
-			return err
-		}
-	} else if externalAuth && !cfg.ExternalAuth.Configured() {
-		if prev, ok := r.applied.Load(key); !ok || prev.(appliedSnapshot).extPolicy {
-			if err := deleteIfExists(ctx, r.Client, externalAuthPolicyRef(fs.Namespace, name)); err != nil {
-				return err
-			}
-		}
+	needActRG := published && useActivator
+	needEnvoyRG := extPolicy && cfg.ExternalAuth.Provider == config.ExternalAuthProviderEnvoyGateway
+
+	if err := r.deleteOwnedLegacyDeployment(ctx, fs, name); err != nil {
+		return err
 	}
 
-	// Upgrade hygiene: dotted FileServer names previously produced a dotted
-	// Deployment name (while Service creation failed). Remove any owned legacy
-	// Deployment before creating the DNS-label-safe Deployment so they never
-	// race on ReadWriteOnce claims.
-	if legacyName := boundedName("fileserver-files-"+fs.Name, 63); legacyName != name {
-		legacyDep := &appsv1.Deployment{}
-		err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: legacyName}, legacyDep)
-		if err == nil && metav1.IsControlledBy(legacyDep, fs) {
-			if delErr := r.Delete(ctx, legacyDep); delErr != nil && !apierrors.IsNotFound(delErr) {
-				return fmt.Errorf("delete legacy deployment %s: %w", legacyName, delErr)
-			}
-		} else if err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get legacy deployment %s: %w", legacyName, err)
-		}
-	}
-
-	fp := servedMountsFingerprint(mounts, externalAuth)
-	if r.isConverged(ctx, key, fs, cfg, name, fp, replicas, published, extPolicy, secret, dep, depFound) {
+	if r.isConverged(ctx, key, fs, cfg, name, fp, workloadFP, credHash, pathPrefix,
+		replicas, published, extPolicy, useActivator, creds, dep, depFound) {
 		return nil
 	}
+
+	if !published {
+		if err := r.deleteRouteAndPolicy(ctx, fs.Namespace, name, true); err != nil {
+			return err
+		}
+	}
+	// Security-first ordering: ensure ReferenceGrants, NetworkPolicy, and ExternalAuth
+	// policy exist BEFORE creating/updating Deployment or HTTPRoute.
+	if needActRG {
+		if err := r.reconcileReferenceGrant(ctx, fs.Namespace, cfg, true, ""); err != nil {
+			return err
+		}
+	}
+	if needEnvoyRG {
+		if err := r.reconcileExtAuthReferenceGrant(ctx, fs.Namespace, cfg, true, ""); err != nil {
+			return err
+		}
+	}
+
 	lbls := map[string]string{
 		labelManagedBy: managedBy, labelComponent: componentFileServer,
 		labelInstance: name,
 	}
-	objs := make([]client.Object, 0, 4)
+	objs := make([]client.Object, 0, 5)
+	if cfg.NetworkPolicy.Enabled {
+		objs = append(objs, fileServerNetworkPolicy(fs, cfg, name, lbls, r.OperatorNamespace))
+	}
+	if extPolicy {
+		pol, err := externalAuthPolicyObject(fs, cfg, name, lbls, mounts)
+		if err != nil {
+			return err
+		}
+		objs = append(objs, pol)
+	}
 	objs = append(objs,
-		fileServerDeployment(fs, cfg, name, lbls, mounts, secret, replicas),
+		fileServerDeployment(fs, cfg, name, lbls, mounts, creds, mountAtRoot, caps, podCfg, pathPrefix, workloadFP, replicas),
 		fileServerService(fs, name, lbls),
 	)
 	if published {
-		if extPolicy {
-			objs = append(objs, fileServerExternalAuthPolicy(fs, cfg, name, lbls, mounts))
-		}
-		objs = append(objs, fileServerHTTPRoute(fs, cfg, name, cfg.Gateway.Host(sub), lbls))
+		objs = append(objs, fileServerHTTPRoute(fs, cfg, name, host, pathPrefix, lbls, useActivator, r.OperatorNamespace))
 	}
 	for _, o := range objs {
 		if err := ctrl.SetControllerReference(fs, o, r.Scheme); err != nil {
@@ -341,31 +568,81 @@ func (r *FileServerReconciler) reconcileWorkloads(
 			return fmt.Errorf("apply %T: %w", o, err)
 		}
 	}
-	r.recordConverged(ctx, key, fs, cfg, name, fp, replicas, published, extPolicy, secret)
+
+	// Clean up previously active or disabled resources ONLY after the new configuration succeeded.
+	if err := r.cleanupDisabledResources(ctx, key, fs, cfg, name, published, externalAuth, extPolicy, needActRG, needEnvoyRG); err != nil {
+		return err
+	}
+
+	r.recordConverged(ctx, key, fs, cfg, name, fp, workloadFP, credHash, pathPrefix,
+		replicas, published, extPolicy, useActivator, creds)
 	return nil
 }
 
-func updateFileServerStatus(
-	fs, orig *v1.FileServer, cfg *config.Config, sub string,
-	mounts []resolvedMount, secret *corev1.Secret,
-	dep *appsv1.Deployment, depFound, running, wantUp bool, fp string, log logr.Logger,
-) {
-	if secret != nil {
-		fs.Status.Secret = secret.Name
-	} else {
-		fs.Status.Secret = ""
+func (r *FileServerReconciler) cleanupDisabledResources(
+	ctx context.Context, key types.NamespacedName, fs *v1.FileServer, cfg *config.Config,
+	name string, published, externalAuth, extPolicy, needActRG, needEnvoyRG bool,
+) error {
+	prev, hasPrev := r.applied.Load(key)
+	if extPolicy {
+		if !hasPrev || prev.(appliedSnapshot).extProvider != cfg.ExternalAuth.Provider || prev.(appliedSnapshot).extProvider == "" {
+			if err := deleteIfExists(ctx, r.Client, inactiveExternalAuthPolicyRef(cfg, fs.Namespace, name)); err != nil {
+				return err
+			}
+		}
+	} else if published && externalAuth && !cfg.ExternalAuth.Configured() {
+		if !hasPrev || prev.(appliedSnapshot).extPolicy {
+			if err := r.deleteAllExternalAuthPolicies(ctx, fs.Namespace, name); err != nil {
+				return err
+			}
+		}
 	}
-	volNames := make([]string, len(mounts))
-	for i, m := range mounts {
-		volNames[i] = m.Name
+	if !cfg.NetworkPolicy.Enabled {
+		existingNP := &networkingv1.NetworkPolicy{}
+		if getErr := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, existingNP); getErr == nil {
+			if err := deleteIfExists(ctx, r.Client, &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fs.Namespace},
+			}); err != nil {
+				return err
+			}
+		} else if !apierrors.IsNotFound(getErr) && !meta.IsNoMatchError(getErr) {
+			return getErr
+		}
 	}
-	fs.Status.Volumes = volNames
-	ready := running && depFound &&
-		dep.Status.UpdatedReplicas == dep.Status.Replicas &&
-		dep.Generation == dep.Status.ObservedGeneration &&
-		dep.Spec.Template.Annotations[annotationServedVolumes] == fp
-	recordPhase(fs, orig, cfg.Gateway.Published(), wantUp, ready, len(mounts) == 0,
-		cfg.Gateway.URL(sub), log)
+	if !needActRG {
+		if err := r.reconcileReferenceGrant(ctx, fs.Namespace, cfg, false, ""); err != nil {
+			return err
+		}
+	}
+	if !needEnvoyRG {
+		if err := r.reconcileExtAuthReferenceGrant(ctx, fs.Namespace, cfg, false, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *FileServerReconciler) deleteOwnedLegacyDeployment(ctx context.Context, fs *v1.FileServer, name string) error {
+	// Upgrade hygiene: dotted FileServer names previously produced a dotted
+	// Deployment name (while Service creation failed). Remove any owned legacy
+	// Deployment before creating the DNS-label-safe Deployment so they never
+	// race on ReadWriteOnce claims.
+	legacyName := config.BoundedName("fileserver-files-"+fs.Name, 63)
+	if legacyName == name {
+		return nil
+	}
+	legacyDep := &appsv1.Deployment{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: legacyName}, legacyDep)
+	if err == nil && metav1.IsControlledBy(legacyDep, fs) {
+		if delErr := r.Delete(ctx, legacyDep); delErr != nil && !apierrors.IsNotFound(delErr) {
+			return fmt.Errorf("delete legacy deployment %s: %w", legacyName, delErr)
+		}
+		return nil
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get legacy deployment %s: %w", legacyName, err)
+	}
+	return nil
 }
 
 func (r *FileServerReconciler) reconcileActivity(
@@ -382,48 +659,14 @@ func (r *FileServerReconciler) reconcileActivity(
 	if running && r.Activity != nil {
 		if t, err := r.podActivity(ctx, fs.Namespace, name, active); err != nil {
 			log.V(1).Info("Could not read file server activity", "error", err.Error())
+			if r.Metrics != nil {
+				r.Metrics.ActivityProbeErrorsTotal.Inc()
+			}
 		} else if t.After(active) {
 			active = t
 		}
 	}
-	if !active.IsZero() {
-		fs.Status.LastActiveTime = &metav1.Time{Time: active.UTC().Truncate(time.Second)}
-	}
 	return dep, depFound, active, running, nil
-}
-
-// recordPhase sets the file server phase, the address and the Ready
-// condition. The address is empty while the server cannot be published.
-func recordPhase(fs *v1.FileServer, orig *v1.FileServer, published, wantUp, ready, noVolumes bool,
-	url string, log logr.Logger) {
-	fs.Status.URL = ""
-	if published {
-		fs.Status.URL = url
-	}
-	switch {
-	case !published:
-		fs.Status.Phase = v1.FileServerFailed
-	case !wantUp:
-		fs.Status.Phase = v1.FileServerIdle
-	case ready:
-		fs.Status.Phase = v1.FileServerReady
-	default:
-		fs.Status.Phase = v1.FileServerStarting
-	}
-	msg := ""
-	switch {
-	case !published:
-		msg = "the operator config sets no gateway (gateway.name and gateway.domain), so the file server has no address"
-	case noVolumes:
-		msg = "no ReadWriteMany volumes to serve"
-	}
-	meta.SetStatusCondition(&fs.Status.Conditions, metav1.Condition{
-		Type: "Ready", Status: conditionStatus(fs.Status.Phase == v1.FileServerReady),
-		Reason: string(fs.Status.Phase), Message: msg, ObservedGeneration: fs.Generation,
-	})
-	if fs.Status.Phase != orig.Status.Phase {
-		log.Info("FileServer changed phase", "phase", fs.Status.Phase)
-	}
 }
 
 func conditionStatus(b bool) metav1.ConditionStatus {
@@ -521,8 +764,12 @@ func recordFailed(fs, orig *v1.FileServer, reason, msg string, log logr.Logger) 
 	fs.Status.URL = ""
 	fs.Status.Phase = v1.FileServerFailed
 	meta.SetStatusCondition(&fs.Status.Conditions, metav1.Condition{
-		Type: "Ready", Status: metav1.ConditionFalse,
+		Type: v1.ConditionReady, Status: metav1.ConditionFalse,
 		Reason: reason, Message: msg, ObservedGeneration: fs.Generation,
+	})
+	meta.SetStatusCondition(&fs.Status.Conditions, metav1.Condition{
+		Type: v1.ConditionRouteAccepted, Status: metav1.ConditionFalse,
+		Reason: reason, Message: "HTTPRoute removed while FileServer is Failed", ObservedGeneration: fs.Generation,
 	})
 	if fs.Status.Phase != orig.Status.Phase {
 		log.Info("FileServer changed phase", "phase", fs.Status.Phase)
@@ -558,37 +805,50 @@ func mountFromPVC(name string, pvc *corev1.PersistentVolumeClaim, subPath string
 
 // resolveMounts returns the PVC mounts to serve: explicit volumeMounts first,
 // then listed volumes, or every live ReadWriteMany PVC when both are empty.
-func (r *FileServerReconciler) resolveMounts(ctx context.Context, fs *v1.FileServer) ([]resolvedMount, error) {
+func (r *FileServerReconciler) resolveMounts(
+	ctx context.Context, fs *v1.FileServer,
+) ([]resolvedMount, []v1.SkippedVolume, map[string]*corev1.PersistentVolumeClaim, error) {
 	if len(fs.Spec.VolumeMounts) == 0 && len(fs.Spec.Volumes) == 0 {
-		return r.resolveAutoMounts(ctx, fs)
+		mounts, pvcs, err := r.resolveAutoMounts(ctx, fs)
+		return mounts, nil, pvcs, err
 	}
 
 	// Explicit lists use O(K) cached Get calls rather than listing all PVCs in
 	// the namespace, avoiding O(N^2) work in dense namespaces.
 	pvcs := make(map[string]*corev1.PersistentVolumeClaim, len(fs.Spec.VolumeMounts)+len(fs.Spec.Volumes))
-	fetchPVC := func(claimName string) (*corev1.PersistentVolumeClaim, bool, error) {
+	skipReasons := make(map[string]v1.SkippedVolumeReason)
+	fetchPVC := func(claimName string) (*corev1.PersistentVolumeClaim, v1.SkippedVolumeReason, error) {
 		if pvc, cached := pvcs[claimName]; cached {
-			return pvc, pvc != nil, nil
+			return pvc, skipReasons[claimName], nil
 		}
 		pvc := &corev1.PersistentVolumeClaim{}
 		err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: claimName}, pvc)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				pvcs[claimName] = nil
-				return nil, false, nil
+				skipReasons[claimName] = v1.SkippedReasonNotFound
+				return nil, v1.SkippedReasonNotFound, nil
 			}
-			return nil, false, err
+			return nil, "", err
 		}
-		if trashed(pvc) || !pvc.DeletionTimestamp.IsZero() {
+		if trashed(pvc) {
 			pvcs[claimName] = nil
-			return nil, false, nil
+			skipReasons[claimName] = v1.SkippedReasonTrashed
+			return nil, v1.SkippedReasonTrashed, nil
+		}
+		if !pvc.DeletionTimestamp.IsZero() {
+			pvcs[claimName] = nil
+			skipReasons[claimName] = v1.SkippedReasonTerminating
+			return nil, v1.SkippedReasonTerminating, nil
 		}
 		pvcs[claimName] = pvc
-		return pvc, true, nil
+		return pvc, "", nil
 	}
 
 	out := make([]resolvedMount, 0, len(fs.Spec.VolumeMounts)+len(fs.Spec.Volumes))
+	var skipped []v1.SkippedVolume
 	seen := make(map[string]struct{}, len(fs.Spec.VolumeMounts)+len(fs.Spec.Volumes))
+	seenSkipped := make(map[string]struct{})
 	addMount := func(name, claimName, subPath string, readOnly bool) error {
 		if _, dup := seen[name]; dup {
 			return nil
@@ -596,11 +856,15 @@ func (r *FileServerReconciler) resolveMounts(ctx context.Context, fs *v1.FileSer
 		if !isValidMountName(name) {
 			return &invalidMountNameError{mount: name}
 		}
-		pvc, ok, err := fetchPVC(claimName)
+		pvc, reason, err := fetchPVC(claimName)
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if pvc == nil {
+			if _, dup := seenSkipped[claimName]; !dup {
+				seenSkipped[claimName] = struct{}{}
+				skipped = append(skipped, v1.SkippedVolume{Name: claimName, Reason: reason})
+			}
 			return nil
 		}
 		m, err := mountFromPVC(name, pvc, subPath, readOnly)
@@ -615,36 +879,42 @@ func (r *FileServerReconciler) resolveMounts(ctx context.Context, fs *v1.FileSer
 	for i := range fs.Spec.VolumeMounts {
 		vm := &fs.Spec.VolumeMounts[i]
 		if err := addMount(vm.Name, vm.ClaimName, vm.SubPath, vm.ReadOnly); err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 	}
 	for _, v := range fs.Spec.Volumes {
 		if err := addMount(v, v, "", false); err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 	}
 	if len(out) > 1 {
 		slices.SortFunc(out, func(a, b resolvedMount) int { return cmp.Compare(a.Name, b.Name) })
 	}
-	return out, nil
+	if len(skipped) > 1 {
+		slices.SortFunc(skipped, func(a, b v1.SkippedVolume) int { return cmp.Compare(a.Name, b.Name) })
+	}
+	return out, skipped, pvcs, nil
 }
 
-func (r *FileServerReconciler) resolveAutoMounts(ctx context.Context, fs *v1.FileServer) ([]resolvedMount, error) {
+func (r *FileServerReconciler) resolveAutoMounts(
+	ctx context.Context, fs *v1.FileServer,
+) ([]resolvedMount, map[string]*corev1.PersistentVolumeClaim, error) {
 	selector, err := automaticVolumeSelector(fs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	list := &corev1.PersistentVolumeClaimList{}
 	if r.indexed {
 		if err := r.List(ctx, list, client.MatchingFields{idxPVCAutoServable: fs.Namespace}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	} else {
 		if err := r.List(ctx, list, client.InNamespace(fs.Namespace)); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	out := make([]resolvedMount, 0, len(list.Items))
+	pvcs := make(map[string]*corev1.PersistentVolumeClaim, len(list.Items))
 	for i := range list.Items {
 		pvc := &list.Items[i]
 		if !autoServable(pvc) {
@@ -655,14 +925,15 @@ func (r *FileServerReconciler) resolveAutoMounts(ctx context.Context, fs *v1.Fil
 		}
 		m, err := mountFromPVC(pvc.Name, pvc, "", false)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		pvcs[pvc.Name] = pvc
 		out = append(out, m)
 	}
 	if len(out) > 1 {
 		slices.SortFunc(out, func(a, b resolvedMount) int { return cmp.Compare(a.Name, b.Name) })
 	}
-	return out, nil
+	return out, pvcs, nil
 }
 
 // automaticVolumeSelector compiles spec.volumeSelector once for discovery.
@@ -677,55 +948,6 @@ func automaticVolumeSelector(fs *v1.FileServer) (klabels.Selector, error) {
 		return nil, &invalidVolumeSelectorError{err: err}
 	}
 	return selector, nil
-}
-
-func isSafePassword(pw []byte) bool {
-	return len(pw) > 0 && !bytes.ContainsAny(pw, "@:,\r\n\x00")
-}
-
-func (r *FileServerReconciler) ensureSecret(ctx context.Context, fs *v1.FileServer) (*corev1.Secret, error) {
-	key := types.NamespacedName{Namespace: fs.Namespace, Name: secretName(fs)}
-	s := &corev1.Secret{}
-	err := r.Get(ctx, key, s)
-	if apierrors.IsNotFound(err) && r.APIReader != nil {
-		// Secret cache is filtered by managed-by label, so fall back to an
-		// uncached read on cold creation to detect foreign-owned or unlabelled Secrets.
-		err = r.APIReader.Get(ctx, key, s)
-	}
-	if err == nil {
-		ref := metav1.GetControllerOf(s)
-		if ref != nil && (ref.Kind != "FileServer" || ref.Name != fs.Name) {
-			return nil, fmt.Errorf("secret %s/%s is controlled by %s/%s", fs.Namespace, s.Name, ref.Kind, ref.Name)
-		}
-		if ref == nil && s.Type != corev1.SecretTypeBasicAuth {
-			return nil, fmt.Errorf("secret %s/%s already exists with type %q", fs.Namespace, s.Name, s.Type)
-		}
-		if (ref == nil || metav1.IsControlledBy(s, fs)) && s.Type == corev1.SecretTypeBasicAuth && isSafePassword(s.Data[corev1.BasicAuthPasswordKey]) {
-			return s, nil
-		}
-	} else if !apierrors.IsNotFound(err) {
-		return nil, err
-	}
-	b := make([]byte, 24)
-	if _, err := rand.Read(b); err != nil {
-		return nil, err
-	}
-	s = &corev1.Secret{
-		TypeMeta: metav1.TypeMeta{APIVersion: corev1.SchemeGroupVersion.String(), Kind: kindSecret},
-		ObjectMeta: metav1.ObjectMeta{
-			Name: secretName(fs), Namespace: fs.Namespace,
-			Labels: map[string]string{labelManagedBy: managedBy, labelComponent: componentFileServer},
-		},
-		Type: corev1.SecretTypeBasicAuth,
-		Data: map[string][]byte{
-			corev1.BasicAuthUsernameKey: []byte(fileServerUser),
-			corev1.BasicAuthPasswordKey: []byte(hex.EncodeToString(b)),
-		},
-	}
-	if err := ctrl.SetControllerReference(fs, s, r.Scheme); err != nil {
-		return nil, err
-	}
-	return s, apply(ctx, r.Client, s)
 }
 
 func servedMountsFingerprint(mounts []resolvedMount, externalAuth bool) string {
@@ -750,241 +972,6 @@ func servedMountsFingerprint(mounts []resolvedMount, externalAuth bool) string {
 	return fp
 }
 
-func fileServerDeployment(fs *v1.FileServer, cfg *config.Config, name string, labels map[string]string,
-	mounts []resolvedMount, secret *corev1.Secret, replicas int32) *appsv1.Deployment {
-	var podVols []corev1.Volume
-	var volMounts []corev1.VolumeMount
-	seenClaims := make(map[string]bool, len(mounts))
-	for _, m := range mounts {
-		volName := podVolumeName(m.ClaimName)
-		if !seenClaims[m.ClaimName] {
-			seenClaims[m.ClaimName] = true
-			podVols = append(podVols, corev1.Volume{Name: volName, VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: m.ClaimName},
-			}})
-		}
-		volMounts = append(volMounts, corev1.VolumeMount{
-			Name:      volName,
-			MountPath: "/data/" + m.Name,
-			SubPath:   m.SubPath,
-			ReadOnly:  m.ReadOnly,
-		})
-	}
-	// dufs serves /data, but only writable mounts allow uploads: every other
-	// path (including /:ro and explicit readOnly mounts) stays read-only.
-	rules := make([]string, 0, 1+len(mounts))
-	rules = append(rules, "/:ro")
-	for _, m := range mounts {
-		if !m.ReadOnly {
-			rules = append(rules, "/"+m.Name+":rw")
-		}
-	}
-
-	var env []corev1.EnvVar
-	var auth string
-	externalAuth := fs.Spec.AuthMode == v1.AuthModeExternal
-	if externalAuth {
-		auth = "@" + strings.Join(rules, ",")
-	} else {
-		secretName := secretName(fs)
-		if secret != nil {
-			secretName = secret.Name
-		}
-		// The password is part of the auth rule; it is passed through the env from
-		// the Secret so it never shows in the pod spec.
-		env = []corev1.EnvVar{
-			{Name: "DUFS_PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: secretName}, Key: corev1.BasicAuthPasswordKey,
-			}}},
-		}
-		auth = fileServerUser + ":$(DUFS_PASSWORD)@" + strings.Join(rules, ",")
-	}
-	args := []string{
-		"/data", "--bind", "0.0.0.0", "--port", strconv.Itoa(fileServerPort),
-		"--allow-all", "--enable-cors", "--auth", auth,
-		"--log-format", `$time_iso8601 $remote_user "$request" $status`,
-	}
-	res := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}
-	return &appsv1.Deployment{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fs.Namespace, Labels: labels},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: &replicas,
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{labelInstance: name}},
-			// Only one pod may hold the volumes at a time.
-			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{
-					annotationServedVolumes: servedMountsFingerprint(mounts, externalAuth),
-				}},
-				Spec: corev1.PodSpec{
-					AutomountServiceAccountToken: new(false),
-					EnableServiceLinks:           new(false),
-					SecurityContext: &corev1.PodSecurityContext{
-						// Files keep the ownership training jobs use (fsGroup 1000 in the past).
-						RunAsUser: new(int64(1000)), RunAsGroup: new(int64(1000)), FSGroup: new(int64(1000)),
-						RunAsNonRoot: new(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-						FSGroupChangePolicy: new(corev1.FSGroupChangeOnRootMismatch),
-					},
-					Containers: []corev1.Container{{
-						Name: fileServerContainer, Image: cfg.FileServer.Image,
-						Command: []string{fileServerContainer},
-						Args:    args,
-						Env:     env,
-						Ports:   []corev1.ContainerPort{{Name: fileServerPortName, ContainerPort: fileServerPort}},
-						ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
-							Path: "/__dufs__/health", Port: intstr.FromString(fileServerPortName),
-						}}, PeriodSeconds: 5},
-						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-							corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("128Mi"),
-						}, Limits: res},
-						SecurityContext: &corev1.SecurityContext{
-							AllowPrivilegeEscalation: new(false), ReadOnlyRootFilesystem: new(true),
-							Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-						},
-						// The volumes nest under root, so runc creates their mountpoints
-						// in it; root is writable at the mount level and dufs' rules
-						// keep it read-only.
-						VolumeMounts: append(volMounts, corev1.VolumeMount{Name: rootVolumeName, MountPath: "/data"}),
-					}},
-					Volumes: append(podVols, corev1.Volume{Name: rootVolumeName, VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: new(resource.MustParse("1Mi"))},
-					}}),
-				},
-			},
-		},
-	}
-}
-
-func fileServerService(fs *v1.FileServer, name string, labels map[string]string) *corev1.Service {
-	return &corev1.Service{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fs.Namespace, Labels: labels},
-		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{labelInstance: name},
-			Ports:    []corev1.ServicePort{{Name: fileServerPortName, Port: fileServerServicePort, TargetPort: intstr.FromString(fileServerPortName)}},
-		},
-	}
-}
-
-// fileServerHTTPRoute routes host on the configured Gateway to the file
-// server Service. The Gateway terminates TLS. Request timeouts are disabled so
-// large uploads and downloads can stream for as long as they take.
-func fileServerHTTPRoute(fs *v1.FileServer, cfg *config.Config, name, host string, labels map[string]string) *gwv1.HTTPRoute {
-	routeLabels := maps.Clone(cfg.Gateway.Labels)
-	if routeLabels == nil {
-		routeLabels = make(map[string]string, len(labels))
-	}
-	maps.Copy(routeLabels, labels) // the operator labels select its own cache
-	parent := gwv1.ParentReference{Name: gwv1.ObjectName(cfg.Gateway.Name)}
-	if cfg.Gateway.Namespace != "" {
-		parent.Namespace = new(gwv1.Namespace(cfg.Gateway.Namespace))
-	}
-	if cfg.Gateway.SectionName != "" {
-		parent.SectionName = new(gwv1.SectionName(cfg.Gateway.SectionName))
-	}
-	var annotations map[string]string
-	if len(cfg.Gateway.Annotations) > 0 {
-		annotations = maps.Clone(cfg.Gateway.Annotations)
-	}
-	return &gwv1.HTTPRoute{
-		TypeMeta: metav1.TypeMeta{APIVersion: gwv1.GroupVersion.String(), Kind: "HTTPRoute"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: fs.Namespace, Labels: routeLabels, Annotations: annotations,
-		},
-		Spec: gwv1.HTTPRouteSpec{
-			CommonRouteSpec: gwv1.CommonRouteSpec{ParentRefs: []gwv1.ParentReference{parent}},
-			Hostnames:       []gwv1.Hostname{gwv1.Hostname(host)},
-			Rules: []gwv1.HTTPRouteRule{{
-				Matches: []gwv1.HTTPRouteMatch{{Path: &gwv1.HTTPPathMatch{
-					Type: new(gwv1.PathMatchPathPrefix), Value: new("/"),
-				}}},
-				BackendRefs: []gwv1.HTTPBackendRef{{BackendRef: gwv1.BackendRef{
-					BackendObjectReference: gwv1.BackendObjectReference{
-						Name: gwv1.ObjectName(name), Port: new(gwv1.PortNumber(fileServerServicePort)),
-					},
-				}}},
-				Timeouts: &gwv1.HTTPRouteTimeouts{Request: new(gwv1.Duration("0s"))},
-			}},
-		},
-	}
-}
-
-// effectiveExternalAuthScope prevents privilege downgrade: if any mount is
-// writable, a configured "files:ro" scope is escalated to "files:rw".
-func effectiveExternalAuthScope(configured string, mounts []resolvedMount) string {
-	scope := configured
-	if scope == "" {
-		scope = "files:rw"
-	}
-	if scope == "files:ro" {
-		for _, m := range mounts {
-			if !m.ReadOnly {
-				return "files:rw"
-			}
-		}
-	}
-	return scope
-}
-
-func externalAuthPolicyRef(ns, name string) *unstructured.Unstructured {
-	pol := &unstructured.Unstructured{}
-	pol.SetAPIVersion("agentgateway.dev/v1alpha1")
-	pol.SetKind("AgentgatewayPolicy")
-	pol.SetNamespace(ns)
-	pol.SetName(name)
-	return pol
-}
-
-// fileServerExternalAuthPolicy attaches an AgentgatewayPolicy to the
-// FileServer's HTTPRoute so every request is verified fail-closed by
-// kp-apiserver /v1/auth/verify with namespace, audience, scope, and
-// require_namespace pinned by the gateway.
-func fileServerExternalAuthPolicy(fs *v1.FileServer, cfg *config.Config, name string, labels map[string]string, mounts []resolvedMount) *unstructured.Unstructured {
-	const (
-		fieldGroup = "group"
-		fieldKind  = "kind"
-		fieldName  = "name"
-	)
-	scope := effectiveExternalAuthScope(cfg.ExternalAuth.Scope, mounts)
-	pol := &unstructured.Unstructured{
-		Object: map[string]any{
-			"spec": map[string]any{
-				"targetRefs": []any{
-					map[string]any{
-						fieldGroup: gwv1.GroupName,
-						fieldKind:  "HTTPRoute",
-						fieldName:  name,
-					},
-				},
-				"traffic": map[string]any{
-					"extAuth": map[string]any{
-						"url":         cfg.ExternalAuth.VerifyURL,
-						"failureMode": "FailClosed",
-						"http": map[string]any{
-							"path":                   strconv.Quote(cfg.ExternalAuth.VerifyPath),
-							"allowedRequestHeaders":  []any{"Authorization", "X-Api-Key"},
-							"allowedResponseHeaders": []any{"X-Kubeport-User", "X-Kubeport-Namespace"},
-							"addRequestHeaders": map[string]any{
-								"X-Kubeport-Namespace":         strconv.Quote(fs.Namespace),
-								"X-Kubeport-Expected-Audience": strconv.Quote(cfg.ExternalAuth.Audience),
-								"X-Kubeport-Required-Scope":    strconv.Quote(scope),
-								"X-Kubeport-Require-Namespace": strconv.Quote("true"),
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	pol.SetAPIVersion("agentgateway.dev/v1alpha1")
-	pol.SetKind("AgentgatewayPolicy")
-	pol.SetName(name)
-	pol.SetNamespace(fs.Namespace)
-	pol.SetLabels(labels)
-	return pol
-}
-
 func deleteIfExists(ctx context.Context, c client.Client, obj client.Object) error {
 	err := c.Delete(ctx, obj)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
@@ -1005,17 +992,51 @@ func (r *FileServerReconciler) deleteRouteAndPolicy(ctx context.Context, ns, nam
 		}
 	}
 	if withPolicy {
-		if err := deleteIfExists(ctx, r.Client, externalAuthPolicyRef(ns, name)); err != nil {
+		if err := r.deleteAllExternalAuthPolicies(ctx, ns, name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func (r *FileServerReconciler) getPolicyUncachedOrCached(ctx context.Context, ref *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	cur := ref.DeepCopy()
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(ref), cur); err != nil {
+		return nil, err
+	}
+	return cur, nil
+}
+
+func routeMetadataHash(labels, annotations map[string]string) string {
+	h := sha256.New()
+	writeSorted := func(tag string, m map[string]string) {
+		_, _ = h.Write([]byte(tag))
+		if len(m) == 0 {
+			return
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			_, _ = fmt.Fprintf(h, "%s=%s\x00", k, m[k])
+		}
+	}
+	writeSorted("L:", labels)
+	writeSorted("A:", annotations)
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
 func (r *FileServerReconciler) isConverged(
 	ctx context.Context, key types.NamespacedName, fs *v1.FileServer, cfg *config.Config,
-	name, fp string, replicas int32, published, extPolicy bool,
-	secret *corev1.Secret, dep *appsv1.Deployment, depFound bool,
+	name, fp, workloadFP, credHash, pathPrefix string, replicas int32,
+	published, extPolicy, useActivator bool,
+	creds *resolvedCredentials, dep *appsv1.Deployment, depFound bool,
 ) bool {
 	if !depFound || dep.Spec.Replicas == nil || *dep.Spec.Replicas != replicas {
 		return false
@@ -1025,23 +1046,75 @@ func (r *FileServerReconciler) isConverged(
 		return false
 	}
 	snap := raw.(appliedSnapshot)
+	if !snapshotMatches(snap, fs, cfg, fp, workloadFP, credHash, pathPrefix,
+		replicas, published, extPolicy, useActivator, creds, dep) {
+		return false
+	}
+	return r.childrenMatchSnapshot(ctx, fs, cfg, name, published, extPolicy, snap)
+}
+
+func snapshotMatches(
+	snap appliedSnapshot, fs *v1.FileServer, cfg *config.Config,
+	fp, workloadFP, credHash, pathPrefix string, replicas int32,
+	published, extPolicy, useActivator bool, creds *resolvedCredentials, dep *appsv1.Deployment,
+) bool {
 	if snap.fsUID != fs.UID || snap.fsGen != fs.Generation || snap.authMode != fs.Spec.AuthMode ||
-		snap.cfgVer != cfg.Version || snap.mountsFP != fp || snap.replicas != replicas ||
+		snap.cfgVer != cfg.Version || snap.mountsFP != fp || snap.workloadFP != workloadFP ||
+		snap.credHash != credHash || snap.routePath != pathPrefix || snap.replicas != replicas ||
 		snap.published != published || snap.extPolicy != extPolicy ||
-		snap.depRV != dep.ResourceVersion || snap.depReplicas != replicas {
+		snap.extProvider != cfg.ExternalAuth.Provider || snap.netPolEnabled != cfg.NetworkPolicy.Enabled ||
+		snap.backendActivator != useActivator || snap.depRV != dep.ResourceVersion || snap.depReplicas != replicas {
 		return false
 	}
-	if secret != nil && snap.secretRV != secret.ResourceVersion {
+	if creds != nil && snap.secretRV != creds.SecretRV {
 		return false
 	}
+	return true
+}
+
+func (r *FileServerReconciler) childrenMatchSnapshot(
+	ctx context.Context, fs *v1.FileServer, cfg *config.Config, name string,
+	published, extPolicy bool, snap appliedSnapshot,
+) bool {
 	svc := &corev1.Service{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, svc); err != nil || svc.ResourceVersion != snap.svcRV {
 		return false
 	}
+	if cfg.NetworkPolicy.Enabled {
+		np := &networkingv1.NetworkPolicy{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, np); err != nil || np.ResourceVersion != snap.netPolRV {
+			return false
+		}
+	}
 	if published {
 		route := &gwv1.HTTPRoute{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, route); err != nil || route.ResourceVersion != snap.routeRV {
+		if err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, route); err != nil ||
+			route.Generation != snap.routeGen ||
+			routeMetadataHash(route.Labels, route.Annotations) != snap.routeMetaHash {
 			return false
+		}
+		if extPolicy {
+			pol, err := r.getPolicyUncachedOrCached(ctx, activeExternalAuthPolicyRef(cfg, fs.Namespace, name))
+			if err != nil || pol.GetResourceVersion() != snap.extPolicyRV {
+				return false
+			}
+			if cfg.ExternalAuth.Provider == config.ExternalAuthProviderEnvoyGateway {
+				if _, svcNS, _, pErr := parseEnvoyAuthBackend(cfg.ExternalAuth.VerifyURL); pErr == nil && svcNS != "" && svcNS != fs.Namespace {
+					rg := &gwv1.ReferenceGrant{}
+					if err := r.Get(ctx, types.NamespacedName{Namespace: svcNS, Name: extAuthReferenceGrantName(fs.Namespace)}, rg); err != nil {
+						return false
+					}
+				}
+			}
+		}
+		if snap.backendActivator {
+			actNS := activatorNamespace(cfg, r.OperatorNamespace)
+			if actNS != "" && actNS != fs.Namespace && cfg.Activator.ServiceName != "" {
+				rg := &gwv1.ReferenceGrant{}
+				if err := r.Get(ctx, types.NamespacedName{Namespace: actNS, Name: referenceGrantName(fs.Namespace)}, rg); err != nil {
+					return false
+				}
+			}
 		}
 	}
 	return true
@@ -1049,8 +1122,8 @@ func (r *FileServerReconciler) isConverged(
 
 func (r *FileServerReconciler) recordConverged(
 	ctx context.Context, key types.NamespacedName, fs *v1.FileServer, cfg *config.Config,
-	name, fp string, replicas int32, published, extPolicy bool,
-	secret *corev1.Secret,
+	name, fp, workloadFP, credHash, pathPrefix string, replicas int32,
+	published, extPolicy, useActivator bool, creds *resolvedCredentials,
 ) {
 	dep := &appsv1.Deployment{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, dep); err != nil {
@@ -1060,36 +1133,66 @@ func (r *FileServerReconciler) recordConverged(
 	if err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, svc); err != nil {
 		return
 	}
-	var routeRV string
+	var netPolRV string
+	if cfg.NetworkPolicy.Enabled {
+		np := &networkingv1.NetworkPolicy{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, np); err != nil {
+			return
+		}
+		netPolRV = np.ResourceVersion
+	}
+	var routeGen int64
+	var routeMetaHash, extPolicyRV string
 	if published {
 		route := &gwv1.HTTPRoute{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, route); err != nil {
 			return
 		}
-		routeRV = route.ResourceVersion
+		routeGen = route.Generation
+		routeMetaHash = routeMetadataHash(route.Labels, route.Annotations)
+		if extPolicy {
+			pol, err := r.getPolicyUncachedOrCached(ctx, activeExternalAuthPolicyRef(cfg, fs.Namespace, name))
+			if err != nil {
+				return
+			}
+			extPolicyRV = pol.GetResourceVersion()
+		}
 	}
 	var secretRV string
-	if secret != nil {
+	if creds != nil {
 		latestSec := &corev1.Secret{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: secret.Name}, latestSec); err != nil {
+		var reader client.Reader = r.Client
+		if fs.Spec.CredentialsSecretRef != nil && r.APIReader != nil {
+			reader = r.APIReader
+		}
+		if err := reader.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: creds.SecretName}, latestSec); err != nil {
 			return
 		}
 		secretRV = latestSec.ResourceVersion
 	}
 	r.applied.Store(key, appliedSnapshot{
-		fsUID:       fs.UID,
-		fsGen:       fs.Generation,
-		authMode:    fs.Spec.AuthMode,
-		cfgVer:      cfg.Version,
-		mountsFP:    fp,
-		replicas:    replicas,
-		published:   published,
-		extPolicy:   extPolicy,
-		secretRV:    secretRV,
-		depRV:       dep.ResourceVersion,
-		depReplicas: replicas,
-		svcRV:       svc.ResourceVersion,
-		routeRV:     routeRV,
+		fsUID:            fs.UID,
+		fsGen:            fs.Generation,
+		authMode:         fs.Spec.AuthMode,
+		cfgVer:           cfg.Version,
+		mountsFP:         fp,
+		workloadFP:       workloadFP,
+		credHash:         credHash,
+		replicas:         replicas,
+		published:        published,
+		extPolicy:        extPolicy,
+		extProvider:      cfg.ExternalAuth.Provider,
+		netPolEnabled:    cfg.NetworkPolicy.Enabled,
+		backendActivator: useActivator,
+		routePath:        pathPrefix,
+		secretRV:         secretRV,
+		depRV:            dep.ResourceVersion,
+		depReplicas:      replicas,
+		svcRV:            svc.ResourceVersion,
+		routeGen:         routeGen,
+		routeMetaHash:    routeMetaHash,
+		netPolRV:         netPolRV,
+		extPolicyRV:      extPolicyRV,
 	})
 }
 
@@ -1109,8 +1212,12 @@ func statusEqual(a, b v1.FileServerStatus) bool {
 
 // failAndStop records a Failed status and scales a running file server down:
 // it serves an invalid spec otherwise.
-func (r *FileServerReconciler) failAndStop(ctx context.Context, fs, orig *v1.FileServer, name string) error {
-	r.applied.Delete(client.ObjectKeyFromObject(fs))
+func (r *FileServerReconciler) failAndStop(ctx context.Context, fs, orig *v1.FileServer, name string, cfg *config.Config) error {
+	key := client.ObjectKeyFromObject(fs)
+	r.applied.Delete(key)
+	if r.Metrics != nil {
+		r.Metrics.SetPhase(key, fs.Status.Phase)
+	}
 	dep := &appsv1.Deployment{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: name}, dep)
 	switch {
@@ -1127,72 +1234,20 @@ func (r *FileServerReconciler) failAndStop(ctx context.Context, fs, orig *v1.Fil
 	if err := r.deleteRouteAndPolicy(ctx, fs.Namespace, name, true); err != nil {
 		return err
 	}
-	if statusEqual(orig.Status, fs.Status) {
-		return nil
+	if !statusEqual(orig.Status, fs.Status) {
+		if err := r.Status().Patch(ctx, fs, client.MergeFrom(orig)); err != nil {
+			return err
+		}
 	}
-	return r.Status().Patch(ctx, fs, client.MergeFrom(orig))
-}
-
-// boundedName returns s, or when it is longer than limit, a prefix of s with
-// an 8 character hash of s appended, so distinct long names stay distinct.
-func boundedName(s string, limit int) string {
-	if len(s) <= limit {
-		return s
+	if cfg != nil {
+		if err := r.reconcileReferenceGrant(ctx, fs.Namespace, cfg, false, fs.Name); err != nil {
+			return err
+		}
+		if err := r.reconcileExtAuthReferenceGrant(ctx, fs.Namespace, cfg, false, fs.Name); err != nil {
+			return err
+		}
 	}
-	sum := sha256.Sum256([]byte(s))
-	prefix := strings.Trim(s[:limit-9], "-.")
-	if prefix == "" {
-		prefix = "x"
-	}
-	return prefix + "-" + hex.EncodeToString(sum[:])[:8]
-}
-
-// boundedDNSLabel returns a valid lowercase DNS label (no '.', at most 63
-// characters). Dot-free names within 63 chars are returned verbatim; names with
-// '.' or exceeding 63 chars are sanitized and hash-disambiguated so dotted names
-// never collide with hyphenated ones.
-func boundedDNSLabel(s string) string {
-	const limit = 63
-	if !strings.ContainsRune(s, '.') && len(s) <= limit {
-		return s
-	}
-	sanitized := strings.ReplaceAll(s, ".", "-")
-	sum := sha256.Sum256([]byte(s))
-	prefix := sanitized
-	if len(prefix) > limit-9 {
-		prefix = prefix[:limit-9]
-	}
-	prefix = strings.Trim(prefix, "-")
-	if prefix == "" {
-		prefix = "x"
-	}
-	return prefix + "-" + hex.EncodeToString(sum[:])[:8]
-}
-
-// workloadName names the Deployment, Service and HTTPRoute of a file server.
-// It is also a label value and a DNS label, so it is at most 63 characters.
-func workloadName(fsName string) string { return boundedDNSLabel("fileserver-files-" + fsName) }
-
-// podVolumeName names the pod volume of a claim (a DNS label).
-func podVolumeName(claim string) string { return boundedDNSLabel("v-" + claim) }
-
-// secretName is the credentials Secret of a file server. The default file
-// server keeps the historic name; every other one gets its own Secret.
-func secretName(fs *v1.FileServer) string {
-	if fs.Name == v1.DefaultName {
-		return v1.SecretName
-	}
-	return boundedName(v1.SecretName+"-"+fs.Name, 253)
-}
-
-// hostLabel is the first DNS label of a file server's host:
-// <prefix><namespace> for the default file server, <prefix><name>-<namespace>
-// otherwise, bounded to 63 characters.
-func hostLabel(prefix string, fs *v1.FileServer) string {
-	if fs.Name == v1.DefaultName {
-		return boundedDNSLabel(prefix + fs.Namespace)
-	}
-	return boundedDNSLabel(prefix + fs.Name + "-" + fs.Namespace)
+	return nil
 }
 
 func (r *FileServerReconciler) podActivity(ctx context.Context, ns, name string, since time.Time) (time.Time, error) {
@@ -1254,12 +1309,66 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(ctx, &corev1.PersistentVolumeClaim{}, idxPVCAutoServable, pvcAutoServableIndexKey); err != nil {
 		return err
 	}
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &v1.FileServer{}, idxFileServerHostname, fileServerHostnameIndexKey); err != nil {
+		return err
+	}
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &v1.FileServer{}, idxFileServerSecret, fileServerSecretIndexKey); err != nil {
+		return err
+	}
 	r.indexed = true
 
 	// Volume changes only enqueue FileServers referencing the claim or using auto-discovery.
 	byPVC := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 		return fileServerRequestsForPVC(ctx, mgr.GetClient(), o.GetNamespace(), o.GetName())
 	})
+	byCredSecret := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		list := &v1.FileServerList{}
+		if err := mgr.GetClient().List(ctx, list, client.MatchingFields{
+			idxFileServerSecret: claimIndexKey(o.GetNamespace(), o.GetName()),
+		}); err != nil {
+			return nil
+		}
+		out := make([]reconcile.Request, 0, len(list.Items))
+		for i := range list.Items {
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+		}
+		return out
+	})
+	byPod := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		inst := o.GetLabels()[labelInstance]
+		if inst == "" {
+			return nil
+		}
+		list := &v1.FileServerList{}
+		if err := mgr.GetClient().List(ctx, list, client.InNamespace(o.GetNamespace())); err != nil {
+			return nil
+		}
+		var out []reconcile.Request
+		for i := range list.Items {
+			if config.WorkloadName(list.Items[i].Name) == inst {
+				out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+			}
+		}
+		return out
+	})
+	byHostname := handler.Funcs{
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			oldFS, ok1 := e.ObjectOld.(*v1.FileServer)
+			newFS, ok2 := e.ObjectNew.(*v1.FileServer)
+			if !ok1 || !ok2 {
+				return
+			}
+			enqueueHostnameContenders(ctx, mgr.GetClient(), q, oldFS.Spec.Hostname, oldFS.Namespace, oldFS.Name)
+			if !strings.EqualFold(oldFS.Spec.Hostname, newFS.Spec.Hostname) {
+				enqueueHostnameContenders(ctx, mgr.GetClient(), q, newFS.Spec.Hostname, newFS.Namespace, newFS.Name)
+			}
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if fs, ok := e.Object.(*v1.FileServer); ok {
+				enqueueHostnameContenders(ctx, mgr.GetClient(), q, fs.Spec.Hostname, fs.Namespace, fs.Name)
+			}
+		},
+	}
 	// A changed operator config publishes or unpublishes every file server at once.
 	platformConfigChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		r.Config.Invalidate()
@@ -1274,7 +1383,41 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return out
 	})
 
-	deploymentPredicate := predicate.Funcs{
+	b := ctrl.NewControllerManagedBy(mgr).
+		For(&v1.FileServer{}, builder.WithPredicates(predicate.Or(
+			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
+		Owns(&appsv1.Deployment{}, builder.WithPredicates(deploymentWatchPredicate())).
+		Owns(&corev1.Service{}, builder.WithPredicates(serviceWatchPredicate())).
+		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(networkPolicyWatchPredicate())).
+		Owns(&gwv1.HTTPRoute{}, builder.WithPredicates(httpRouteWatchPredicate())).
+		Owns(&corev1.Secret{}, builder.WithPredicates(secretWatchPredicate())).
+		Watches(&corev1.Secret{}, byCredSecret, builder.WithPredicates(secretWatchPredicate())).
+		Watches(&corev1.Pod{}, byPod, builder.WithPredicates(podWatchPredicate())).
+		Watches(&v1.FileServer{}, byHostname, builder.WithPredicates(hostnameWatchPredicate())).
+		Watches(&corev1.PersistentVolumeClaim{}, byPVC, builder.WithPredicates(pvcWatchPredicate())).
+		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(
+			configMapChangedPredicate(r.Config.Namespace, r.Config.ConfigMapName()))).
+		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: defaultMaxConcurrentReconciles}).
+		Named("fileserver")
+
+	for _, gvk := range []schema.GroupVersionKind{
+		{Group: "agentgateway.dev", Version: "v1alpha1", Kind: "AgentgatewayPolicy"},
+		{Group: "gateway.envoyproxy.io", Version: "v1alpha1", Kind: "SecurityPolicy"},
+	} {
+		if _, err := mgr.GetRESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version); err == nil {
+			u := &unstructured.Unstructured{}
+			u.SetGroupVersionKind(gvk)
+			b = b.Owns(u, builder.WithPredicates(managedPolicyWatchPredicate()))
+		} else {
+			mgr.GetLogger().V(1).Info("Optional external-auth policy CRD not installed, skipping watch", "gvk", gvk.String())
+		}
+	}
+
+	return b.Complete(r)
+}
+
+func deploymentWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
 		CreateFunc: func(event.CreateEvent) bool { return false },
 		DeleteFunc: func(event.DeleteEvent) bool { return true },
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -1301,7 +1444,10 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return oldRep != newRep
 		},
 	}
-	servicePredicate := predicate.Funcs{
+}
+
+func serviceWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
 		CreateFunc: func(event.CreateEvent) bool { return false },
 		DeleteFunc: func(event.DeleteEvent) bool { return true },
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -1315,7 +1461,21 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				!maps.Equal(oldSvc.Spec.Selector, newSvc.Spec.Selector)
 		},
 	}
-	secretPredicate := predicate.Funcs{
+}
+
+func networkPolicyWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+		},
+	}
+}
+
+func secretWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
 		CreateFunc: func(event.CreateEvent) bool { return false },
 		DeleteFunc: func(event.DeleteEvent) bool { return true },
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -1325,10 +1485,16 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return false
 			}
 			return oldSec.Type != newSec.Type ||
-				!bytes.Equal(oldSec.Data[corev1.BasicAuthPasswordKey], newSec.Data[corev1.BasicAuthPasswordKey])
+				!bytes.Equal(oldSec.Data[corev1.BasicAuthUsernameKey], newSec.Data[corev1.BasicAuthUsernameKey]) ||
+				!bytes.Equal(oldSec.Data[corev1.BasicAuthPasswordKey], newSec.Data[corev1.BasicAuthPasswordKey]) ||
+				!bytes.Equal(oldSec.Data[v1.SecretReadOnlyUsernameKey], newSec.Data[v1.SecretReadOnlyUsernameKey]) ||
+				!bytes.Equal(oldSec.Data[v1.SecretReadOnlyPasswordKey], newSec.Data[v1.SecretReadOnlyPasswordKey])
 		},
 	}
-	pvcPredicate := predicate.Funcs{
+}
+
+func pvcWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldPVC, ok1 := e.ObjectOld.(*corev1.PersistentVolumeClaim)
 			newPVC, ok2 := e.ObjectNew.(*corev1.PersistentVolumeClaim)
@@ -1337,25 +1503,30 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 			return oldPVC.Generation != newPVC.Generation ||
 				oldPVC.DeletionTimestamp.IsZero() != newPVC.DeletionTimestamp.IsZero() ||
+				oldPVC.Status.Phase != newPVC.Status.Phase ||
 				!maps.Equal(oldPVC.Labels, newPVC.Labels) ||
 				oldPVC.Annotations[v1.AnnotationReadOnly] != newPVC.Annotations[v1.AnnotationReadOnly] ||
-				oldPVC.Annotations[v1.AnnotationSubPath] != newPVC.Annotations[v1.AnnotationSubPath]
+				oldPVC.Annotations[v1.AnnotationSubPath] != newPVC.Annotations[v1.AnnotationSubPath] ||
+				oldPVC.Annotations[v1.AnnotationRunAsUser] != newPVC.Annotations[v1.AnnotationRunAsUser] ||
+				oldPVC.Annotations[v1.AnnotationRunAsGroup] != newPVC.Annotations[v1.AnnotationRunAsGroup] ||
+				oldPVC.Annotations[v1.AnnotationFSGroup] != newPVC.Annotations[v1.AnnotationFSGroup]
 		},
 	}
+}
 
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.FileServer{}, builder.WithPredicates(predicate.Or(
-			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
-		Owns(&appsv1.Deployment{}, builder.WithPredicates(deploymentPredicate)).
-		Owns(&corev1.Service{}, builder.WithPredicates(servicePredicate)).
-		Owns(&gwv1.HTTPRoute{}, builder.WithPredicates(httpRouteWatchPredicate())).
-		Owns(&corev1.Secret{}, builder.WithPredicates(secretPredicate)).
-		Watches(&corev1.PersistentVolumeClaim{}, byPVC, builder.WithPredicates(pvcPredicate)).
-		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(
-			configMapChangedPredicate(r.Config.Namespace, r.Config.ConfigMapName()))).
-		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: defaultMaxConcurrentReconciles}).
-		Named("fileserver").
-		Complete(r)
+func managedPolicyWatchPredicate() predicate.Predicate {
+	isManaged := func(o client.Object) bool {
+		return o.GetLabels()[labelManagedBy] == managedBy
+	}
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool { return isManaged(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return (isManaged(e.ObjectOld) || isManaged(e.ObjectNew)) &&
+				(e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+					!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()))
+		},
+	}
 }
 
 func httpRouteWatchPredicate() predicate.Predicate {
@@ -1370,7 +1541,103 @@ func httpRouteWatchPredicate() predicate.Predicate {
 			}
 			return oldRoute.Generation != newRoute.Generation ||
 				!maps.Equal(oldRoute.Labels, newRoute.Labels) ||
-				!maps.Equal(oldRoute.Annotations, newRoute.Annotations)
+				!maps.Equal(oldRoute.Annotations, newRoute.Annotations) ||
+				!routeParentConditionsEqual(oldRoute.Status.Parents, newRoute.Status.Parents)
 		},
+	}
+}
+
+func routeParentConditionsEqual(a, b []gwv1.RouteParentStatus) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ControllerName != b[i].ControllerName {
+			return false
+		}
+		for _, ct := range []string{string(gwv1.RouteConditionAccepted), string(gwv1.RouteConditionResolvedRefs)} {
+			ca := findRouteCondition(a[i].Conditions, ct)
+			cb := findRouteCondition(b[i].Conditions, ct)
+			if (ca == nil) != (cb == nil) {
+				return false
+			}
+			if ca != nil && (ca.Status != cb.Status || ca.Reason != cb.Reason || ca.Message != cb.Message) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func podDiagnosticSignature(p *corev1.Pod) string {
+	if p == nil {
+		return ""
+	}
+	var b strings.Builder
+	for i := range p.Status.Conditions {
+		c := &p.Status.Conditions[i]
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse {
+			_, _ = fmt.Fprintf(&b, "S:%s:%s;", c.Reason, c.Message)
+		}
+	}
+	for i := range p.Status.ContainerStatuses {
+		cs := &p.Status.ContainerStatuses[i]
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			_, _ = fmt.Fprintf(&b, "W:%s:%s:%s;", cs.Name, cs.State.Waiting.Reason, cs.State.Waiting.Message)
+		}
+	}
+	return b.String()
+}
+
+func podWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			pod, ok := e.Object.(*corev1.Pod)
+			return ok && podDiagnosticSignature(pod) != ""
+		},
+		DeleteFunc: func(event.DeleteEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPod, ok1 := e.ObjectOld.(*corev1.Pod)
+			newPod, ok2 := e.ObjectNew.(*corev1.Pod)
+			return ok1 && ok2 && podDiagnosticSignature(oldPod) != podDiagnosticSignature(newPod)
+		},
+	}
+}
+
+func hostnameWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			fs, ok := e.Object.(*v1.FileServer)
+			return ok && fs.Spec.Hostname != ""
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldFS, ok1 := e.ObjectOld.(*v1.FileServer)
+			newFS, ok2 := e.ObjectNew.(*v1.FileServer)
+			if !ok1 || !ok2 {
+				return false
+			}
+			return oldFS.Spec.Hostname != newFS.Spec.Hostname
+		},
+	}
+}
+
+func enqueueHostnameContenders(
+	ctx context.Context, c client.Reader, q workqueue.TypedRateLimitingInterface[reconcile.Request],
+	hostname, selfNS, selfName string,
+) {
+	if hostname == "" {
+		return
+	}
+	list := &v1.FileServerList{}
+	if err := c.List(ctx, list, client.MatchingFields{idxFileServerHostname: strings.ToLower(hostname)}); err != nil {
+		return
+	}
+	for i := range list.Items {
+		other := &list.Items[i]
+		if other.Namespace == selfNS && other.Name == selfName {
+			continue
+		}
+		q.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(other)})
 	}
 }

@@ -298,15 +298,41 @@ var _ = Describe("FileServer", Ordered, func() {
 		}, specTimeout, specInterval).Should(Succeed())
 	})
 
-	It("fails with InvalidSubPath when a volumeMount uses parent traversal", func() {
+	It("rejects invalid volumeMounts subPath via CEL and fails with InvalidSubPath for bad PVC annotation", func() {
 		badName := "bad-subpath"
-		badFS := &v1.FileServer{
+		badCEL := &v1.FileServer{
 			ObjectMeta: metav1.ObjectMeta{Name: badName, Namespace: testNS},
 			Spec: v1.FileServerSpec{
 				VolumeMounts: []v1.FileServerVolumeMount{
 					{Name: "escape", ClaimName: "keep", SubPath: "../etc"},
 				},
 			},
+		}
+		Expect(k8sClient.Create(ctx, badCEL)).To(MatchError(ContainSubstring("subPath")))
+
+		badPVC := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "bad-ann-pvc",
+				Namespace: testNS,
+				Annotations: map[string]string{
+					v1.AnnotationSubPath: "../etc",
+				},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+				Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceStorage: resource.MustParse("1Gi"),
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, badPVC)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, badPVC))).To(Succeed())
+		})
+
+		badFS := &v1.FileServer{
+			ObjectMeta: metav1.ObjectMeta{Name: badName, Namespace: testNS},
+			Spec:       v1.FileServerSpec{Volumes: []string{"bad-ann-pvc"}},
 		}
 		Expect(k8sClient.Create(ctx, badFS)).To(Succeed())
 		DeferCleanup(func() {

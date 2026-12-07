@@ -1,0 +1,190 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	rt "k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+)
+
+func testCLIApp(cl client.Client) (*app, *bytes.Buffer, *bytes.Buffer) {
+	var out, errBuf bytes.Buffer
+	return &app{
+		stdout: &out,
+		stderr: &errBuf,
+		now:    func() time.Time { return time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC) },
+		poll:   10 * time.Millisecond,
+		newCl: func(_, _ string) (client.Client, string, error) {
+			return cl, "team-a", nil
+		},
+	}, &out, &errBuf
+}
+
+func testScheme() *rt.Scheme {
+	s := rt.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+	return s
+}
+
+func TestCLISubcommands(t *testing.T) {
+	fs := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "team-a"},
+		Spec:       v1.FileServerSpec{AuthMode: v1.AuthModeBasic},
+		Status: v1.FileServerStatus{
+			Phase:   v1.FileServerReady,
+			URL:     "https://files-team-a.example.com",
+			Secret:  v1.SecretName,
+			Volumes: []string{"data"},
+		},
+	}
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: v1.SecretName, Namespace: "team-a"},
+		Type:       corev1.SecretTypeBasicAuth,
+		Data: map[string][]byte{
+			corev1.BasicAuthUsernameKey:  []byte("fileserver"),
+			corev1.BasicAuthPasswordKey:  []byte("s3cr3t"),
+			v1.SecretReadOnlyUsernameKey: []byte("reader"),
+			v1.SecretReadOnlyPasswordKey: []byte("ropass"),
+		},
+	}
+	extFS := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "ext", Namespace: "team-b"},
+		Spec:       v1.FileServerSpec{AuthMode: v1.AuthModeExternal, AlwaysOn: true},
+		Status:     v1.FileServerStatus{Phase: v1.FileServerIdle},
+	}
+	cl := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(fs, sec, extFS).Build()
+
+	// list -A
+	a, out, errBuf := testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"-A", "list"}); code != 0 {
+		t.Fatalf("list code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "team-a") || !strings.Contains(out.String(), "always-on") {
+		t.Fatalf("unexpected list output:\n%s", out.String())
+	}
+
+	// creds formats
+	for _, tc := range []struct {
+		format string
+		want   string
+	}{
+		{"table", "RO_USERNAME"},
+		{"env", "export FILESERVER_PASSWORD='s3cr3t'"},
+		{"curl", "curl -u 'fileserver':'s3cr3t' 'https://files-team-a.example.com'/"},
+		{"rclone", "--webdav-url='https://files-team-a.example.com'"},
+		{"url", "https://files-team-a.example.com"},
+	} {
+		a, out, errBuf = testCLIApp(cl)
+		if code := a.run(context.Background(), []string{"creds", "default", "--format", tc.format}); code != 0 {
+			t.Fatalf("creds %s code=%d stderr=%s", tc.format, code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("creds %s output = %q, want substring %q", tc.format, out.String(), tc.want)
+		}
+	}
+
+	// creds on External fails cleanly
+	a, _, _ = testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"-n", "team-b", "creds", "ext"}); code == 0 {
+		t.Fatal("expected creds on External authMode to fail")
+	}
+
+	// suspend + wake rejection + resume + wake --wait + open
+	a, out, errBuf = testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"suspend", "default"}); code != 0 || !strings.Contains(out.String(), "suspended") {
+		t.Fatalf("suspend code=%d out=%q stderr=%s", code, out.String(), errBuf.String())
+	}
+	a, _, _ = testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"wake", "default"}); code == 0 {
+		t.Fatal("expected wake on suspended FileServer to fail")
+	}
+	a, out, errBuf = testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"resume", "default"}); code != 0 || !strings.Contains(out.String(), "resumed") {
+		t.Fatalf("resume code=%d out=%q stderr=%s", code, out.String(), errBuf.String())
+	}
+	a, out, errBuf = testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"wake", "default", "--wait"}); code != 0 || !strings.Contains(out.String(), "https://files-team-a.example.com") {
+		t.Fatalf("wake --wait code=%d out=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	var opened string
+	a, out, errBuf = testCLIApp(cl)
+	a.openFn = func(u string) error { opened = u; return nil }
+	if code := a.run(context.Background(), []string{"open", "default", "--browser"}); code != 0 ||
+		opened != "https://files-team-a.example.com" || !strings.Contains(out.String(), "URL:") {
+		t.Fatalf("open code=%d opened=%q out=%q stderr=%q", code, opened, out.String(), errBuf.String())
+	}
+}
+
+func TestCLIPostSubcommandFlagsAndSafety(t *testing.T) {
+	fs := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "ext", Namespace: "team-b"},
+		Spec:       v1.FileServerSpec{AuthMode: v1.AuthModeBasic},
+		Status:     v1.FileServerStatus{Phase: v1.FileServerReady, URL: "https://files-team-b.example.com", Secret: v1.SecretName},
+	}
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: v1.SecretName, Namespace: "team-b"},
+		Data: map[string][]byte{
+			corev1.BasicAuthUsernameKey: []byte("user"),
+			corev1.BasicAuthPasswordKey: []byte("p$w$(whoami)'1"),
+		},
+	}
+	badURLFS := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "badurl", Namespace: "team-b"},
+		Status:     v1.FileServerStatus{Phase: v1.FileServerReady, URL: "file:///etc/passwd"},
+	}
+	cl := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(fs, sec, badURLFS).Build()
+
+	// list -n team-b (documented form with -n after subcommand)
+	a, out, errBuf := testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"list", "-n", "team-b"}); code != 0 {
+		t.Fatalf("list -n team-b code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "team-b") || !strings.Contains(out.String(), "ext") {
+		t.Fatalf("unexpected list -n output:\n%s", out.String())
+	}
+
+	// creds --format env single-quotes shell metacharacters
+	a, out, errBuf = testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"creds", "ext", "-n", "team-b", "--format", "env"}); code != 0 {
+		t.Fatalf("creds env code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "export FILESERVER_PASSWORD='p$w$(whoami)'\"'\"'1'") {
+		t.Fatalf("expected single-quoted password in env output, got:\n%s", out.String())
+	}
+
+	// open --browser rejects non-http(s) URLs
+	called := false
+	a, _, errBuf = testCLIApp(cl)
+	a.openFn = func(string) error { called = true; return nil }
+	if code := a.run(context.Background(), []string{"open", "badurl", "-n", "team-b", "--browser"}); code == 0 || called {
+		t.Fatalf("expected non-http(s) URL to be rejected, code=%d called=%v stderr=%s", code, called, errBuf.String())
+	}
+}

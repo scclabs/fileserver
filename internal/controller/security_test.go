@@ -105,7 +105,7 @@ func TestSecurityFailClosedExternalAuthAndInvalidAuthMode(t *testing.T) {
 			},
 			Spec: v1.FileServerSpec{AuthMode: v1.AuthModeExternal},
 		}
-		name := workloadName(fs.Name)
+		name := config.WorkloadName(fs.Name)
 		dep := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(1))},
@@ -144,13 +144,13 @@ func TestSecurityFailClosedExternalAuthAndInvalidAuthMode(t *testing.T) {
 			},
 			Spec: v1.FileServerSpec{AuthMode: v1.FileServerAuthMode("None")},
 		}
-		name := workloadName(fs.Name)
+		name := config.WorkloadName(fs.Name)
 		dep := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(1))},
 		}
 		route := &gwv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
-		pol := externalAuthPolicyRef(ns, name)
+		pol := agentgatewayPolicyRef(ns, name)
 		cl := fake.NewClientBuilder().WithScheme(s).
 			WithObjects(cm, pvc, fs, dep, route, pol).
 			WithStatusSubresource(&v1.FileServer{}).Build()
@@ -173,7 +173,7 @@ func TestSecurityFailClosedExternalAuthAndInvalidAuthMode(t *testing.T) {
 		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(route), route); !apierrors.IsNotFound(err) {
 			t.Fatalf("HTTPRoute still exists (err=%v), want deleted", err)
 		}
-		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(pol), externalAuthPolicyRef(ns, name)); !apierrors.IsNotFound(err) {
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(pol), agentgatewayPolicyRef(ns, name)); !apierrors.IsNotFound(err) {
 			t.Fatalf("AgentgatewayPolicy still exists (err=%v), want deleted", err)
 		}
 	})
@@ -202,12 +202,19 @@ func TestSecurityCrossNamespaceIsolationAndTrashEnforcement(t *testing.T) {
 			Volumes: []string{"secret-pvc", "trashed-pvc"},
 		},
 	}
-	mounts, err := r.resolveMounts(context.Background(), fs)
+	mounts, skipped, _, err := r.resolveMounts(context.Background(), fs)
 	if err != nil {
 		t.Fatalf("resolveMounts() error = %v", err)
 	}
 	if len(mounts) != 0 {
 		t.Fatalf("got mounts %+v, want none (cross-ns and trashed PVCs must never be mounted)", mounts)
+	}
+	wantSkipped := []v1.SkippedVolume{
+		{Name: "secret-pvc", Reason: v1.SkippedReasonNotFound},
+		{Name: "trashed-pvc", Reason: v1.SkippedReasonTrashed},
+	}
+	if !slices.Equal(skipped, wantSkipped) {
+		t.Fatalf("skipped = %+v, want %+v", skipped, wantSkipped)
 	}
 }
 
@@ -231,15 +238,15 @@ func TestSecurityDufsInjectionGuardsAndSecretOwnership(t *testing.T) {
 		}
 	}
 
-	// 3. boundedName never starts with '-' or '.'.
-	if got := boundedName(strings.Repeat("-", 80), 63); strings.HasPrefix(got, "-") {
-		t.Errorf("boundedName produced leading dash: %q", got)
+	// 3. BoundedName never starts with '-' or '.'.
+	if got := config.BoundedName(strings.Repeat("-", 80), 63); strings.HasPrefix(got, "-") {
+		t.Errorf("BoundedName produced leading dash: %q", got)
 	}
-	if got := boundedName("-."+strings.Repeat("a", 80), 63); strings.HasPrefix(got, "-") || strings.HasPrefix(got, ".") {
-		t.Errorf("boundedName did not trim leading -/.: %q", got)
+	if got := config.BoundedName("-."+strings.Repeat("a", 80), 63); strings.HasPrefix(got, "-") || strings.HasPrefix(got, ".") {
+		t.Errorf("BoundedName did not trim leading -/.: %q", got)
 	}
 
-	// 4. ensureSecret refuses foreign-controlled secret (even when unlabelled / hidden from filtered cache).
+	// 4. ensureManagedSecret refuses foreign-controlled secret (even when unlabelled / hidden from filtered cache).
 	s := benchScheme()
 	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "ns-a", UID: "uid-fs"}}
 	foreignSecret := &corev1.Secret{
@@ -255,16 +262,16 @@ func TestSecurityDufsInjectionGuardsAndSecretOwnership(t *testing.T) {
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, foreignSecret).Build()
 	r := &FileServerReconciler{Client: cl, Scheme: s}
-	if _, err := r.ensureSecret(context.Background(), fs); err == nil {
-		t.Fatal("ensureSecret adopted a Secret controlled by another object")
+	if _, err := r.ensureManagedSecret(context.Background(), fs); err == nil {
+		t.Fatal("ensureManagedSecret adopted a Secret controlled by another object")
 	}
 
 	// Simulate filtered cache (empty) + APIReader seeing an unlabelled foreign/opaque Secret.
 	emptyCache := fake.NewClientBuilder().WithScheme(s).WithObjects(fs).Build()
 	apiWithForeign := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, foreignSecret).Build()
 	rFiltered := &FileServerReconciler{Client: emptyCache, APIReader: apiWithForeign, Scheme: s}
-	if _, err := rFiltered.ensureSecret(context.Background(), fs); err == nil {
-		t.Fatal("ensureSecret bypassed foreign-controller guard when filtered cache returned NotFound")
+	if _, err := rFiltered.ensureManagedSecret(context.Background(), fs); err == nil {
+		t.Fatal("ensureManagedSecret bypassed foreign-controller guard when filtered cache returned NotFound")
 	}
 
 	opaqueSecret := &corev1.Secret{
@@ -274,8 +281,8 @@ func TestSecurityDufsInjectionGuardsAndSecretOwnership(t *testing.T) {
 	}
 	apiWithOpaque := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, opaqueSecret).Build()
 	rOpaque := &FileServerReconciler{Client: emptyCache, APIReader: apiWithOpaque, Scheme: s}
-	if _, err := rOpaque.ensureSecret(context.Background(), fs); err == nil {
-		t.Fatal("ensureSecret overwrote an unlabelled Opaque Secret")
+	if _, err := rOpaque.ensureManagedSecret(context.Background(), fs); err == nil {
+		t.Fatal("ensureManagedSecret overwrote an unlabelled Opaque Secret")
 	}
 
 	if isSafePassword([]byte("bad@/:rw")) || isSafePassword([]byte("bad,pass")) || isSafePassword([]byte("bad\npass")) || isSafePassword(nil) {
@@ -290,8 +297,10 @@ func TestSecurityPodHardeningAndNoAllowSymlink(t *testing.T) {
 	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "tenant-a"}}
 	cfg := &config.Config{}
 	cfg.FileServer.Image = config.DefaultImage
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: v1.SecretName}}
-	dep := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, []resolvedMount{{Name: "data", ClaimName: "data"}}, secret, 1)
+	creds := &resolvedCredentials{SecretName: v1.SecretName, Username: fileServerUser}
+	mounts := []resolvedMount{{Name: "data", ClaimName: "data"}}
+	caps, podCfg, prefix, fp := defaultTestDeploymentInputs(fs, cfg, mounts)
+	dep := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, mounts, creds, false, caps, podCfg, prefix, fp, 1)
 
 	podSpec := dep.Spec.Template.Spec
 	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
@@ -321,6 +330,7 @@ func TestLastRequestLongLinesAndHealthCheckFilter(t *testing.T) {
 	logs := strings.Join([]string{
 		`2026-12-06T10:00:00Z fileserver "GET /data/` + longPath + ` HTTP/1.1" 200`,
 		`2026-12-06T10:05:00Z - "GET /__dufs__/health HTTP/1.1" 200`,
+		`2026-12-06T10:06:00Z - "GET /files/ns-a/__dufs__/health HTTP/1.1" 200`,
 		`2026-12-06T10:03:00Z fileserver "GET /vol/__dufs__/health-report.txt HTTP/1.1" 200`,
 	}, "\n")
 	sc := bufio.NewScanner(strings.NewReader(logs))
@@ -337,8 +347,8 @@ func TestLastRequestLongLinesAndHealthCheckFilter(t *testing.T) {
 
 func TestCacheTransformsAndFieldIndexes(t *testing.T) {
 	opts := CacheOptions(configNamespace)
-	if len(opts.ByObject) != 8 {
-		t.Fatalf("CacheOptions.ByObject len = %d, want 8", len(opts.ByObject))
+	if len(opts.ByObject) != 10 {
+		t.Fatalf("CacheOptions.ByObject len = %d, want 10", len(opts.ByObject))
 	}
 
 	// Pod transform strips Spec, Annotations, ManagedFields, heavy Status, keeps Phase and Labels.
@@ -355,7 +365,7 @@ func TestCacheTransformsAndFieldIndexes(t *testing.T) {
 		t.Fatalf("Pod transform dropped required fields: %+v", pod)
 	}
 
-	// PVC transform preserves fileserver annotations & user labels, strips Status, Resources, and kubectl annotations.
+	// PVC transform preserves fileserver annotations & user labels, keeps only Status.Phase, strips Resources and kubectl annotations.
 	pvcs := makeBenchPVCs("ns1", 1)
 	pvc := pvcs[0].(*corev1.PersistentVolumeClaim)
 	pvc.Annotations[v1.AnnotationReadOnly] = "true"
@@ -364,8 +374,9 @@ func TestCacheTransformsAndFieldIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	tpvc := out.(*corev1.PersistentVolumeClaim)
-	if tpvc.ManagedFields != nil || tpvc.Status.Phase != "" || tpvc.Spec.StorageClassName != nil ||
-		tpvc.Annotations[corev1.LastAppliedConfigAnnotation] != "" || tpvc.Annotations["pv.kubernetes.io/bind-completed"] != "" {
+	if tpvc.ManagedFields != nil || tpvc.Status.Phase != corev1.ClaimBound || len(tpvc.Status.Capacity) != 0 ||
+		tpvc.Spec.StorageClassName != nil || tpvc.Annotations[corev1.LastAppliedConfigAnnotation] != "" ||
+		tpvc.Annotations["pv.kubernetes.io/bind-completed"] != "" {
 		t.Fatalf("PVC transform left heavy fields: %+v", tpvc)
 	}
 	if tpvc.Annotations[v1.AnnotationReadOnly] != "true" || tpvc.Labels["team"] != "train" || len(tpvc.Spec.AccessModes) != 1 {
@@ -405,7 +416,13 @@ func TestSecurityHTTPRouteDriftHealingAndCacheTransform(t *testing.T) {
 		},
 		Status: gwv1.HTTPRouteStatus{
 			RouteStatus: gwv1.RouteStatus{
-				Parents: []gwv1.RouteParentStatus{{ControllerName: "gateway.example.com"}},
+				Parents: []gwv1.RouteParentStatus{{
+					ControllerName: "gateway.example.com",
+					Conditions: []metav1.Condition{
+						{Type: string(gwv1.RouteConditionAccepted), Status: metav1.ConditionTrue, Reason: "Accepted"},
+						{Type: "UnrelatedCustomCondition", Status: metav1.ConditionTrue},
+					},
+				}},
 			},
 		},
 	}
@@ -418,16 +435,26 @@ func TestSecurityHTTPRouteDriftHealingAndCacheTransform(t *testing.T) {
 	if tr.Annotations["example.com/auth"] != "external" || tr.Labels["policy"] != "ext-auth" {
 		t.Fatalf("httpRouteCacheTransform dropped policy metadata: labels=%v annotations=%v", tr.Labels, tr.Annotations)
 	}
-	if tr.Annotations[corev1.LastAppliedConfigAnnotation] != "" || len(tr.Status.Parents) != 0 || len(tr.Spec.Hostnames) != 0 {
+	if tr.Annotations[corev1.LastAppliedConfigAnnotation] != "" || len(tr.Spec.Hostnames) != 0 {
 		t.Fatalf("httpRouteCacheTransform kept heavy fields: %+v", tr)
+	}
+	if len(tr.Status.Parents) != 1 || len(tr.Status.Parents[0].Conditions) != 1 ||
+		tr.Status.Parents[0].Conditions[0].Type != string(gwv1.RouteConditionAccepted) {
+		t.Fatalf("httpRouteCacheTransform did not keep minimal Accepted condition: %+v", tr.Status.Parents)
 	}
 
 	pred := httpRouteWatchPredicate()
-	// Status-only update (same generation, labels, annotations) is ignored.
-	statusOnly := route.DeepCopy()
-	statusOnly.Status.Parents = append(statusOnly.Status.Parents, gwv1.RouteParentStatus{ControllerName: "other"})
-	if pred.Update(event.UpdateEvent{ObjectOld: route, ObjectNew: statusOnly}) {
-		t.Fatal("httpRouteWatchPredicate fired on status-only update")
+	// Identical Accepted/ResolvedRefs conditions (e.g. timestamp-only status update) are ignored.
+	tsOnly := route.DeepCopy()
+	tsOnly.Status.Parents[0].Conditions[0].LastTransitionTime = metav1.Now()
+	if pred.Update(event.UpdateEvent{ObjectOld: route, ObjectNew: tsOnly}) {
+		t.Fatal("httpRouteWatchPredicate fired on timestamp-only status update")
+	}
+	// Accepted condition status change triggers FileServer status sync.
+	acceptedChanged := route.DeepCopy()
+	acceptedChanged.Status.Parents[0].Conditions[0].Status = metav1.ConditionFalse
+	if !pred.Update(event.UpdateEvent{ObjectOld: route, ObjectNew: acceptedChanged}) {
+		t.Fatal("httpRouteWatchPredicate ignored RouteConditionAccepted change")
 	}
 	// Label tampering triggers heal.
 	labelTampered := route.DeepCopy()
@@ -448,22 +475,22 @@ func TestSecurityHTTPRouteDriftHealingAndCacheTransform(t *testing.T) {
 }
 
 func TestDNSLabelSanitizesDotsWithoutCollision(t *testing.T) {
-	wDot := workloadName("data.v1")
-	wDash := workloadName("data-v1")
+	wDot := config.WorkloadName("data.v1")
+	wDash := config.WorkloadName("data-v1")
 	if strings.Contains(wDot, ".") || len(wDot) > 63 {
-		t.Fatalf("workloadName(data.v1) invalid DNS label: %q", wDot)
+		t.Fatalf("WorkloadName(data.v1) invalid DNS label: %q", wDot)
 	}
 	if wDot == wDash {
 		t.Fatalf("dotted and hyphenated workload names collided: %q", wDot)
 	}
-	vDot := podVolumeName("pvc.v1")
+	vDot := config.PodVolumeName("pvc.v1")
 	if strings.Contains(vDot, ".") || len(vDot) > 63 {
-		t.Fatalf("podVolumeName(pvc.v1) invalid DNS label: %q", vDot)
+		t.Fatalf("PodVolumeName(pvc.v1) invalid DNS label: %q", vDot)
 	}
 	fsDot := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "fs.v1", Namespace: "team-a"}}
-	hDot := hostLabel("files-", fsDot)
+	hDot := config.HostLabel("files-", fsDot.Name, fsDot.Namespace)
 	if strings.Contains(hDot, ".") || len(hDot) > 63 {
-		t.Fatalf("hostLabel(fs.v1) invalid DNS label: %q", hDot)
+		t.Fatalf("HostLabel(fs.v1) invalid DNS label: %q", hDot)
 	}
 }
 
@@ -473,8 +500,8 @@ func TestStaleExternalAuthPolicyDeletedAfterRestart(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "ns-a", UID: "uid-fs"},
 		Spec:       v1.FileServerSpec{AuthMode: v1.AuthModeExternal},
 	}
-	name := workloadName(fs.Name)
-	stalePolicy := externalAuthPolicyRef(fs.Namespace, name)
+	name := config.WorkloadName(fs.Name)
+	stalePolicy := agentgatewayPolicyRef(fs.Namespace, name)
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, stalePolicy).Build()
 	r := &FileServerReconciler{Client: cl, Scheme: s}
 
@@ -484,10 +511,14 @@ func TestStaleExternalAuthPolicyDeletedAfterRestart(t *testing.T) {
 			Labels: map[string]string{"ext": "gateway-managed"},
 		},
 	}
-	if err := r.reconcileWorkloads(context.Background(), client.ObjectKeyFromObject(fs), fs, cfg, name, hostLabel("files-", fs), nil, nil, nil, false, false); err != nil {
+	caps, podCfg, prefix, fp := defaultTestDeploymentInputs(fs, cfg, nil)
+	if err := r.reconcileWorkloads(
+		context.Background(), client.ObjectKeyFromObject(fs), fs, cfg, name,
+		config.RouteHost(cfg, fs), prefix, nil, nil, false, caps, podCfg, "", fp, "", nil, false, false, false,
+	); err != nil {
 		t.Fatalf("reconcileWorkloads: %v", err)
 	}
-	got := externalAuthPolicyRef(fs.Namespace, name)
+	got := agentgatewayPolicyRef(fs.Namespace, name)
 	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(got), got); err == nil {
 		t.Fatal("expected stale AgentgatewayPolicy to be deleted even when r.applied is cold after restart")
 	}
@@ -499,8 +530,8 @@ func TestDottedFileServerDeletesOwnedLegacyDeploymentOnly(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "data.v1", Namespace: "ns-a", UID: "uid-dotted"},
 		Spec:       v1.FileServerSpec{AuthMode: v1.AuthModeBasic},
 	}
-	legacyName := boundedName("fileserver-files-"+fs.Name, 63)
-	newName := workloadName(fs.Name)
+	legacyName := config.BoundedName("fileserver-files-"+fs.Name, 63)
+	newName := config.WorkloadName(fs.Name)
 	if legacyName == newName {
 		t.Fatalf("expected legacyName %q != newName %q", legacyName, newName)
 	}
@@ -515,7 +546,11 @@ func TestDottedFileServerDeletesOwnedLegacyDeploymentOnly(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, ownedLegacy).Build()
 	r := &FileServerReconciler{Client: cl, Scheme: s}
 	cfg := &config.Config{}
-	if err := r.reconcileWorkloads(context.Background(), client.ObjectKeyFromObject(fs), fs, cfg, newName, hostLabel("files-", fs), nil, nil, nil, false, false); err != nil {
+	caps, podCfg, prefix, fp := defaultTestDeploymentInputs(fs, cfg, nil)
+	if err := r.reconcileWorkloads(
+		context.Background(), client.ObjectKeyFromObject(fs), fs, cfg, newName,
+		config.RouteHost(cfg, fs), prefix, nil, nil, false, caps, podCfg, "", fp, "", nil, false, false, false,
+	); err != nil {
 		t.Fatalf("reconcileWorkloads (owned legacy): %v", err)
 	}
 	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(ownedLegacy), &appsv1.Deployment{}); err == nil {
@@ -528,7 +563,10 @@ func TestDottedFileServerDeletesOwnedLegacyDeploymentOnly(t *testing.T) {
 	}
 	cl2 := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, unowned).Build()
 	r2 := &FileServerReconciler{Client: cl2, Scheme: s}
-	if err := r2.reconcileWorkloads(context.Background(), client.ObjectKeyFromObject(fs), fs, cfg, newName, hostLabel("files-", fs), nil, nil, nil, false, false); err != nil {
+	if err := r2.reconcileWorkloads(
+		context.Background(), client.ObjectKeyFromObject(fs), fs, cfg, newName,
+		config.RouteHost(cfg, fs), prefix, nil, nil, false, caps, podCfg, "", fp, "", nil, false, false, false,
+	); err != nil {
 		t.Fatalf("reconcileWorkloads (unowned legacy): %v", err)
 	}
 	if err := cl2.Get(context.Background(), client.ObjectKeyFromObject(unowned), &appsv1.Deployment{}); err != nil {

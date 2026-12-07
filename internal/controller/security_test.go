@@ -446,3 +446,92 @@ func TestSecurityHTTPRouteDriftHealingAndCacheTransform(t *testing.T) {
 		t.Fatal("httpRouteWatchPredicate ignored delete")
 	}
 }
+
+func TestDNSLabelSanitizesDotsWithoutCollision(t *testing.T) {
+	wDot := workloadName("data.v1")
+	wDash := workloadName("data-v1")
+	if strings.Contains(wDot, ".") || len(wDot) > 63 {
+		t.Fatalf("workloadName(data.v1) invalid DNS label: %q", wDot)
+	}
+	if wDot == wDash {
+		t.Fatalf("dotted and hyphenated workload names collided: %q", wDot)
+	}
+	vDot := podVolumeName("pvc.v1")
+	if strings.Contains(vDot, ".") || len(vDot) > 63 {
+		t.Fatalf("podVolumeName(pvc.v1) invalid DNS label: %q", vDot)
+	}
+	fsDot := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "fs.v1", Namespace: "team-a"}}
+	hDot := hostLabel("files-", fsDot)
+	if strings.Contains(hDot, ".") || len(hDot) > 63 {
+		t.Fatalf("hostLabel(fs.v1) invalid DNS label: %q", hDot)
+	}
+}
+
+func TestStaleExternalAuthPolicyDeletedAfterRestart(t *testing.T) {
+	s := benchScheme()
+	fs := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "ns-a", UID: "uid-fs"},
+		Spec:       v1.FileServerSpec{AuthMode: v1.AuthModeExternal},
+	}
+	name := workloadName(fs.Name)
+	stalePolicy := externalAuthPolicyRef(fs.Namespace, name)
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, stalePolicy).Build()
+	r := &FileServerReconciler{Client: cl, Scheme: s}
+
+	cfg := &config.Config{
+		Gateway: config.Gateway{
+			Name: "gw", Namespace: "gw-ns", Domain: "files.example.com",
+			Labels: map[string]string{"ext": "gateway-managed"},
+		},
+	}
+	if err := r.reconcileWorkloads(context.Background(), client.ObjectKeyFromObject(fs), fs, cfg, name, hostLabel("files-", fs), nil, nil, nil, false, false); err != nil {
+		t.Fatalf("reconcileWorkloads: %v", err)
+	}
+	got := externalAuthPolicyRef(fs.Namespace, name)
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(got), got); err == nil {
+		t.Fatal("expected stale AgentgatewayPolicy to be deleted even when r.applied is cold after restart")
+	}
+}
+
+func TestDottedFileServerDeletesOwnedLegacyDeploymentOnly(t *testing.T) {
+	s := benchScheme()
+	fs := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "data.v1", Namespace: "ns-a", UID: "uid-dotted"},
+		Spec:       v1.FileServerSpec{AuthMode: v1.AuthModeBasic},
+	}
+	legacyName := boundedName("fileserver-files-"+fs.Name, 63)
+	newName := workloadName(fs.Name)
+	if legacyName == newName {
+		t.Fatalf("expected legacyName %q != newName %q", legacyName, newName)
+	}
+
+	// Case 1: owned legacy Deployment must be removed on reconcile.
+	ownedLegacy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: legacyName, Namespace: fs.Namespace},
+	}
+	if err := ctrl.SetControllerReference(fs, ownedLegacy, s); err != nil {
+		t.Fatal(err)
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, ownedLegacy).Build()
+	r := &FileServerReconciler{Client: cl, Scheme: s}
+	cfg := &config.Config{}
+	if err := r.reconcileWorkloads(context.Background(), client.ObjectKeyFromObject(fs), fs, cfg, newName, hostLabel("files-", fs), nil, nil, nil, false, false); err != nil {
+		t.Fatalf("reconcileWorkloads (owned legacy): %v", err)
+	}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(ownedLegacy), &appsv1.Deployment{}); err == nil {
+		t.Fatalf("expected owned legacy Deployment %q to be deleted", legacyName)
+	}
+
+	// Case 2: unowned Deployment with the legacy name must NOT be deleted.
+	unowned := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: legacyName, Namespace: fs.Namespace},
+	}
+	cl2 := fake.NewClientBuilder().WithScheme(s).WithObjects(fs, unowned).Build()
+	r2 := &FileServerReconciler{Client: cl2, Scheme: s}
+	if err := r2.reconcileWorkloads(context.Background(), client.ObjectKeyFromObject(fs), fs, cfg, newName, hostLabel("files-", fs), nil, nil, nil, false, false); err != nil {
+		t.Fatalf("reconcileWorkloads (unowned legacy): %v", err)
+	}
+	if err := cl2.Get(context.Background(), client.ObjectKeyFromObject(unowned), &appsv1.Deployment{}); err != nil {
+		t.Fatalf("unowned Deployment %q should not have been deleted: %v", legacyName, err)
+	}
+}

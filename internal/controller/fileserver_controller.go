@@ -287,14 +287,30 @@ func (r *FileServerReconciler) reconcileWorkloads(
 	externalAuth := fs.Spec.AuthMode == v1.AuthModeExternal
 	extPolicy := published && externalAuth && cfg.ExternalAuth.Configured()
 	if !published {
-		if err := r.deleteRouteAndPolicy(ctx, fs.Namespace, name, externalAuth && cfg.ExternalAuth.Configured()); err != nil {
+		if err := r.deleteRouteAndPolicy(ctx, fs.Namespace, name, externalAuth); err != nil {
 			return err
 		}
 	} else if externalAuth && !cfg.ExternalAuth.Configured() {
-		if prev, ok := r.applied.Load(key); ok && prev.(appliedSnapshot).extPolicy {
+		if prev, ok := r.applied.Load(key); !ok || prev.(appliedSnapshot).extPolicy {
 			if err := deleteIfExists(ctx, r.Client, externalAuthPolicyRef(fs.Namespace, name)); err != nil {
 				return err
 			}
+		}
+	}
+
+	// Upgrade hygiene: dotted FileServer names previously produced a dotted
+	// Deployment name (while Service creation failed). Remove any owned legacy
+	// Deployment before creating the DNS-label-safe Deployment so they never
+	// race on ReadWriteOnce claims.
+	if legacyName := boundedName("fileserver-files-"+fs.Name, 63); legacyName != name {
+		legacyDep := &appsv1.Deployment{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: fs.Namespace, Name: legacyName}, legacyDep)
+		if err == nil && metav1.IsControlledBy(legacyDep, fs) {
+			if delErr := r.Delete(ctx, legacyDep); delErr != nil && !apierrors.IsNotFound(delErr) {
+				return fmt.Errorf("delete legacy deployment %s: %w", legacyName, delErr)
+			}
+		} else if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("get legacy deployment %s: %w", legacyName, err)
 		}
 	}
 
@@ -1131,12 +1147,34 @@ func boundedName(s string, limit int) string {
 	return prefix + "-" + hex.EncodeToString(sum[:])[:8]
 }
 
+// boundedDNSLabel returns a valid lowercase DNS label (no '.', at most 63
+// characters). Dot-free names within 63 chars are returned verbatim; names with
+// '.' or exceeding 63 chars are sanitized and hash-disambiguated so dotted names
+// never collide with hyphenated ones.
+func boundedDNSLabel(s string) string {
+	const limit = 63
+	if !strings.ContainsRune(s, '.') && len(s) <= limit {
+		return s
+	}
+	sanitized := strings.ReplaceAll(s, ".", "-")
+	sum := sha256.Sum256([]byte(s))
+	prefix := sanitized
+	if len(prefix) > limit-9 {
+		prefix = prefix[:limit-9]
+	}
+	prefix = strings.Trim(prefix, "-")
+	if prefix == "" {
+		prefix = "x"
+	}
+	return prefix + "-" + hex.EncodeToString(sum[:])[:8]
+}
+
 // workloadName names the Deployment, Service and HTTPRoute of a file server.
 // It is also a label value and a DNS label, so it is at most 63 characters.
-func workloadName(fsName string) string { return boundedName("fileserver-files-"+fsName, 63) }
+func workloadName(fsName string) string { return boundedDNSLabel("fileserver-files-" + fsName) }
 
 // podVolumeName names the pod volume of a claim (a DNS label).
-func podVolumeName(claim string) string { return boundedName("v-"+claim, 63) }
+func podVolumeName(claim string) string { return boundedDNSLabel("v-" + claim) }
 
 // secretName is the credentials Secret of a file server. The default file
 // server keeps the historic name; every other one gets its own Secret.
@@ -1152,9 +1190,9 @@ func secretName(fs *v1.FileServer) string {
 // otherwise, bounded to 63 characters.
 func hostLabel(prefix string, fs *v1.FileServer) string {
 	if fs.Name == v1.DefaultName {
-		return boundedName(prefix+fs.Namespace, 63)
+		return boundedDNSLabel(prefix + fs.Namespace)
 	}
-	return boundedName(prefix+fs.Name+"-"+fs.Namespace, 63)
+	return boundedDNSLabel(prefix + fs.Name + "-" + fs.Namespace)
 }
 
 func (r *FileServerReconciler) podActivity(ctx context.Context, ns, name string, since time.Time) (time.Time, error) {

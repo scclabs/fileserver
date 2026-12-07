@@ -32,6 +32,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
+
+	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 )
 
 const (
@@ -44,23 +46,43 @@ const (
 	// reloadAfter bounds how stale the cached config can be. Changes of the
 	// ConfigMap invalidate the cache at once, so this is only a backstop.
 	reloadAfter = 15 * time.Second
+
+	// RoutingModeSubdomain publishes each FileServer on its own subdomain (<hostPrefix><...>.<domain>).
+	RoutingModeSubdomain = "Subdomain"
+	// RoutingModePath publishes each FileServer under a path prefix on <domain>.
+	RoutingModePath = "Path"
+
+	// ExternalAuthProviderAgentgateway attaches AgentgatewayPolicy resources to HTTPRoutes.
+	ExternalAuthProviderAgentgateway = "Agentgateway"
+	// ExternalAuthProviderEnvoyGateway attaches Envoy Gateway SecurityPolicy resources to HTTPRoutes.
+	ExternalAuthProviderEnvoyGateway = "EnvoyGateway"
+
+	// EgressPolicyDenyAll blocks all pod egress traffic in generated NetworkPolicies.
+	EgressPolicyDenyAll = "DenyAll"
+	// EgressPolicyAllowAll omits egress restrictions in generated NetworkPolicies.
+	EgressPolicyAllowAll = "AllowAll"
 )
 
 // Config is the operator configuration.
 type Config struct {
-	Gateway      Gateway      `json:"gateway"`
-	FileServer   FileServer   `json:"fileServer"`
-	ExternalAuth ExternalAuth `json:"externalAuth"`
-	Version      uint64       `json:"-"`
+	Gateway       Gateway             `json:"gateway"`
+	FileServer    FileServer          `json:"fileServer"`
+	ExternalAuth  ExternalAuth        `json:"externalAuth"`
+	NetworkPolicy NetworkPolicyConfig `json:"networkPolicy,omitzero"`
+	Activator     ActivatorConfig     `json:"activator,omitzero"`
+	Version       uint64              `json:"-"`
 }
 
 // ExternalAuth configures gateway-enforced forward authentication for
-// FileServers with authMode: External. When configured, the operator attaches
-// an AgentgatewayPolicy to each External FileServer's HTTPRoute calling
-// VerifyURL with namespace, audience, scope, and require_namespace pinned.
-// Without VerifyURL, External FileServers fail closed rather than exposing
-// unauthenticated dufs.
+// FileServers with authMode: External. When configured, Agentgateway attaches an
+// AgentgatewayPolicy injecting static namespace, audience, scope, and
+// require_namespace headers; EnvoyGateway attaches a SecurityPolicy forwarding
+// Authorization/X-Api-Key and Host to extAuth.http.path (no static header
+// injection). Without VerifyURL, External FileServers fail closed rather than
+// exposing unauthenticated dufs.
 type ExternalAuth struct {
+	// Provider selects the gateway policy CRD to manage: Agentgateway (default) or EnvoyGateway.
+	Provider string `json:"provider,omitempty"`
 	// VerifyURL is the base URL of the ext-authz server, for example
 	// "http://kp-kp-apiserver.kubeport-system.svc".
 	VerifyURL string `json:"verifyURL,omitempty"`
@@ -89,6 +111,12 @@ type Gateway struct {
 	Domain string `json:"domain,omitempty"`
 	// Port is the external HTTPS port (443 is omitted from URLs).
 	Port int `json:"port,omitempty"`
+	// RoutingMode selects Subdomain (default) or Path routing.
+	RoutingMode string `json:"routingMode,omitempty"`
+	// PathPrefix sets an optional base URL path prefix when RoutingMode is Path (e.g. "/files").
+	PathPrefix string `json:"pathPrefix,omitempty"`
+	// AllowCustomHostname permits FileServers to override the host with spec.hostname.
+	AllowCustomHostname bool `json:"allowCustomHostname,omitempty"`
 	// Labels and Annotations are merged onto each HTTPRoute, e.g. to select
 	// gateway policies such as external authentication.
 	Labels      map[string]string `json:"labels,omitempty"`
@@ -121,6 +149,50 @@ type FileServer struct {
 	// DefaultAuthMode is the authMode (Basic or External) of the per-claim
 	// file servers the operator creates. Defaults to Basic.
 	DefaultAuthMode string `json:"defaultAuthMode,omitempty"`
+	// MountAtRoot mounts single-volume servers directly at / when true.
+	MountAtRoot bool `json:"mountAtRoot,omitempty"`
+	// Capabilities configures default dufs operations and hidden patterns.
+	Capabilities v1.FileServerCapabilities `json:"capabilities,omitzero"`
+	// Pod configures default scheduling, security context, resources, and pull secrets for dufs Pods.
+	Pod v1.FileServerPodSpec `json:"pod,omitzero"`
+}
+
+// NetworkPolicyConfig controls automatic NetworkPolicy generation for dufs Pods.
+type NetworkPolicyConfig struct {
+	// Enabled generates a per-FileServer NetworkPolicy restricting ingress to TCP 5000.
+	Enabled bool `json:"enabled,omitempty"`
+	// GatewayNamespaceSelector overrides the namespaceSelector matching Gateway pods.
+	GatewayNamespaceSelector map[string]string `json:"gatewayNamespaceSelector,omitempty"`
+	// GatewayPodSelector optionally restricts ingress to matching Gateway pods inside the selected namespace(s).
+	GatewayPodSelector map[string]string `json:"gatewayPodSelector,omitempty"`
+	// AllowActivator allows ingress from the operator's activator Pods when Activator is enabled (defaults to true).
+	AllowActivator *bool `json:"allowActivator,omitempty"`
+	// AllowSameNamespace permits Pods in the same namespace as the FileServer to reach TCP 5000.
+	AllowSameNamespace bool `json:"allowSameNamespace,omitempty"`
+	// EgressPolicy controls egress rules: DenyAll (default) or AllowAll.
+	EgressPolicy string `json:"egressPolicy,omitempty"`
+}
+
+// AllowActivatorEnabled reports whether activator ingress should be permitted.
+func (n NetworkPolicyConfig) AllowActivatorEnabled() bool {
+	return n.AllowActivator == nil || *n.AllowActivator
+}
+
+// ActivatorConfig configures the scale-from-zero reverse proxy activator.
+type ActivatorConfig struct {
+	// Enabled routes idle (or all) HTTPRoute traffic through the operator activator Service.
+	Enabled bool `json:"enabled,omitempty"`
+	// ServiceName is the activator Kubernetes Service name. Required when Enabled is true.
+	ServiceName string `json:"serviceName,omitempty"`
+	// ServiceNamespace is the activator Service namespace (defaults to the operator namespace).
+	ServiceNamespace string `json:"serviceNamespace,omitempty"`
+	// ServicePort is the activator Service port (defaults to 8080).
+	ServicePort int32 `json:"servicePort,omitempty"`
+	// WakeTimeout is how long the activator waits for an idle FileServer to become Ready (defaults to 60s).
+	WakeTimeout metav1.Duration `json:"wakeTimeout,omitzero"`
+	// ProxyAllTraffic keeps HTTPRoutes pointing at the activator even when Ready,
+	// tracking in-flight long uploads/downloads to prevent premature scale-down.
+	ProxyAllTraffic bool `json:"proxyAllTraffic,omitempty"`
 }
 
 // Parse decodes the YAML document and fills in the defaults.
@@ -129,54 +201,187 @@ func Parse(data []byte) (*Config, error) {
 	if err := yaml.Unmarshal(data, c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if c.Gateway.Port == 0 {
-		c.Gateway.Port = 443
-	} else if c.Gateway.Port < 1 || c.Gateway.Port > 65535 {
-		return nil, fmt.Errorf("parse config: gateway.port %d must be between 1 and 65535", c.Gateway.Port)
-	}
-	switch c.FileServer.DefaultAuthMode {
-	case "":
-		c.FileServer.DefaultAuthMode = "Basic"
-	case "Basic", "External":
-	default:
-		return nil, fmt.Errorf("parse config: fileServer.defaultAuthMode %q must be Basic or External", c.FileServer.DefaultAuthMode)
-	}
-	if c.FileServer.Image == "" {
-		c.FileServer.Image = DefaultImage
-	}
-	if c.FileServer.HostPrefix == "" {
-		c.FileServer.HostPrefix = "files-"
-	}
-	if c.FileServer.IdleTimeout.Duration < 0 {
-		return nil, fmt.Errorf("parse config: fileServer.idleTimeout %s must not be negative", c.FileServer.IdleTimeout.Duration)
-	}
-	if c.FileServer.IdleTimeout.Duration == 0 {
-		c.FileServer.IdleTimeout.Duration = 30 * time.Minute
-	}
-	if c.ExternalAuth.VerifyURL != "" {
-		u, err := url.Parse(c.ExternalAuth.VerifyURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, fmt.Errorf("parse config: externalAuth.verifyURL %q must be an http(s) URL with a host", c.ExternalAuth.VerifyURL)
-		}
-	}
-	if c.ExternalAuth.VerifyPath == "" {
-		c.ExternalAuth.VerifyPath = "/v1/auth/verify"
-	} else if err := validateHeaderSafe("externalAuth.verifyPath", c.ExternalAuth.VerifyPath); err != nil {
-		return nil, err
-	} else if !strings.HasPrefix(c.ExternalAuth.VerifyPath, "/") || strings.Contains(c.ExternalAuth.VerifyPath, "..") || path.Clean(c.ExternalAuth.VerifyPath) == "." {
-		return nil, fmt.Errorf("parse config: externalAuth.verifyPath %q must be an absolute path without dot segments", c.ExternalAuth.VerifyPath)
-	}
-	if c.ExternalAuth.Audience == "" {
-		c.ExternalAuth.Audience = "fileserver"
-	} else if err := validateHeaderSafe("externalAuth.audience", c.ExternalAuth.Audience); err != nil {
+	if err := validateGateway(&c.Gateway); err != nil {
 		return nil, err
 	}
-	if c.ExternalAuth.Scope == "" {
-		c.ExternalAuth.Scope = "files:rw"
-	} else if err := validateHeaderSafe("externalAuth.scope", c.ExternalAuth.Scope); err != nil {
+	if err := validateFileServer(&c.FileServer); err != nil {
+		return nil, err
+	}
+	if err := validateExternalAuth(&c.ExternalAuth); err != nil {
+		return nil, err
+	}
+	if err := validateNetworkPolicy(&c.NetworkPolicy); err != nil {
+		return nil, err
+	}
+	if err := validateActivator(&c.Activator); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+func validateGateway(g *Gateway) error {
+	if g.Port == 0 {
+		g.Port = 443
+	} else if g.Port < 1 || g.Port > 65535 {
+		return fmt.Errorf("parse config: gateway.port %d must be between 1 and 65535", g.Port)
+	}
+	switch g.RoutingMode {
+	case "":
+		g.RoutingMode = RoutingModeSubdomain
+	case RoutingModeSubdomain, RoutingModePath:
+	default:
+		return fmt.Errorf("parse config: gateway.routingMode %q must be Subdomain or Path", g.RoutingMode)
+	}
+	if g.PathPrefix != "" {
+		if err := ValidatePathPrefix("gateway.pathPrefix", g.PathPrefix); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidatePathPrefix checks that a configured URL path prefix is a clean absolute path without a trailing slash.
+func ValidatePathPrefix(field, prefix string) error {
+	if err := validateHeaderSafe(field, prefix); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") ||
+		strings.Contains(prefix, "..") || strings.Contains(prefix, "//") ||
+		strings.Contains(prefix, "\\") || path.Clean(prefix) != prefix {
+		return fmt.Errorf("parse config: %s %q must start with '/', not end with '/', and contain no dot segments or '//'", field, prefix)
+	}
+	return nil
+}
+
+func validateFileServer(f *FileServer) error {
+	switch f.DefaultAuthMode {
+	case "":
+		f.DefaultAuthMode = "Basic"
+	case "Basic", "External":
+	default:
+		return fmt.Errorf("parse config: fileServer.defaultAuthMode %q must be Basic or External", f.DefaultAuthMode)
+	}
+	if f.Image == "" {
+		f.Image = DefaultImage
+	}
+	if f.HostPrefix == "" {
+		f.HostPrefix = "files-"
+	}
+	if f.IdleTimeout.Duration < 0 {
+		return fmt.Errorf("parse config: fileServer.idleTimeout %s must not be negative", f.IdleTimeout.Duration)
+	}
+	if f.IdleTimeout.Duration == 0 {
+		f.IdleTimeout.Duration = 30 * time.Minute
+	}
+	if err := ValidateHiddenPatterns(f.Capabilities.Hidden); err != nil {
+		return fmt.Errorf("parse config: fileServer.capabilities.hidden: %w", err)
+	}
+	if sc := f.Pod.SecurityContext; sc != nil {
+		if (sc.RunAsUser != nil && *sc.RunAsUser < 0) ||
+			(sc.RunAsGroup != nil && *sc.RunAsGroup < 0) ||
+			(sc.FSGroup != nil && *sc.FSGroup < 0) {
+			return fmt.Errorf("parse config: fileServer.pod.securityContext IDs must be non-negative")
+		}
+	}
+	if f.Pod.TerminationGracePeriodSeconds != nil && *f.Pod.TerminationGracePeriodSeconds < 0 {
+		return fmt.Errorf("parse config: fileServer.pod.terminationGracePeriodSeconds must be non-negative")
+	}
+	return nil
+}
+
+// ValidateHiddenPatterns validates dufs --hidden patterns against empty values,
+// commas, leading dashes, variable expansion ($), and control characters.
+func ValidateHiddenPatterns(patterns []string) error {
+	for _, p := range patterns {
+		if p == "" || len(p) > 128 {
+			return fmt.Errorf("pattern %q length must be between 1 and 128", p)
+		}
+		if strings.HasPrefix(p, "-") {
+			return fmt.Errorf("pattern %q must not start with '-'", p)
+		}
+		if strings.ContainsAny(p, ",$") {
+			return fmt.Errorf("pattern %q must not contain ',' or '$'", p)
+		}
+		for i := range len(p) {
+			if b := p[i]; b < 0x20 || b == 0x7f {
+				return fmt.Errorf("pattern %q must not contain control characters", p)
+			}
+		}
+	}
+	return nil
+}
+
+func validateExternalAuth(e *ExternalAuth) error {
+	switch e.Provider {
+	case "":
+		e.Provider = ExternalAuthProviderAgentgateway
+	case ExternalAuthProviderAgentgateway, ExternalAuthProviderEnvoyGateway:
+	default:
+		return fmt.Errorf("parse config: externalAuth.provider %q must be Agentgateway or EnvoyGateway", e.Provider)
+	}
+	if e.VerifyURL != "" {
+		u, err := url.Parse(e.VerifyURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("parse config: externalAuth.verifyURL %q must be an http(s) URL with a host", e.VerifyURL)
+		}
+	}
+	if e.VerifyPath == "" {
+		e.VerifyPath = "/v1/auth/verify"
+	} else if err := validateHeaderSafe("externalAuth.verifyPath", e.VerifyPath); err != nil {
+		return err
+	} else if !strings.HasPrefix(e.VerifyPath, "/") || strings.Contains(e.VerifyPath, "..") || path.Clean(e.VerifyPath) == "." {
+		return fmt.Errorf("parse config: externalAuth.verifyPath %q must be an absolute path without dot segments", e.VerifyPath)
+	}
+	if e.Audience == "" {
+		e.Audience = "fileserver"
+	} else if err := validateHeaderSafe("externalAuth.audience", e.Audience); err != nil {
+		return err
+	}
+	if e.Scope == "" {
+		e.Scope = "files:rw"
+	} else if err := validateHeaderSafe("externalAuth.scope", e.Scope); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateNetworkPolicy(n *NetworkPolicyConfig) error {
+	switch n.EgressPolicy {
+	case "":
+		n.EgressPolicy = EgressPolicyDenyAll
+	case EgressPolicyDenyAll, EgressPolicyAllowAll:
+	default:
+		return fmt.Errorf("parse config: networkPolicy.egressPolicy %q must be DenyAll or AllowAll", n.EgressPolicy)
+	}
+	return nil
+}
+
+func validateActivator(a *ActivatorConfig) error {
+	if a.ServicePort == 0 {
+		a.ServicePort = 8080
+	} else if a.ServicePort < 1 || a.ServicePort > 65535 {
+		return fmt.Errorf("parse config: activator.servicePort %d must be between 1 and 65535", a.ServicePort)
+	}
+	if a.WakeTimeout.Duration < 0 {
+		return fmt.Errorf("parse config: activator.wakeTimeout %s must not be negative", a.WakeTimeout.Duration)
+	}
+	if a.WakeTimeout.Duration == 0 {
+		a.WakeTimeout.Duration = 60 * time.Second
+	}
+	if a.ServiceName != "" {
+		if err := validateHeaderSafe("activator.serviceName", a.ServiceName); err != nil {
+			return err
+		}
+	}
+	if a.ServiceNamespace != "" {
+		if err := validateHeaderSafe("activator.serviceNamespace", a.ServiceNamespace); err != nil {
+			return err
+		}
+	}
+	if a.Enabled && a.ServiceName == "" {
+		return fmt.Errorf("parse config: activator.serviceName is required when activator.enabled is true")
+	}
+	return nil
 }
 
 func validateHeaderSafe(field, val string) error {

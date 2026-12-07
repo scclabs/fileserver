@@ -29,6 +29,16 @@ import (
 	"github.com/scclabs/fileserver/internal/config"
 )
 
+func defaultTestDeploymentInputs(fs *v1.FileServer, cfg *config.Config, mounts []resolvedMount) (
+	resolvedCapabilities, resolvedPodSettings, string, string,
+) {
+	caps, _ := resolveCapabilities(cfg, fs)
+	podCfg, _, _ := resolvePodSettings(cfg, fs, mounts, nil)
+	prefix := config.RoutePathPrefix(cfg, fs)
+	fp := workloadConfigFingerprint(cfg, fs, effectiveMountAtRoot(cfg, fs), caps, podCfg, prefix)
+	return caps, podCfg, prefix, fp
+}
+
 // The image has no shell, so dufs must be started directly. The root emptyDir
 // is writable at the mount level so runc can create the volume mountpoints in
 // it, and dufs' auth rules keep everything except the volumes read-only.
@@ -36,13 +46,14 @@ func TestFileServerServesVolumesWritableAndRootReadOnly(t *testing.T) {
 	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "forge-demo"}}
 	cfg := &config.Config{}
 	cfg.FileServer.Image = "docker.io/sigoden/dufs:v0.46.0"
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: v1.SecretName}}
+	creds := &resolvedCredentials{SecretName: v1.SecretName, Username: fileServerUser, CredHash: "abc123"}
 	vols := []resolvedMount{
 		{Name: "data", ClaimName: "data"},
 		{Name: "shared", ClaimName: "shared"},
 	}
+	caps, podCfg, prefix, fp := defaultTestDeploymentInputs(fs, cfg, vols)
 
-	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, vols, secret, 1).Spec.Template.Spec
+	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, vols, creds, false, caps, podCfg, prefix, fp, 1).Spec.Template.Spec
 
 	if len(spec.InitContainers) != 0 {
 		t.Errorf("got %d init containers, want none: the image has no shell to run them", len(spec.InitContainers))
@@ -81,8 +92,9 @@ func TestFileServerSubPathReadOnlyAndExternalAuth(t *testing.T) {
 		{Name: "outputs", ClaimName: "shared-pvc", SubPath: "runs/latest", ReadOnly: true},
 		{Name: "inputs", ClaimName: "shared-pvc", SubPath: "datasets", ReadOnly: false},
 	}
+	caps, podCfg, prefix, fp := defaultTestDeploymentInputs(fs, cfg, mounts)
 
-	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, mounts, nil, 1).Spec.Template.Spec
+	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, mounts, nil, false, caps, podCfg, prefix, fp, 1).Spec.Template.Spec
 	if len(spec.Volumes) != 2 {
 		t.Fatalf("got %d pod volumes, want 2 (1 deduplicated PVC + 1 root emptyDir)", len(spec.Volumes))
 	}
@@ -118,7 +130,7 @@ func TestFileServerHTTPRoute(t *testing.T) {
 		Annotations: map[string]string{"example.com/auth": "external"},
 	}}
 	labels := map[string]string{labelManagedBy: managedBy}
-	route := fileServerHTTPRoute(fs, cfg, "fileserver-files-default", "files-forge-demo.example.com", labels)
+	route := fileServerHTTPRoute(fs, cfg, "fileserver-files-default", "files-forge-demo.example.com", "", labels, false, "fileserver-system")
 
 	p := route.Spec.ParentRefs[0]
 	if p.Name != "files" || *p.Namespace != "gateway-system" || *p.SectionName != "https" {
@@ -142,32 +154,30 @@ func TestFileServerHTTPRoute(t *testing.T) {
 
 func TestBoundedNames(t *testing.T) {
 	long := strings.Repeat("a", 80)
-	w := workloadName("pvc-" + long)
+	w := config.WorkloadName("pvc-" + long)
 	if len(w) > 63 || !strings.HasPrefix(w, "fileserver-files-pvc-aaa") {
-		t.Errorf("workloadName = %q (%d chars)", w, len(w))
+		t.Errorf("WorkloadName = %q (%d chars)", w, len(w))
 	}
-	if workloadName("pvc-"+long+"b") == w {
+	if config.WorkloadName("pvc-"+long+"b") == w {
 		t.Error("distinct long names must not collide")
 	}
-	if got := workloadName("default"); got != "fileserver-files-default" {
+	if got := config.WorkloadName("default"); got != "fileserver-files-default" {
 		t.Errorf("short names must stay unchanged, got %q", got)
 	}
-	if v := podVolumeName(long); len(v) > 63 {
-		t.Errorf("podVolumeName = %q", v)
+	if v := config.PodVolumeName(long); len(v) > 63 {
+		t.Errorf("PodVolumeName = %q", v)
 	}
 	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-" + long, Namespace: "team-a"}}
-	if h := hostLabel("files-", fs); len(h) > 63 {
-		t.Errorf("hostLabel = %q (%d chars)", h, len(h))
+	if h := config.HostLabel("files-", fs.Name, fs.Namespace); len(h) > 63 {
+		t.Errorf("HostLabel = %q (%d chars)", h, len(h))
 	}
 }
 
 func TestSecretNamePerFileServer(t *testing.T) {
-	def := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName}}
-	if got := secretName(def); got != v1.SecretName {
+	if got := config.SecretName(v1.DefaultName); got != v1.SecretName {
 		t.Errorf("default secret = %q, want the historic %q", got, v1.SecretName)
 	}
-	other := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-data"}}
-	if got := secretName(other); got != v1.SecretName+"-pvc-data" {
+	if got := config.SecretName("pvc-data"); got != v1.SecretName+"-pvc-data" {
 		t.Errorf("secret = %q", got)
 	}
 }
@@ -205,9 +215,10 @@ func TestFileServerWithoutVolumesGrantsNoWrites(t *testing.T) {
 	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "forge-demo"}}
 	cfg := &config.Config{}
 	cfg.FileServer.Image = "docker.io/sigoden/dufs:v0.46.0"
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: v1.SecretName}}
+	creds := &resolvedCredentials{SecretName: v1.SecretName, Username: fileServerUser}
+	caps, podCfg, prefix, fp := defaultTestDeploymentInputs(fs, cfg, nil)
 
-	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, nil, secret, 0).Spec.Template.Spec
+	spec := fileServerDeployment(fs, cfg, "fileserver-files-default", nil, nil, creds, false, caps, podCfg, prefix, fp, 0).Spec.Template.Spec
 	if got, want := argValue(spec.Containers[0].Args, "--auth"), "fileserver:$(DUFS_PASSWORD)@/:ro"; got != want {
 		t.Errorf("auth rule %q, want %q", got, want)
 	}

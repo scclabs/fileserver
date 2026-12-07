@@ -11,8 +11,28 @@ fullnameOverride: ""
 
 replicas: 1
 
-# Leader election is only needed when running more than one replica.
+# Leader election is required when running more than one replica.
 leaderElection: false
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+  maxUnavailable: ""
+
+metrics:
+  enabled: false
+  port: 8080
+  secure: false
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
+operatorNetworkPolicy:
+  enabled: false
+  # Optional NetworkPolicyPeer list allowed to scrape the metrics port.
+  metricsFrom: []
 
 # Extra arguments for the manager binary.
 extraArgs: []
@@ -35,20 +55,24 @@ podLabels: {}
 config:
   gateway:
     # Parent Gateway (Gateway API) of the file server HTTPRoutes. It must
-    # terminate TLS for *.<domain> and allow routes from the file server
-    # namespaces. Empty name or domain means the file servers are not
-    # published, and their status reports Failed.
+    # terminate TLS for *.<domain> (or <domain> in Path mode) and allow routes
+    # from the file server namespaces. Empty name or domain means the file
+    # servers are not published, and their status reports Failed.
     name: ""
     # Namespace of the Gateway; empty means each file server's namespace.
     namespace: ""
     # Optional listener of the Gateway to attach to.
     sectionName: ""
-    # Wildcard DNS suffix, e.g. dev1.example.com. The file servers are served
-    # at <hostPrefix><namespace>.<domain> (default) or
-    # <hostPrefix><name>-<namespace>.<domain>.
+    # Wildcard DNS suffix, e.g. dev1.example.com.
     domain: ""
     # External HTTPS port of the Gateway listener; 443 is left out of the URLs.
     port: 443
+    # Routing mode: Subdomain (default) or Path.
+    routingMode: Subdomain
+    # Optional base path prefix when routingMode is Path (e.g. /files).
+    pathPrefix: ""
+    # Allow FileServer objects to override the route host via spec.hostname.
+    allowCustomHostname: false
     # Extra labels and annotations merged onto generated HTTPRoutes, e.g. to
     # attach external-auth policies.
     labels: {}
@@ -58,12 +82,35 @@ config:
     image: docker.io/sigoden/dufs:v0.46.0
     # A file server is scaled to zero after this long without activity.
     idleTimeout: 30m
-    # Prefix of the file server host name.
+    # Prefix of the file server host name in Subdomain routing mode.
     hostPrefix: files-
     # authMode (Basic or External) of the per-claim file servers the operator
     # creates in namespaces labelled fileserver.scclabs.dev/enabled=true.
     defaultAuthMode: Basic
+    # Mount a single served volume directly at / instead of /<name>.
+    mountAtRoot: false
+    # Default dufs capability toggles and hidden patterns.
+    capabilities:
+      allowUpload: true
+      allowDelete: true
+      allowSearch: true
+      allowArchive: true
+      allowSymlink: false
+      enableCORS: true
+      hidden: []
+    # Default dufs Pod overrides (resources, securityContext, scheduling, imagePullSecrets).
+    pod:
+      resources: {}
+      securityContext: {}
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
+      priorityClassName: ""
+      imagePullSecrets: []
+      terminationGracePeriodSeconds: null
   externalAuth:
+    # Gateway policy provider for External authMode: Agentgateway or EnvoyGateway.
+    provider: Agentgateway
     # Base URL of the ext-authz server (for example
     # http://kp-kp-apiserver.kubeport-system.svc). Required when any FileServer
     # uses authMode: External; empty fails closed.
@@ -71,3 +118,20 @@ config:
     verifyPath: "/v1/auth/verify"
     audience: "fileserver"
     scope: "files:rw"
+  networkPolicy:
+    # Generate a NetworkPolicy per FileServer limiting ingress to TCP 5000.
+    enabled: false
+    gatewayNamespaceSelector: {}
+    gatewayPodSelector: {}
+    allowActivator: true
+    allowSameNamespace: false
+    egressPolicy: DenyAll
+  activator:
+    # Enable scale-from-zero reverse proxy on incoming HTTPRoute requests.
+    enabled: false
+    # Defaults to <fullname>-activator and the release namespace when empty.
+    serviceName: ""
+    serviceNamespace: ""
+    servicePort: 8080
+    wakeTimeout: 60s
+    proxyAllTraffic: false

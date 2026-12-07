@@ -261,7 +261,7 @@ func BenchmarkResolveMountsExplicit(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				mounts, err := r.resolveMounts(ctx, fs)
+				mounts, _, _, err := r.resolveMounts(ctx, fs)
 				if err != nil || len(mounts) != 1 {
 					b.Fatalf("resolveMounts() = (%v, %v)", mounts, err)
 				}
@@ -286,7 +286,7 @@ func BenchmarkResolveMountsAutoDiscovery(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				mounts, err := r.resolveMounts(ctx, fs)
+				mounts, _, _, err := r.resolveMounts(ctx, fs)
 				if err != nil || len(mounts) != n/4 {
 					b.Fatalf("resolveMounts() len=%d err=%v", len(mounts), err)
 				}
@@ -444,7 +444,7 @@ func BenchmarkFileServerReconcileConverged(b *testing.B) {
 			pvcs := makeBenchPVCs(ns, n)
 			fss := makeBenchFileServers(ns, 1)
 			fs := fss[0].(*v1.FileServer)
-			name := workloadName(fs.Name)
+			name := config.WorkloadName(fs.Name)
 			lbls := map[string]string{
 				labelManagedBy: managedBy, labelComponent: componentFileServer, labelInstance: name,
 			}
@@ -453,16 +453,22 @@ func BenchmarkFileServerReconcileConverged(b *testing.B) {
 				b.Fatal(err)
 			}
 			sec := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: secretName(fs), Namespace: ns, Labels: lbls},
+				ObjectMeta: metav1.ObjectMeta{Name: config.SecretName(fs.Name), Namespace: ns, Labels: lbls},
 				Type:       corev1.SecretTypeBasicAuth,
 				Data: map[string][]byte{
 					corev1.BasicAuthUsernameKey: []byte(fileServerUser),
 					corev1.BasicAuthPasswordKey: []byte("0123456789abcdef0123456789abcdef"),
 				},
 			}
-			dep := fileServerDeployment(fs, cfg, name, lbls, []resolvedMount{{Name: "claim-00000", ClaimName: "claim-00000"}}, sec, 0)
+			creds, _ := extractCredentials(sec)
+			mounts := []resolvedMount{{Name: "claim-00000", ClaimName: "claim-00000"}}
+			caps, _ := resolveCapabilities(cfg, fs)
+			podCfg, _, _ := resolvePodSettings(cfg, fs, mounts, nil)
+			prefix := config.RoutePathPrefix(cfg, fs)
+			wfp := workloadConfigFingerprint(cfg, fs, false, caps, podCfg, prefix)
+			dep := fileServerDeployment(fs, cfg, name, lbls, mounts, creds, false, caps, podCfg, prefix, wfp, 0)
 			svc := fileServerService(fs, name, lbls)
-			route := fileServerHTTPRoute(fs, cfg, name, cfg.Gateway.Host(hostLabel(cfg.FileServer.HostPrefix, fs)), lbls)
+			route := fileServerHTTPRoute(fs, cfg, name, config.RouteHost(cfg, fs), prefix, lbls, false, configNamespace)
 			cm := &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: config.DefaultConfigMapName, Namespace: configNamespace},
 				Data:       map[string]string{config.ConfigKey: testConfig},

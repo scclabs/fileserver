@@ -1,3 +1,6 @@
+{{- if and (gt (int .Values.replicas) 1) (not .Values.leaderElection) }}
+{{- fail "leaderElection must be true when replicas > 1" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,9 +14,14 @@ spec:
   selector:
     matchLabels:
       {{- include "fileserver.selectorLabels" . | nindent 6 }}
+  {{- if .Values.leaderElection }}
+  strategy:
+    type: RollingUpdate
+  {{- else }}
   # Only one manager may run without leader election, so replace it in place.
   strategy:
     type: Recreate
+  {{- end }}
   template:
     metadata:
       labels:
@@ -28,6 +36,9 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "fileserver.fullname" . }}
+      {{- if .Values.config.activator.enabled }}
+      terminationGracePeriodSeconds: 60
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -41,8 +52,18 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
+            {{- if .Values.metrics.enabled }}
+            - --metrics-bind-address=:{{ .Values.metrics.port }}
+            - --metrics-secure={{ .Values.metrics.secure }}
+            {{- else }}
             - --metrics-bind-address=0
+            {{- end }}
             - --health-probe-bind-address=:8081
+            {{- if .Values.config.activator.enabled }}
+            - --activator-bind-address=:8082
+            {{- else }}
+            - --activator-bind-address=0
+            {{- end }}
             - --config-name={{ include "fileserver.configMapName" . }}
             - --leader-elect={{ .Values.leaderElection }}
             {{- with .Values.extraArgs }}
@@ -58,6 +79,16 @@ spec:
             - name: health
               containerPort: 8081
               protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.config.activator.enabled }}
+            - name: activator
+              containerPort: 8082
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

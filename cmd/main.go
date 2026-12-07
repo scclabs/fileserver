@@ -22,6 +22,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that the manager can make use of them.
@@ -31,6 +32,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -39,8 +41,10 @@ import (
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+	"github.com/scclabs/fileserver/internal/activator"
 	"github.com/scclabs/fileserver/internal/config"
 	"github.com/scclabs/fileserver/internal/controller"
+	"github.com/scclabs/fileserver/internal/metrics"
 )
 
 var (
@@ -57,6 +61,7 @@ func init() {
 func main() {
 	var metricsAddr string
 	var probeAddr string
+	var activatorAddr string
 	var configNamespace string
 	var configName string
 	var enableLeaderElection bool
@@ -65,6 +70,8 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	flag.StringVar(&activatorAddr, "activator-bind-address", "0",
+		"The address the scale-from-zero activator binds to (e.g. :8082), or 0 to disable.")
 	flag.StringVar(&configNamespace, "config-namespace", os.Getenv("POD_NAMESPACE"),
 		"The namespace of the operator config ConfigMap. Defaults to the POD_NAMESPACE environment variable.")
 	flag.StringVar(&configName, "config-name", config.DefaultConfigMapName, "The name of the operator config ConfigMap.")
@@ -137,12 +144,49 @@ func main() {
 		os.Exit(1)
 	}
 	loader := &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace, Name: configName}
+	collector := metrics.NewCollector(nil)
+
+	signalCtx := ctrl.SetupSignalHandler()
+
+	var inFlight controller.InFlightChecker
+	if activatorAddr != "" && activatorAddr != "0" {
+		actSrv := activator.NewServer(activator.Options{
+			Client:      mgr.GetClient(),
+			Config:      loader,
+			Metrics:     collector,
+			BindAddress: activatorAddr,
+			CacheTTL:    5 * time.Second,
+		})
+		inFlight = actSrv.Tracker()
+		inf, err := mgr.GetCache().GetInformer(signalCtx, &v1.FileServer{})
+		if err != nil {
+			setupLog.Error(err, "Failed to register activator route cache informer")
+			os.Exit(1)
+		}
+		if _, err := inf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+			AddFunc:    func(any) { actSrv.InvalidateRoutes() },
+			UpdateFunc: func(any, any) { actSrv.InvalidateRoutes() },
+			DeleteFunc: func(any) { actSrv.InvalidateRoutes() },
+		}); err != nil {
+			setupLog.Error(err, "Failed to attach activator route cache handler")
+			os.Exit(1)
+		}
+		if err := mgr.Add(actSrv); err != nil {
+			setupLog.Error(err, "Failed to register activator server")
+			os.Exit(1)
+		}
+	}
+
 	if err := (&controller.FileServerReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-		Config:    loader,
-		Activity:  controller.LogActivity(clientset),
+		Client:            mgr.GetClient(),
+		APIReader:         mgr.GetAPIReader(),
+		Scheme:            mgr.GetScheme(),
+		Config:            loader,
+		Activity:          controller.LogActivity(clientset),
+		Recorder:          mgr.GetEventRecorder("fileserver-controller"),
+		InFlight:          inFlight,
+		Metrics:           collector,
+		OperatorNamespace: configNamespace,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "fileserver")
 		os.Exit(1)
@@ -166,7 +210,7 @@ func main() {
 	}
 
 	setupLog.Info("Starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(signalCtx); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}

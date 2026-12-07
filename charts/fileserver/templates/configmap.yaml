@@ -1,3 +1,12 @@
+{{- $cfg := deepCopy .Values.config }}
+{{- if $cfg.activator.enabled }}
+{{- if not $cfg.activator.serviceName }}
+{{- $_ := set $cfg.activator "serviceName" (include "fileserver.activatorServiceName" .) }}
+{{- end }}
+{{- if not $cfg.activator.serviceNamespace }}
+{{- $_ := set $cfg.activator "serviceNamespace" .Release.Namespace }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -7,4 +16,4 @@ metadata:
     {{- include "fileserver.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    {{- toYaml .Values.config | nindent 4 }}
+    {{- toYaml $cfg | nindent 4 }}

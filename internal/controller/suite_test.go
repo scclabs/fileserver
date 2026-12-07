@@ -41,6 +41,7 @@ import (
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
+	"github.com/scclabs/fileserver/internal/metrics"
 )
 
 // These tests use Ginkgo (BDD-style Go testing framework). Refer to
@@ -125,7 +126,14 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	loader := &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
 	Expect((&FileServerReconciler{
-		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Config: loader, Activity: activity.get,
+		Client:            mgr.GetClient(),
+		APIReader:         mgr.GetAPIReader(),
+		Scheme:            mgr.GetScheme(),
+		Config:            loader,
+		Activity:          activity.get,
+		Recorder:          mgr.GetEventRecorder("fileserver-controller"),
+		Metrics:           metrics.NewCollector(nil),
+		OperatorNamespace: configNamespace,
 	}).SetupWithManager(mgr)).To(Succeed())
 	Expect((&VolumeReconciler{
 		Client: mgr.GetClient(), Config: loader,

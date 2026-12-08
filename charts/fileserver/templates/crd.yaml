@@ -1310,49 +1310,6 @@ spec:
                 description: suspend stops serving immediately and blocks wakeups
                   while true.
                 type: boolean
-              volumeMounts:
-                description: |-
-                  volumeMounts is the v0.x list of named mounts.
-                  Deprecated: use mounts, which has the same fields.
-                items:
-                  description: FileServerMount serves one PersistentVolumeClaim of
-                    the namespace.
-                  properties:
-                    claimName:
-                      description: claimName is the PersistentVolumeClaim in the same
-                        namespace.
-                      maxLength: 253
-                      minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                      type: string
-                    name:
-                      description: name is the path segment (/<name>) the claim is
-                        served under. Defaults to claimName.
-                      maxLength: 253
-                      minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                      type: string
-                    readOnly:
-                      description: readOnly serves this mount without write permissions.
-                      type: boolean
-                    subPath:
-                      description: subPath serves a relative directory inside the
-                        claim instead of its root.
-                      maxLength: 512
-                      type: string
-                  required:
-                  - claimName
-                  type: object
-                  x-kubernetes-validations:
-                  - message: subPath must be a clean relative path without leading/trailing
-                      whitespace, dot segments, or backslashes
-                    rule: '!has(self.subPath) || size(self.subPath) == 0 || (self.subPath
-                      == self.subPath.trim() && !self.subPath.startsWith(''/'') &&
-                      !self.subPath.contains(''\\'') && !self.subPath.split(''/'').exists(s,
-                      s == ''.'' || s == ''..''))'
-                maxItems: 64
-                type: array
-                x-kubernetes-list-type: atomic
               volumeSelector:
                 description: |-
                   volumeSelector narrows automatic discovery to ReadWriteMany claims whose
@@ -1401,15 +1358,6 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
-              volumes:
-                description: |-
-                  volumes is the v0.x list of claims to serve.
-                  Deprecated: use mounts. Each entry is served as a mount named after the claim.
-                items:
-                  type: string
-                maxItems: 64
-                type: array
-                x-kubernetes-list-type: atomic
             type: object
             x-kubernetes-validations:
             - message: suspend and alwaysOn cannot both be true
@@ -1419,8 +1367,7 @@ spec:
               rule: '!has(self.idleTimeout) || duration(self.idleTimeout) > duration(''0s'')'
             - message: mountAtRoot requires exactly one explicit mount
               rule: '!(has(self.mountAtRoot) && self.mountAtRoot) || (has(self.mounts)
-                ? size(self.mounts) : 0) + (has(self.volumes) ? size(self.volumes)
-                : 0) + (has(self.volumeMounts) ? size(self.volumeMounts) : 0) == 1'
+                && size(self.mounts) == 1)'
             - message: credentialsSecretRef is only valid in Basic authMode
               rule: '!has(self.credentialsSecretRef) || !has(self.authMode) || self.authMode
                 == ''Basic'''

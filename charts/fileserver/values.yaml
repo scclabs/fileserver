@@ -22,7 +22,7 @@ podDisruptionBudget:
 
 metrics:
   enabled: false
-  port: 8080
+  port: 8443
   # Serve metrics over HTTPS with authentication and authorization.
   secure: true
   serviceMonitor:
@@ -33,11 +33,15 @@ metrics:
 
 operatorNetworkPolicy:
   enabled: false
-  # Optional NetworkPolicyPeer list allowed to scrape the metrics port.
+  # NetworkPolicyPeer list allowed to scrape the metrics port.
+  # Empty denies all ingress to the metrics port (fail-closed).
   metricsFrom: []
   # Optional NetworkPolicyPeer list allowed to reach the router port
   # (typically the Gateway data plane). Empty allows every source.
   routerFrom: []
+  # Optional NetworkPolicyEgressRule list. Empty allows all egress
+  # (required for kube-apiserver, DNS, backend Pods, and externalAuth).
+  egress: []
 
 # The shared router: one Service and one HTTPRoute for every file server.
 router:
@@ -90,10 +94,18 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
+# Graceful shutdown period for draining in-flight router transfers.
+terminationGracePeriodSeconds: 60
+
+# Optional container lifecycle hooks (note: the default distroless image has no shell).
+lifecycle: {}
+
 imagePullSecrets: []
+priorityClassName: ""
 nodeSelector: {}
 tolerations: []
 affinity: {}
+topologySpreadConstraints: []
 podAnnotations: {}
 podLabels: {}
 
@@ -142,16 +154,17 @@ config:
       affinity: {}
       priorityClassName: ""
       imagePullSecrets: []
+      terminationGracePeriodSeconds: null
   volumeFilter:
     # Claims with any of these labels are never served, not even when listed
     # explicitly (fileserver.scclabs.dev/exclude=true always applies).
-    denyLabels:
-      voltrash.scclabs.dev/trash: "true"
+    denyLabels: {}
+    #  example.com/trash: "true"
     # Claims with any of these labels are left out of automatic discovery and
     # virtual per-claim file servers (fileserver.scclabs.dev/auto-expose=false
     # always applies).
-    autoExcludeLabels:
-      kubeport.scclabs.dev/expose-fileserver: "false"
+    autoExcludeLabels: {}
+    #  example.com/auto-expose: "false"
   dataPlane:
     # Auto (Shared when the volume is on a shared pool, else IsolatedPod),
     # Shared or IsolatedPod.

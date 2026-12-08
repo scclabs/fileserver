@@ -19,6 +19,7 @@ package fileserve
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -29,6 +30,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/net/webdav"
 )
 
 const secret = "TOPSECRET-must-never-leak"
@@ -774,5 +778,163 @@ func TestWithAccessDefault(t *testing.T) {
 	}
 	if accessFrom(WithAccess(r.Context(), Access(42))) != AccessReadOnly {
 		t.Fatal("unknown access must be read-only")
+	}
+}
+
+func TestHierarchicalPoolRootBlocksSubPathEscape(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := filepath.Join(base, "pool")
+	pvA := filepath.Join(pool, "pv-a")
+	pvB := filepath.Join(pool, "pv-b")
+	outside := filepath.Join(base, "outside")
+	mustWrite(t, filepath.Join(pvA, "sub", "ok.txt"), "tenant-a")
+	mustWrite(t, filepath.Join(pvB, "secret.txt"), secret)
+	mustWrite(t, filepath.Join(outside, "host.txt"), secret)
+	mustSymlink(t, "../pv-b", filepath.Join(pvA, "escape-pv"))
+	mustSymlink(t, outside, filepath.Join(pvA, "escape-abs"))
+	mustSymlink(t, "../outside", filepath.Join(pool, "escape-pool"))
+
+	// Legitimate hierarchical mount works.
+	h, err := New(Options{
+		Mounts: []Mount{{Name: "data", PoolRoot: pool, PVRel: "pv-a", SubPath: "sub"}},
+		Caps:   allCaps(),
+	})
+	if err != nil {
+		t.Fatalf("valid hierarchical mount failed: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if w := do(h, req{method: "GET", path: "/data/ok.txt"}); w.Code != 200 || w.Body.String() != "tenant-a" {
+		t.Fatalf("GET ok.txt: %d %q", w.Code, w.Body.String())
+	}
+
+	// Symlink in SubPath escaping PV or pool must be rejected.
+	for _, tc := range []struct {
+		name    string
+		pvRel   string
+		subPath string
+	}{
+		{"subpath symlink to sibling pv", "pv-a", "escape-pv"},
+		{"subpath absolute symlink", "pv-a", "escape-abs"},
+		{"pvRel symlink outside pool", "escape-pool", ""},
+		{"pvRel traversal", "../outside", ""},
+		{"subpath traversal", "pv-a", "../pv-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := New(Options{
+				Mounts: []Mount{{Name: "data", PoolRoot: pool, PVRel: tc.pvRel, SubPath: tc.subPath}},
+			})
+			if err == nil {
+				_ = h.Close()
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestServedFileSecurityHeaders(t *testing.T) {
+	tr := newTree(t)
+	mustWrite(t, filepath.Join(tr.data, "evil.html"), "<script>alert(1)</script>")
+	h := newHandler(t, tr, allCaps())
+
+	w := do(h, req{method: "GET", path: "/data/evil.html"})
+	if w.Code != 200 {
+		t.Fatalf("status=%d", w.Code)
+	}
+	if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q", got)
+	}
+	if got := w.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+		t.Errorf("Content-Security-Policy = %q", got)
+	}
+
+	// Directory listings must not carry the sandbox CSP.
+	w = do(h, req{method: "GET", path: "/data/"})
+	if w.Code != 200 {
+		t.Fatalf("dir status=%d", w.Code)
+	}
+	if got := w.Header().Get("Content-Security-Policy"); got != "" {
+		t.Errorf("directory listing should not set sandbox CSP, got %q", got)
+	}
+}
+
+func TestSymlinkToHiddenBlocked(t *testing.T) {
+	tr := newTree(t)
+	mustSymlink(t, "private.key", filepath.Join(tr.data, "public-alias.txt"))
+	mustWrite(t, filepath.Join(tr.data, "secret.key", "nested.txt"), "inside hidden dir")
+	mustSymlink(t, "secret.key", filepath.Join(tr.data, "dir-alias"))
+	caps := allCaps()
+	caps.AllowSymlink = true
+	h := newHandler(t, tr, caps)
+
+	if w := do(h, req{method: "GET", path: "/data/public-alias.txt"}); w.Code != 404 {
+		t.Errorf("symlink to hidden file: status=%d", w.Code)
+	}
+	if w := do(h, req{method: "GET", path: "/data/dir-alias/nested.txt"}); w.Code != 404 {
+		t.Errorf("symlink to hidden dir: status=%d", w.Code)
+	}
+	listed := strings.Join(listJSON(t, do(h, req{method: "GET", path: "/data/?json"})), ",")
+	if strings.Contains(listed, "public-alias.txt") || strings.Contains(listed, "dir-alias") {
+		t.Errorf("listing exposed symlink to hidden target: %s", listed)
+	}
+	searched := strings.Join(listJSON(t, do(h, req{method: "GET", path: "/data/?q=alias&json"})), ",")
+	if searched != "" {
+		t.Errorf("search exposed symlink to hidden target: %s", searched)
+	}
+	w := do(h, req{method: "GET", path: "/data/?zip"})
+	if bytes.Contains(w.Body.Bytes(), []byte("hidden key")) {
+		t.Error("zip leaked hidden file through symlink")
+	}
+}
+
+func TestCopyDestinationNormalizedHost(t *testing.T) {
+	tr := newTree(t)
+	h := newHandler(t, tr, allCaps())
+	w := do(h, req{
+		method: "COPY", path: "/data/hello.txt", access: AccessReadWrite,
+		hdr: map[string]string{"Destination": "https://EXAMPLE.COM:443/data/copied.txt"},
+	})
+	if w.Code != 201 {
+		t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+	}
+}
+
+func TestBoundedLockSystem(t *testing.T) {
+	ls := newBoundedLS(2)
+	now := time.Now()
+	t1, err := ls.Create(now, webdav.LockDetails{Root: "/a", Duration: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ls.Create(now, webdav.LockDetails{Root: "/b", Duration: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ls.Create(now, webdav.LockDetails{Root: "/c", Duration: time.Minute}); err == nil {
+		t.Fatal("expected error above lock cap")
+	}
+	if err := ls.Unlock(now, t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ls.Create(now, webdav.LockDetails{Root: "/c", Duration: time.Minute}); err != nil {
+		t.Fatalf("expected create after unlock to succeed: %v", err)
+	}
+	// Expired locks are evicted when cap is reached.
+	if _, err := ls.Create(now.Add(2*time.Minute), webdav.LockDetails{Root: "/d", Duration: time.Minute}); err != nil {
+		t.Fatalf("expected create after expiry to succeed: %v", err)
+	}
+}
+
+func TestSearchRespectsCanceledContext(t *testing.T) {
+	tr := newTree(t)
+	h := newHandler(t, tr, allCaps())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest("GET", "http://example.com/data/?q=hello&json", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if got := listJSON(t, w); len(got) != 0 {
+		t.Errorf("canceled search returned %v", got)
 	}
 }

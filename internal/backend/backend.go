@@ -27,9 +27,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"slices"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -239,7 +242,9 @@ func (m *Manager) Ensure(ctx context.Context, cfg *config.Config, r *route.Route
 	err := m.Reader.Get(ctx, client.ObjectKeyFromObject(want), cur)
 	switch {
 	case err == nil:
-		if cur.DeletionTimestamp.IsZero() && cur.Annotations[AnnotationConfigHash] == hash &&
+		if cur.DeletionTimestamp.IsZero() &&
+			cur.Status.Phase != corev1.PodFailed && cur.Status.Phase != corev1.PodSucceeded &&
+			cur.Annotations[AnnotationConfigHash] == hash &&
 			cur.Annotations[AnnotationOwner] == r.Name {
 			return cur, nil
 		}
@@ -266,7 +271,11 @@ func (m *Manager) Ensure(ctx context.Context, cfg *config.Config, r *route.Route
 			LocalObjectReference: corev1.LocalObjectReference{Name: secretName}, Key: tokenKey,
 		}},
 	})
-	want.OwnerReferences = []metav1.OwnerReference{ownerRef(r)}
+	ref, err := ownerRef(r)
+	if err != nil {
+		return nil, err
+	}
+	want.OwnerReferences = []metav1.OwnerReference{ref}
 	if err := m.Client.Create(ctx, want); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			return nil, errReplacing
@@ -320,16 +329,19 @@ func (m *Manager) Delete(ctx context.Context, pod *corev1.Pod) error {
 
 func companionName(pod, nonce string) string { return config.BoundedName(pod+"-"+nonce, 253) }
 
-func ownerRef(r *route.Route) metav1.OwnerReference {
+func ownerRef(r *route.Route) (metav1.OwnerReference, error) {
 	if r.Virtual {
+		if len(r.Mounts) == 0 {
+			return metav1.OwnerReference{}, errors.New("virtual route has no mounts for owner reference")
+		}
 		return metav1.OwnerReference{
 			APIVersion: "v1", Kind: "PersistentVolumeClaim", Name: r.Mounts[0].ClaimName, UID: r.UID,
-		}
+		}, nil
 	}
 	return metav1.OwnerReference{
 		APIVersion: v1.SchemeGroupVersion.String(), Kind: "FileServer", Name: r.Name, UID: r.UID,
 		Controller: new(true),
-	}
+	}, nil
 }
 
 func networkPolicy(cfg *config.Config, pod *corev1.Pod, name string, owner metav1.OwnerReference) *networkingv1.NetworkPolicy {
@@ -367,7 +379,7 @@ func Ready(pod *corev1.Pod) (string, bool) {
 	}
 	for _, c := range pod.Status.Conditions {
 		if c.Type == corev1.PodReady {
-			return fmt.Sprintf("%s:%d", pod.Status.PodIP, Port), c.Status == corev1.ConditionTrue
+			return net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(Port)), c.Status == corev1.ConditionTrue
 		}
 	}
 	return "", false

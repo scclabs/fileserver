@@ -17,11 +17,16 @@ limitations under the License.
 package config
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 )
@@ -113,20 +118,20 @@ func TestHostLabelBoundedAndUnique(t *testing.T) {
 func TestVolumeFilter(t *testing.T) {
 	cfg, err := Parse([]byte(`
 volumeFilter:
-  denyLabels: {voltrash.scclabs.dev/trash: "true"}
-  autoExcludeLabels: {kubeport.scclabs.dev/expose-fileserver: "false"}
+  denyLabels: {example.com/trash: "true"}
+  autoExcludeLabels: {example.com/auto-expose: "false"}
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
 	vf := cfg.VolumeFilter
-	if !vf.Denied(map[string]string{"voltrash.scclabs.dev/trash": "true"}) || vf.Denied(map[string]string{"voltrash.scclabs.dev/trash": "false"}) {
+	if !vf.Denied(map[string]string{"example.com/trash": "true"}) || vf.Denied(map[string]string{"example.com/trash": "false"}) {
 		t.Fatal("denyLabels not applied")
 	}
 	if !vf.Denied(map[string]string{v1.LabelExclude: "true"}) {
 		t.Fatal("exclude label must always deny")
 	}
-	if !vf.AutoExcluded(map[string]string{"kubeport.scclabs.dev/expose-fileserver": "false"}) ||
+	if !vf.AutoExcluded(map[string]string{"example.com/auto-expose": "false"}) ||
 		!vf.AutoExcluded(map[string]string{v1.LabelAutoExpose: "false"}) {
 		t.Fatal("autoExcludeLabels not applied")
 	}
@@ -191,11 +196,43 @@ func FuzzConfigParse(f *testing.F) {
 	})
 }
 
-func TestSecretNameKeepsLegacyDefault(t *testing.T) {
-	if got := SecretName("default"); got != "fileserver-credentials" {
+func TestSecretNameUniform(t *testing.T) {
+	if got := SecretName("default"); got != "fileserver-credentials-default" {
 		t.Fatalf("SecretName(default) = %q", got)
 	}
 	if got := SecretName("data"); got != "fileserver-credentials-data" {
 		t.Fatalf("SecretName(data) = %q", got)
+	}
+}
+
+func TestLoaderCachingAndReload(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: DefaultConfigMapName, Namespace: "fs-sys"},
+		Data:       map[string]string{ConfigKey: "gateway: {domain: a.example.com}"},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(cm).Build()
+	loader := &Loader{Reader: cl, Namespace: "fs-sys"}
+
+	c1, err := loader.Get(context.Background())
+	if err != nil || c1.Gateway.Domain != "a.example.com" || c1.Version != 1 {
+		t.Fatalf("first Get = (%+v, %v)", c1, err)
+	}
+	// Invalidate with unchanged content keeps Version.
+	loader.Invalidate()
+	c2, err := loader.Get(context.Background())
+	if err != nil || c2.Version != 1 {
+		t.Fatalf("unchanged reload = (%+v, %v), want Version=1", c2, err)
+	}
+	// Update ConfigMap content bumps Version after Invalidate.
+	cm.Data[ConfigKey] = "gateway: {domain: b.example.com}"
+	if err := cl.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	loader.Invalidate()
+	c3, err := loader.Get(context.Background())
+	if err != nil || c3.Gateway.Domain != "b.example.com" || c3.Version != 2 {
+		t.Fatalf("changed reload = (%+v, %v), want b.example.com Version=2", c3, err)
 	}
 }

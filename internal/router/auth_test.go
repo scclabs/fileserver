@@ -202,6 +202,7 @@ func TestClientIP(t *testing.T) {
 		{"xff chain uses last hop", "10.0.0.1:1", []string{"6.6.6.6, 1.1.1.1"}, "1.1.1.1"},
 		{"xff multiple headers", "10.0.0.1:1", []string{"6.6.6.6", "7.7.7.7, 2.2.2.2"}, "2.2.2.2"},
 		{"xff empty last hop", "10.0.0.1:1", []string{"1.1.1.1, "}, "10.0.0.1"},
+		{"xff invalid ip falls back to peer", "10.0.0.1:1", []string{"not-an-ip"}, "10.0.0.1"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -383,7 +384,7 @@ func TestForwardAuthCache(t *testing.T) {
 	if svc.count() != 1 {
 		t.Errorf("calls = %d, want 1 (cache hit)", svc.count())
 	}
-	// A different credential, access mode, route, config version, or verifyPath misses the cache.
+	// A different credential, access mode, route, config version, verifyPath, method, or URI misses the cache.
 	_, _, _ = fa.verify(context.Background(), 1, ea, rt, req("b"), accessRO)
 	_, _, _ = fa.verify(context.Background(), 1, ea, rt, req("a"), accessRW)
 	other := extRoute()
@@ -393,8 +394,14 @@ func TestForwardAuthCache(t *testing.T) {
 	ea2 := *ea
 	ea2.VerifyPath = "/v2"
 	_, _, _ = fa.verify(context.Background(), 2, &ea2, rt, req("a"), accessRO)
-	if svc.count() != 6 {
-		t.Errorf("calls = %d, want 6", svc.count())
+	rOtherPath := httptest.NewRequest(http.MethodGet, "/private/secret", nil)
+	rOtherPath.Header.Set("Authorization", "a")
+	_, _, _ = fa.verify(context.Background(), 1, ea, rt, rOtherPath, accessRO)
+	rOtherMethod := httptest.NewRequest(http.MethodHead, "/", nil)
+	rOtherMethod.Header.Set("Authorization", "a")
+	_, _, _ = fa.verify(context.Background(), 1, ea, rt, rOtherMethod, accessRO)
+	if svc.count() != 8 {
+		t.Errorf("calls = %d, want 8", svc.count())
 	}
 	// Denials are not cached.
 	svc.status.Store(http.StatusUnauthorized)
@@ -403,20 +410,27 @@ func TestForwardAuthCache(t *testing.T) {
 			t.Errorf("status = %d", status)
 		}
 	}
-	if svc.count() != 8 {
-		t.Errorf("calls = %d, want 8 (denials uncached)", svc.count())
+	if svc.count() != 10 {
+		t.Errorf("calls = %d, want 10 (denials uncached)", svc.count())
 	}
 	// Expired entries are re-verified.
-	fa.mu.Lock()
-	for k, v := range fa.cache {
-		v.until = time.Now().Add(-time.Second)
-		fa.cache[k] = v
-	}
-	fa.mu.Unlock()
+	fa.expireAll()
 	svc.status.Store(http.StatusOK)
 	_, _, _ = fa.verify(context.Background(), 1, ea, rt, req("a"), accessRO)
-	if svc.count() != 9 {
-		t.Errorf("calls = %d, want 9 after expiry", svc.count())
+	if svc.count() != 11 {
+		t.Errorf("calls = %d, want 11 after expiry", svc.count())
+	}
+}
+
+func TestForwardAuthUnconfiguredFailsClosed(t *testing.T) {
+	fa := newTestForwardAuth(t)
+	cfg, err := config.Parse([]byte("gateway:\n  domain: files.example.com\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, status, _ := fa.verify(context.Background(), 1, &cfg.ExternalAuth, extRoute(), httptest.NewRequest(http.MethodGet, "/", nil), accessRO)
+	if status != http.StatusServiceUnavailable {
+		t.Errorf("unconfigured verify status = %d, want 503", status)
 	}
 }
 
@@ -501,5 +515,26 @@ func TestExpand(t *testing.T) {
 	}
 	if got := expand("${namespace}.${name}.${accessMode}.${hostname}.${unknown}", rt, "rw"); got != "team.docs.rw.docs.files.example.com.${unknown}" {
 		t.Error(got)
+	}
+}
+
+func BenchmarkBasicAuth(b *testing.B) {
+	var cs CredentialStore
+	cs.Set("team/creds", basicSecret(map[string]string{
+		"username": "alice", "password": "rw-password-12345",
+		v1.SecretReadOnlyUsernameKey: "bob", v1.SecretReadOnlyPasswordKey: "ro-password-12345",
+	}))
+	limiter := newFailureLimiter(10, time.Minute)
+	key := route.Key{Namespace: "team", Name: "creds"}
+	now := time.Now()
+	b.ReportAllocs()
+	for b.Loop() {
+		if limiter.blocked("10.0.0.1", now) {
+			b.Fatal("unexpected block")
+		}
+		c := cs.GetKey(key)
+		if c == nil || c.Check("alice", "rw-password-12345") != accessRW {
+			b.Fatal("auth failed")
+		}
 	}
 }

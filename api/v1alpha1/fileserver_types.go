@@ -174,7 +174,7 @@ type FileServerPodSpec struct {
 // FileServerSpec defines the desired state of FileServer.
 // +kubebuilder:validation:XValidation:rule="!(has(self.suspend) && self.suspend && has(self.alwaysOn) && self.alwaysOn)",message="suspend and alwaysOn cannot both be true"
 // +kubebuilder:validation:XValidation:rule="!has(self.idleTimeout) || duration(self.idleTimeout) > duration('0s')",message="idleTimeout must be positive"
-// +kubebuilder:validation:XValidation:rule="!(has(self.mountAtRoot) && self.mountAtRoot) || (has(self.mounts) ? size(self.mounts) : 0) + (has(self.volumes) ? size(self.volumes) : 0) + (has(self.volumeMounts) ? size(self.volumeMounts) : 0) == 1",message="mountAtRoot requires exactly one explicit mount"
+// +kubebuilder:validation:XValidation:rule="!(has(self.mountAtRoot) && self.mountAtRoot) || (has(self.mounts) && size(self.mounts) == 1)",message="mountAtRoot requires exactly one explicit mount"
 // +kubebuilder:validation:XValidation:rule="!has(self.credentialsSecretRef) || !has(self.authMode) || self.authMode == 'Basic'",message="credentialsSecretRef is only valid in Basic authMode"
 // +kubebuilder:validation:XValidation:rule="!has(self.mounts) || self.mounts.all(m, self.mounts.exists_one(o, (has(o.name) ? o.name : o.claimName) == (has(m.name) ? m.name : m.claimName)))",message="mount names must be unique"
 type FileServerSpec struct {
@@ -185,18 +185,6 @@ type FileServerSpec struct {
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=64
 	Mounts []FileServerMount `json:"mounts,omitempty"`
-	// volumes is the v0.x list of claims to serve.
-	// Deprecated: use mounts. Each entry is served as a mount named after the claim.
-	// +optional
-	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
-	Volumes []string `json:"volumes,omitempty"`
-	// volumeMounts is the v0.x list of named mounts.
-	// Deprecated: use mounts, which has the same fields.
-	// +optional
-	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
-	VolumeMounts []FileServerMount `json:"volumeMounts,omitempty"`
 	// volumeSelector narrows automatic discovery to ReadWriteMany claims whose
 	// labels match. It has no effect when mounts is set.
 	// +optional
@@ -354,19 +342,4 @@ func init() {
 		s.AddKnownTypes(SchemeGroupVersion, &FileServer{}, &FileServerList{})
 		return nil
 	})
-}
-
-// AllMounts returns spec.mounts followed by the deprecated v0.x volumeMounts
-// and volumes, which are served the same way.
-func (s *FileServerSpec) AllMounts() []FileServerMount {
-	if len(s.Volumes) == 0 && len(s.VolumeMounts) == 0 {
-		return s.Mounts
-	}
-	out := make([]FileServerMount, 0, len(s.Mounts)+len(s.VolumeMounts)+len(s.Volumes))
-	out = append(out, s.Mounts...)
-	out = append(out, s.VolumeMounts...)
-	for _, c := range s.Volumes {
-		out = append(out, FileServerMount{ClaimName: c})
-	}
-	return out
 }

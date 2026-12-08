@@ -17,14 +17,12 @@ spec:
     - ports:
         - protocol: TCP
           port: 8081
-    {{- if .Values.metrics.enabled }}
+    {{- if and .Values.metrics.enabled .Values.operatorNetworkPolicy.metricsFrom }}
     - ports:
         - protocol: TCP
           port: {{ .Values.metrics.port }}
-      {{- with .Values.operatorNetworkPolicy.metricsFrom }}
       from:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml .Values.operatorNetworkPolicy.metricsFrom | nindent 8 }}
     {{- end }}
     - ports:
         - protocol: TCP
@@ -34,5 +32,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
   egress:
+    {{- with .Values.operatorNetworkPolicy.egress }}
+    {{- toYaml . | nindent 4 }}
+    {{- else }}
     - {}
+    {{- end }}
 {{- end }}

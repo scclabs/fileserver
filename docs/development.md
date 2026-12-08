@@ -51,10 +51,6 @@ kubectl ffs -n my-project resume data
 
 # 唤醒并打印访问命令（加 --browser 打开浏览器）
 kubectl ffs -n my-project open data --browser
-
-# 清理 0.x 遗留对象
-kubectl ffs migrate -A --dry-run
-kubectl ffs migrate -A
 ```
 
 ## 常见状态与处理
@@ -79,31 +75,6 @@ kubectl ffs migrate -A
 
 算子日志：`kubectl -n fileserver-system logs deploy/fileserver`。
 
-## 从 0.x 升级到 1.0
-
-1.0 不再为每个实例创建 Deployment / Service / `HTTPRoute` / `ReferenceGrant` / 网关鉴权策略，也移除了 Activator 与名为 `default` 的特殊实例。
-
-1. **显式实例无需改写**：0.x 的 `spec.volumes` 与 `spec.volumeMounts` 作为弃用别名保留，与 `spec.mounts` 合并为显式挂载（不会退化为自动发现）。建议后续逐步改写为 `spec.mounts`。
-2. **升级 Chart**：使用新的 values（`config.gateway.name/namespace/sectionName/labels/annotations`、`config.activator`、`config.externalAuth.provider/audience/scope`、`config.networkPolicy.gatewayNamespaceSelector/allowActivator/allowSameNamespace` 均已移除，配置按严格模式解析），用 `httpRoute.parentRefs` 指定 Gateway：
-
-   ```bash
-   helm upgrade fileserver oci://ghcr.io/scclabs/charts/fileserver --version 1.0.0 \
-     -n fileserver-system --reset-values -f values-1.0.yaml
-   ```
-
-3. **清理遗留对象**：先预览再执行，删除 0.x 带 `app.kubernetes.io/managed-by=fileserver,app.kubernetes.io/component=fileserver` 的 Deployment、Service、`NetworkPolicy`、`HTTPRoute`、`AgentgatewayPolicy`、`SecurityPolicy`，带 `managed-by=fileserver` 的 `ReferenceGrant`，以及属主为 PVC 的 `FileServer/pvc-*`（由虚拟实例接替）：
-
-   ```bash
-   kubectl ffs migrate -A --dry-run
-   kubectl ffs migrate -A
-   ```
-
-4. **核对变化**：
-   - 0.x 生成的 `fileserver-credentials-<name>` Secret 会被自动接管（补打 `fileserver.scclabs.dev/allow-credentials=true` 标签），密码不变；名为 `default` 的实例沿用 0.x 的 Secret 名 `fileserver-credentials`，密码同样不变。自建的 `credentialsSecretRef` Secret 需手动打上该标签并确认类型为 `kubernetes.io/basic-auth`。
-   - 访问地址改为 `<hostPrefix><name>-<namespace>-<hash>.<domain>` 或 `<domain><pathPrefix>/<namespace>/<name>/`，以 `status.url` / `kubectl ffs list` 为准。
-   - 回收站与自动发现排除标签改由 `config.volumeFilter` 配置（Chart 默认保留 `voltrash.scclabs.dev/trash=true` 与 `kubeport.scclabs.dev/expose-fileserver=false`）；PVC 的 UID/GID 注解不再生效，改用 `spec.pod.securityContext`。
-   - `External` 模式改由路由器调用 `config.externalAuth.verifyURL`，网关上不再需要鉴权策略。
-
 ## 本地开发
 
 前置依赖：Go（版本见 [`go.mod`](../go.mod)）、`make`、Helm；构建镜像需 Docker（发布使用 ko）。
@@ -112,7 +83,7 @@ kubectl ffs migrate -A
 
 ```text
 cmd/main.go                  Manager 入口（路由器 + 控制器）与 serve 子命令
-cmd/kubectl-ffs/             kubectl-ffs CLI（含 migrate）
+cmd/kubectl-ffs/             kubectl-ffs CLI
 api/v1alpha1/                FileServer 类型、标签/注解常量、CEL 校验、生成的 DeepCopy
 internal/config/             算子配置解析、默认值与缓存；主机名/URL/对象命名
 internal/route/              FileServer 与虚拟实例的路由编译、卷解析、共享存储池匹配

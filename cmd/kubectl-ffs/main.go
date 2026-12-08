@@ -36,9 +36,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	kruntime "k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
@@ -210,8 +208,6 @@ func (a *app) run(ctx context.Context, args []string) int {
 		err = a.cmdCreds(ctx, cl, ns, subArgs)
 	case "open":
 		err = a.cmdOpen(ctx, cl, ns, subArgs)
-	case "migrate":
-		err = a.cmdMigrate(ctx, cl, ns, *allNamespaces, subArgs)
 	default:
 		a.printUsage()
 		return 2
@@ -224,7 +220,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 }
 
 func (a *app) printUsage() {
-	_, _ = fmt.Fprintln(a.stderr, "Usage: kubectl-ffs [-n ns] [-A] <list|wake|suspend|resume|creds|open|migrate> [args]")
+	_, _ = fmt.Fprintln(a.stderr, "Usage: kubectl-ffs [-n ns] [-A] <list|wake|suspend|resume|creds|open> [args]")
 }
 
 func parseFlexibleFlags(fs *flag.FlagSet, args []string) ([]string, error) {
@@ -486,12 +482,9 @@ func (a *app) wake(
 // waitPod waits for the backend Pod of a virtual file server when it needs one.
 func (a *app) waitPod(ctx context.Context, cl client.Client, t *target, timeout time.Duration) error {
 	if cfg, ok := a.platformConfig(ctx, cl); ok {
-		var pv *corev1.PersistentVolume
-		if t.pvc.Spec.VolumeName != "" {
-			pv = &corev1.PersistentVolume{}
-			if err := cl.Get(ctx, types.NamespacedName{Name: t.pvc.Spec.VolumeName}, pv); err != nil {
-				pv = nil
-			}
+		pv, err := route.BoundPV(ctx, cl, t.pvc)
+		if err != nil {
+			pv = nil
 		}
 		if rt := route.CompileVirtual(cfg, t.pvc, pv); rt != nil && rt.Mode == v1.ExecutionModeShared {
 			return nil // served in-process by the router: no Pod to wait for
@@ -513,8 +506,7 @@ func (a *app) waitPod(ctx context.Context, cl client.Client, t *target, timeout 
 			return err
 		}
 		if !a.now().Before(deadline) {
-			// Shared-pool volumes never get a Pod; the router serves them directly.
-			return nil
+			return fmt.Errorf("timed out waiting for backend pod of %s/%s", t.ns, t.nm)
 		}
 		select {
 		case <-ctx.Done():
@@ -684,95 +676,6 @@ func (a *app) cmdOpen(ctx context.Context, cl client.Client, ns string, args []s
 			return fmt.Errorf("refusing to open non-http(s) URL %q", u)
 		}
 		return a.openFn(u)
-	}
-	return nil
-}
-
-// legacyName is the managed-by and component label value of v0.x objects.
-const (
-	legacyName         = "fileserver"
-	gatewayGroup       = "gateway.networking.k8s.io"
-	kindReferenceGrant = "ReferenceGrant"
-)
-
-// legacyKinds are the objects v0.x created per file server.
-var legacyKinds = []schema.GroupVersionKind{
-	{Group: "apps", Version: "v1", Kind: "Deployment"},
-	{Group: "", Version: "v1", Kind: "Service"},
-	{Group: "networking.k8s.io", Version: "v1", Kind: "NetworkPolicy"},
-	{Group: gatewayGroup, Version: "v1", Kind: "HTTPRoute"},
-	{Group: gatewayGroup, Version: "v1", Kind: kindReferenceGrant},
-	{Group: gatewayGroup, Version: "v1beta1", Kind: kindReferenceGrant},
-	{Group: "agentgateway.dev", Version: "v1alpha1", Kind: "AgentgatewayPolicy"},
-	{Group: "gateway.envoyproxy.io", Version: "v1alpha1", Kind: "SecurityPolicy"},
-}
-
-// cmdMigrate removes the objects of v0.x: per-file-server Deployments,
-// Services, HTTPRoutes, NetworkPolicies, ReferenceGrants and gateway auth
-// policies, and the pvc-* FileServers v0.x created for claims (now virtual).
-func (a *app) cmdMigrate(ctx context.Context, cl client.Client, ns string, allNS bool, args []string) error {
-	fsFlags := flag.NewFlagSet("migrate", flag.ContinueOnError)
-	fsFlags.SetOutput(a.stderr)
-	dryRun := fsFlags.Bool("dry-run", false, "only print what would be deleted")
-	allFlag := fsFlags.Bool("all-namespaces", allNS, "migrate every namespace")
-	fsFlags.BoolVar(allFlag, "A", allNS, "migrate every namespace")
-	if _, err := parseFlexibleFlags(fsFlags, args); err != nil {
-		return err
-	}
-	var opts []client.ListOption
-	if !*allFlag {
-		opts = append(opts, client.InNamespace(ns))
-	}
-	legacy := client.MatchingLabels{"app.kubernetes.io/managed-by": legacyName, "app.kubernetes.io/component": legacyName}
-	del := func(o client.Object, kind string) error {
-		_, _ = fmt.Fprintf(a.stdout, "delete %s %s/%s\n", kind, o.GetNamespace(), o.GetName())
-		if *dryRun {
-			return nil
-		}
-		return client.IgnoreNotFound(cl.Delete(ctx, o, client.PropagationPolicy(metav1.DeletePropagationBackground)))
-	}
-	seen := map[string]bool{} // a kind served at two versions is listed twice
-	for _, gvk := range legacyKinds {
-		list := &unstructured.UnstructuredList{}
-		list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
-		lopts := append(slices.Clone(opts), legacy)
-		if gvk.Kind == kindReferenceGrant {
-			lopts = append(slices.Clone(opts), client.MatchingLabels{"app.kubernetes.io/managed-by": legacyName})
-		}
-		if err := cl.List(ctx, list, lopts...); err != nil {
-			if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
-				continue
-			}
-			return fmt.Errorf("list %s: %w", gvk.Kind, err)
-		}
-		for i := range list.Items {
-			id := gvk.Kind + "/" + list.Items[i].GetNamespace() + "/" + list.Items[i].GetName()
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
-			if err := del(&list.Items[i], gvk.Kind); err != nil {
-				return err
-			}
-		}
-	}
-	fsList := &v1.FileServerList{}
-	if err := cl.List(ctx, fsList, opts...); err != nil {
-		return err
-	}
-	for i := range fsList.Items {
-		fs := &fsList.Items[i]
-		if !strings.HasPrefix(fs.Name, v1.AutoFileServerPrefix) {
-			continue
-		}
-		for _, ref := range fs.OwnerReferences {
-			if ref.Kind == "PersistentVolumeClaim" && ref.APIVersion == "v1" {
-				if err := del(fs, "FileServer"); err != nil {
-					return err
-				}
-				break
-			}
-		}
 	}
 	return nil
 }

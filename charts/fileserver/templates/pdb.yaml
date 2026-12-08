@@ -1,4 +1,8 @@
 {{- if .Values.podDisruptionBudget.enabled }}
+{{- $hasMax := and (not (kindIs "invalid" .Values.podDisruptionBudget.maxUnavailable)) (ne (toString .Values.podDisruptionBudget.maxUnavailable) "") }}
+{{- if and (not $hasMax) (regexMatch "^[0-9]+$" (toString .Values.podDisruptionBudget.minAvailable)) (ge (int .Values.podDisruptionBudget.minAvailable) (int .Values.replicas)) }}
+{{- fail "podDisruptionBudget.minAvailable must be less than replicas (or set maxUnavailable) to avoid blocking node drains" }}
+{{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -10,7 +14,7 @@ spec:
   selector:
     matchLabels:
       {{- include "fileserver.selectorLabels" . | nindent 6 }}
-  {{- if and (not (kindIs "invalid" .Values.podDisruptionBudget.maxUnavailable)) (ne (toString .Values.podDisruptionBudget.maxUnavailable) "") }}
+  {{- if $hasMax }}
   maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
   {{- else }}
   minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}

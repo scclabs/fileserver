@@ -25,6 +25,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,9 +35,10 @@ import (
 )
 
 const (
-	copyBufSize = 128 << 10
-	opCheck     = "check"
-	opOpen      = "open"
+	copyBufSize     = 128 << 10
+	opCheck         = "check"
+	opOpen          = "open"
+	maxSymlinkDepth = 40
 )
 
 var bufPool = sync.Pool{New: func() any {
@@ -75,10 +77,8 @@ func (m *mount) isHiddenName(name string) bool {
 	return false
 }
 
-// check enforces hidden patterns and the symlink policy on rel (an os.Root
-// relative name). Missing components are not an error here; the subsequent
-// operation reports them.
-func (m *mount) check(rel string) error {
+// checkHidden enforces hidden patterns on rel without any filesystem syscalls.
+func (m *mount) checkHidden(rel string) error {
 	if rel == "." {
 		return nil
 	}
@@ -95,35 +95,83 @@ func (m *mount) check(rel string) error {
 			return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 		}
 		if j < 0 {
-			break
+			return nil
 		}
 		i = end + 1
 	}
-	if m.caps.AllowSymlink {
+}
+
+// check enforces hidden patterns and the symlink policy on rel (an os.Root
+// relative name). When AllowSymlink is true, symlink targets are resolved
+// within the root so a symlink cannot bypass hidden patterns. Missing
+// components are not an error here; the subsequent operation reports them.
+func (m *mount) check(rel string) error {
+	if err := m.checkHidden(rel); err != nil {
+		return err
+	}
+	if rel == "." {
 		return nil
 	}
-	for i := 0; ; {
-		j := strings.IndexByte(rel[i:], '/')
-		end := len(rel)
-		if j >= 0 {
-			end = i + j
+	parts := strings.Split(rel, "/")
+	cur := ""
+	links := 0
+	for idx := 0; idx < len(parts); {
+		comp := parts[idx]
+		if m.isHiddenName(comp) {
+			return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 		}
-		fi, err := m.root.Lstat(rel[:end])
+		next := comp
+		if cur != "" {
+			next = cur + "/" + comp
+		}
+		fi, err := m.root.Lstat(next)
 		if err != nil {
 			err = mapErr(err)
 			if errors.Is(err, fs.ErrNotExist) {
+				if slices.ContainsFunc(parts[idx+1:], m.isHiddenName) {
+					return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+				}
 				return nil
 			}
 			return err
 		}
 		if fi.Mode()&fs.ModeSymlink != 0 {
-			return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+			if !m.caps.AllowSymlink {
+				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+			}
+			links++
+			if links > maxSymlinkDepth {
+				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+			}
+			target, err := m.root.Readlink(next)
+			if err != nil {
+				return mapErr(err)
+			}
+			if strings.HasPrefix(target, "/") {
+				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+			}
+			resolved := path.Clean(path.Join(cur, target))
+			if resolved == ".." || strings.HasPrefix(resolved, "../") {
+				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+			}
+			rest := parts[idx+1:]
+			if resolved == "." {
+				parts = rest
+			} else {
+				targetParts := strings.Split(resolved, "/")
+				merged := make([]string, 0, len(targetParts)+len(rest))
+				merged = append(merged, targetParts...)
+				merged = append(merged, rest...)
+				parts = merged
+			}
+			cur = ""
+			idx = 0
+			continue
 		}
-		if j < 0 {
-			return nil
-		}
-		i = end + 1
+		cur = next
+		idx++
 	}
+	return nil
 }
 
 // visible filters a directory entry for listings. It returns the FileInfo to
@@ -139,7 +187,11 @@ func (m *mount) visible(dirRel string, fi fs.FileInfo) (fs.FileInfo, bool) {
 	if !m.caps.AllowSymlink {
 		return nil, false
 	}
-	target, err := m.root.Stat(path.Join(dirRel, fi.Name()))
+	entryRel := path.Join(dirRel, fi.Name())
+	if err := m.check(entryRel); err != nil {
+		return nil, false
+	}
+	target, err := m.root.Stat(entryRel)
 	if err != nil {
 		return nil, false
 	}

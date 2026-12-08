@@ -25,9 +25,11 @@ import (
 	"hash/maphash"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
+	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/route"
 )
 
@@ -39,10 +41,20 @@ var seed = maphash.MakeSeed()
 // immutable map replaced copy-on-write, so lookups never block and an update
 // copies only one shard.
 type Table struct {
-	shards [shardCount]atomic.Pointer[map[string]*route.Route]
+	hostShards [shardCount]atomic.Pointer[map[string]*route.Route]
+	pathShards [shardCount]atomic.Pointer[map[route.Key]*route.Route]
 }
 
 func shardOf(key string) int { return int(maphash.String(seed, key) % shardCount) }
+
+func shardOfKey(k route.Key) int {
+	var h maphash.Hash
+	h.SetSeed(seed)
+	_, _ = h.WriteString(k.Namespace)
+	_ = h.WriteByte(0)
+	_, _ = h.WriteString(k.Name)
+	return int(h.Sum64() % shardCount)
+}
 
 // HostKey and PathKey build lookup keys.
 func HostKey(host string) string { return "h:" + host }
@@ -50,36 +62,90 @@ func HostKey(host string) string { return "h:" + host }
 // PathKey is the lookup key of ns/name in Path mode.
 func PathKey(ns, name string) string { return "p:" + ns + "/" + name }
 
-// Lookup returns the route of key or nil.
-func (t *Table) Lookup(key string) *route.Route {
-	m := t.shards[shardOf(key)].Load()
+// LookupHost returns the route of host or nil with zero allocations.
+func (t *Table) LookupHost(host string) *route.Route {
+	m := t.hostShards[shardOf(host)].Load()
 	if m == nil {
 		return nil
 	}
-	return (*m)[key]
+	return (*m)[host]
+}
+
+// LookupPath returns the route of ns/name in Path mode or nil with zero allocations.
+func (t *Table) LookupPath(ns, name string) *route.Route {
+	k := route.Key{Namespace: ns, Name: name}
+	m := t.pathShards[shardOfKey(k)].Load()
+	if m == nil {
+		return nil
+	}
+	return (*m)[k]
+}
+
+// Lookup returns the route of key (produced by HostKey or PathKey) or nil.
+func (t *Table) Lookup(key string) *route.Route {
+	if host, ok := strings.CutPrefix(key, "h:"); ok {
+		return t.LookupHost(host)
+	}
+	if rest, ok := strings.CutPrefix(key, "p:"); ok {
+		if ns, name, ok := strings.Cut(rest, "/"); ok {
+			return t.LookupPath(ns, name)
+		}
+	}
+	return nil
+}
+
+type claimKey struct {
+	isPath bool
+	host   string
+	path   route.Key
+}
+
+func (ck claimKey) valid() bool {
+	return ck.isPath || ck.host != ""
 }
 
 // set applies updates (nil deletes) shard by shard.
-func (t *Table) set(updates map[string]*route.Route) {
-	byShard := map[int][]string{}
-	for k := range updates {
-		s := shardOf(k)
-		byShard[s] = append(byShard[s], k)
+func (t *Table) set(updates map[claimKey]*route.Route) {
+	hostByShard := map[int][]string{}
+	pathByShard := map[int][]route.Key{}
+	for ck := range updates {
+		if ck.isPath {
+			s := shardOfKey(ck.path)
+			pathByShard[s] = append(pathByShard[s], ck.path)
+		} else {
+			s := shardOf(ck.host)
+			hostByShard[s] = append(hostByShard[s], ck.host)
+		}
 	}
-	for s, keys := range byShard {
-		old := t.shards[s].Load()
+	for s, hosts := range hostByShard {
+		old := t.hostShards[s].Load()
 		next := map[string]*route.Route{}
 		if old != nil {
 			next = maps.Clone(*old)
 		}
-		for _, k := range keys {
-			if r := updates[k]; r != nil {
-				next[k] = r
+		for _, host := range hosts {
+			if r := updates[claimKey{host: host}]; r != nil {
+				next[host] = r
 			} else {
-				delete(next, k)
+				delete(next, host)
 			}
 		}
-		t.shards[s].Store(&next)
+		t.hostShards[s].Store(&next)
+	}
+	for s, keys := range pathByShard {
+		old := t.pathShards[s].Load()
+		next := map[route.Key]*route.Route{}
+		if old != nil {
+			next = maps.Clone(*old)
+		}
+		for _, pk := range keys {
+			if r := updates[claimKey{isPath: true, path: pk}]; r != nil {
+				next[pk] = r
+			} else {
+				delete(next, pk)
+			}
+		}
+		t.pathShards[s].Store(&next)
 	}
 }
 
@@ -90,24 +156,29 @@ type Index struct {
 
 	mu     sync.Mutex
 	byNS   map[string]map[route.Key]*route.Route
-	claims map[string]map[route.Key]*route.Route
+	claims map[claimKey]map[route.Key]*route.Route
+	counts map[v1.ExecutionMode]int
 	// OnRemove is called (outside the lock) for routes that disappeared or changed.
 	OnRemove func(old *route.Route, removed bool)
 }
 
 // NewIndex returns an empty index.
 func NewIndex() *Index {
-	return &Index{byNS: map[string]map[route.Key]*route.Route{}, claims: map[string]map[route.Key]*route.Route{}}
+	return &Index{
+		byNS:   map[string]map[route.Key]*route.Route{},
+		claims: map[claimKey]map[route.Key]*route.Route{},
+		counts: map[v1.ExecutionMode]int{},
+	}
 }
 
-func lookupKey(r *route.Route) string {
+func lookupKey(r *route.Route) claimKey {
 	if r.Host == "" {
-		return ""
+		return claimKey{}
 	}
 	if r.PathPrefix != "" {
-		return PathKey(r.Namespace, r.Name)
+		return claimKey{isPath: true, path: r.Key}
 	}
-	return HostKey(r.Host)
+	return claimKey{host: r.Host}
 }
 
 // Get returns the compiled route of key (whether or not it won its lookup key).
@@ -124,14 +195,14 @@ func (ix *Index) Namespaces() []string {
 	return slices.Collect(maps.Keys(ix.byNS))
 }
 
-// Counts returns the number of routes per execution mode.
+// Counts returns the number of routes per execution mode in O(1).
 func (ix *Index) Counts() map[string]int {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	out := map[string]int{}
-	for _, rs := range ix.byNS {
-		for _, r := range rs {
-			out[string(r.Mode)]++
+	out := make(map[string]int, len(ix.counts))
+	for m, n := range ix.counts {
+		if n > 0 {
+			out[string(m)] = n
 		}
 	}
 	return out
@@ -147,14 +218,15 @@ func (ix *Index) Replace(ns string, routes []*route.Route) {
 	for _, r := range routes {
 		next[r.Key] = r
 	}
-	touched := map[string]bool{}
+	touched := map[claimKey]bool{}
 	for k, o := range old {
 		n, ok := next[k]
 		if ok && n.Digest == o.Digest {
 			next[k] = o // keep the identical old pointer
 			continue
 		}
-		if lk := lookupKey(o); lk != "" {
+		ix.counts[o.Mode]--
+		if lk := lookupKey(o); lk.valid() {
 			delete(ix.claims[lk], k)
 			if len(ix.claims[lk]) == 0 {
 				delete(ix.claims, lk)
@@ -171,7 +243,8 @@ func (ix *Index) Replace(ns string, routes []*route.Route) {
 		if o, ok := old[k]; ok && o == n {
 			continue
 		}
-		if lk := lookupKey(n); lk != "" {
+		ix.counts[n.Mode]++
+		if lk := lookupKey(n); lk.valid() {
 			if ix.claims[lk] == nil {
 				ix.claims[lk] = map[route.Key]*route.Route{}
 			}
@@ -184,7 +257,7 @@ func (ix *Index) Replace(ns string, routes []*route.Route) {
 	} else {
 		ix.byNS[ns] = next
 	}
-	updates := make(map[string]*route.Route, len(touched))
+	updates := make(map[claimKey]*route.Route, len(touched))
 	for lk := range touched {
 		updates[lk] = winner(ix.claims[lk])
 	}

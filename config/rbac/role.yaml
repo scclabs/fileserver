@@ -7,7 +7,6 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - configmaps
   - namespaces
   - persistentvolumeclaims
   - persistentvolumes
@@ -34,7 +33,6 @@ rules:
   - create
   - get
   - list
-  - patch
   - watch
 - apiGroups:
   - ""

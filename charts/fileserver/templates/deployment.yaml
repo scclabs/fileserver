@@ -1,5 +1,5 @@
-{{- if and (gt (int .Values.replicas) 1) (not .Values.leaderElection) }}
-{{- fail "leaderElection must be true when replicas > 1" }}
+{{- if and (gt (int .Values.replicas) 1) (not .Values.leaderElection) (not (has "--controller=false" .Values.extraArgs)) }}
+{{- fail "leaderElection must be true when replicas > 1 (unless --controller=false is set in extraArgs)" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -14,7 +14,7 @@ spec:
   selector:
     matchLabels:
       {{- include "fileserver.selectorLabels" . | nindent 6 }}
-  {{- if .Values.leaderElection }}
+  {{- if or .Values.leaderElection (has "--controller=false" .Values.extraArgs) }}
   strategy:
     type: RollingUpdate
   {{- else }}
@@ -36,8 +36,12 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "fileserver.fullname" . }}
+      enableServiceLinks: false
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       # Let the router drain in-flight transfers.
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
@@ -84,6 +88,12 @@ spec:
             - name: router
               containerPort: {{ .Values.router.port }}
               protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 5
+            failureThreshold: 60
           livenessProbe:
             httpGet:
               path: /healthz
@@ -96,6 +106,10 @@ spec:
               port: health
             initialDelaySeconds: 5
             periodSeconds: 10
+          {{- with .Values.lifecycle }}
+          lifecycle:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
@@ -122,5 +136,9 @@ spec:
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}

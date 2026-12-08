@@ -58,11 +58,13 @@ type Mount struct {
 	// SubPath is a clean relative directory inside the claim, or "".
 	SubPath  string `json:"subPath,omitempty"`
 	ReadOnly bool   `json:"readOnly,omitempty"`
-	// Pool and Dir locate the mount inside a shared pool the router has
-	// mounted (Dir is absolute, including SubPath); empty when the claim is
-	// not on a shared pool.
-	Pool string `json:"pool,omitempty"`
-	Dir  string `json:"dir,omitempty"`
+	// Pool, PoolRoot, PVRel and Dir locate the mount inside a shared pool the
+	// router has mounted (Dir is absolute, including SubPath); empty when the
+	// claim is not on a shared pool.
+	Pool     string `json:"pool,omitempty"`
+	PoolRoot string `json:"poolRoot,omitempty"`
+	PVRel    string `json:"pvRel,omitempty"`
+	Dir      string `json:"dir,omitempty"`
 }
 
 // Capabilities are the resolved file operations of a route.
@@ -200,8 +202,8 @@ func Compile(ctx context.Context, cfg *config.Config, rd Reader, fs *v1.FileServ
 	if r.Failure == nil && !cfg.Gateway.Published() {
 		r.fail("GatewayUnconfigured", "the platform config sets no gateway.domain")
 	}
-	if specs := fs.Spec.AllMounts(); len(specs) > 0 {
-		err = r.explicitMounts(ctx, cfg, rd, specs)
+	if len(fs.Spec.Mounts) > 0 {
+		err = r.explicitMounts(ctx, cfg, rd, fs.Spec.Mounts)
 	} else {
 		err = r.discoverMounts(ctx, cfg, rd, fs.Spec.VolumeSelector)
 	}
@@ -213,7 +215,9 @@ func Compile(ctx context.Context, cfg *config.Config, rd Reader, fs *v1.FileServ
 		r.MountAtRoot = *fs.Spec.MountAtRoot && len(r.Mounts) == 1
 	}
 	r.resolveMode(cfg, fs.Spec.ExecutionMode)
-	r.BackendHash = r.Backend(cfg).Hash()
+	if r.Mode == v1.ExecutionModeIsolatedPod {
+		r.BackendHash = r.Backend(cfg).Hash()
+	}
 	r.seal()
 	return r, nil
 }
@@ -226,12 +230,16 @@ func CompileVirtual(cfg *config.Config, pvc *corev1.PersistentVolumeClaim, pv *c
 		return nil
 	}
 	name := VirtualName(pvc.Name)
+	authMode := v1.FileServerAuthMode(cfg.FileServer.DefaultAuthMode)
+	if authMode == "" {
+		authMode = v1.AuthModeBasic
+	}
 	r := &Route{
 		Key:                Key{pvc.Namespace, name},
 		Virtual:            true,
 		UID:                pvc.UID,
 		Created:            pvc.CreationTimestamp.Time,
-		AuthMode:           v1.FileServerAuthMode(cfg.FileServer.DefaultAuthMode),
+		AuthMode:           authMode,
 		IdleTimeout:        cfg.FileServer.IdleTimeout.Duration,
 		Heartbeat:          parseTime(pvc.Annotations[v1.AnnotationLastActive]),
 		MountAtRoot:        cfg.FileServer.MountAtRoot,
@@ -248,13 +256,18 @@ func CompileVirtual(cfg *config.Config, pvc *corev1.PersistentVolumeClaim, pv *c
 	if r.AuthMode == v1.AuthModeExternal && !cfg.ExternalAuth.Configured() {
 		r.fail("ExternalAuthUnconfigured", "authMode is External but the platform config sets no externalAuth.verifyURL")
 	}
+	if r.Failure == nil && !cfg.Gateway.Published() {
+		r.fail("GatewayUnconfigured", "the platform config sets no gateway.domain")
+	}
 	if m, err := mountFor(cfg, pvc.Name, pvc, pv, "", false); err != nil {
 		r.fail("InvalidMount", err.Error())
 	} else {
 		r.Mounts = []Mount{m}
 	}
 	r.resolveMode(cfg, "")
-	r.BackendHash = r.Backend(cfg).Hash()
+	if r.Mode == v1.ExecutionModeIsolatedPod {
+		r.BackendHash = r.Backend(cfg).Hash()
+	}
 	r.seal()
 	return r
 }
@@ -263,10 +276,9 @@ func (r *Route) publish(cfg *config.Config, custom string) {
 	if !cfg.Gateway.Published() {
 		return
 	}
-	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Namespace: r.Namespace, Name: r.Name}, Spec: v1.FileServerSpec{Hostname: custom}}
-	r.Host = strings.ToLower(config.RouteHost(cfg, fs))
-	r.PathPrefix = config.RoutePathPrefix(cfg, fs)
-	r.URL = config.ExternalURL(cfg, fs)
+	r.Host = strings.ToLower(config.HostFor(cfg, r.Namespace, r.Name, custom))
+	r.PathPrefix = config.PathPrefixFor(cfg, r.Namespace, r.Name, custom)
+	r.URL = config.URLFor(cfg, r.Namespace, r.Name, custom)
 }
 
 func (r *Route) fail(reason, msg string) {
@@ -362,7 +374,7 @@ func (r *Route) discoverMounts(ctx context.Context, cfg *config.Config, rd Reade
 // BoundPV returns the PersistentVolume bound back to pvc, or nil if pvc is not
 // bound or the PV's claimRef does not match pvc's identity.
 func BoundPV(ctx context.Context, rd Reader, pvc *corev1.PersistentVolumeClaim) (*corev1.PersistentVolume, error) {
-	if pvc.Spec.VolumeName == "" || (pvc.Status.Phase != "" && pvc.Status.Phase != corev1.ClaimBound) {
+	if pvc.Spec.VolumeName == "" || pvc.Status.Phase != corev1.ClaimBound || pvc.UID == "" {
 		return nil, nil
 	}
 	pv := &corev1.PersistentVolume{}
@@ -372,12 +384,12 @@ func BoundPV(ctx context.Context, rd Reader, pvc *corev1.PersistentVolumeClaim) 
 		}
 		return nil, err
 	}
-	ref := pv.Spec.ClaimRef
-	if ref == nil || ref.Namespace != pvc.Namespace || ref.Name != pvc.Name {
-		// Only a volume bound back to this claim may be served from a pool.
+	if pv.Status.Phase != corev1.VolumeBound {
 		return nil, nil
 	}
-	if ref.UID != "" && pvc.UID != "" && ref.UID != pvc.UID {
+	ref := pv.Spec.ClaimRef
+	if ref == nil || ref.Namespace != pvc.Namespace || ref.Name != pvc.Name || ref.UID == "" || ref.UID != pvc.UID {
+		// Only a volume bound back to this exact claim may be served from a pool.
 		return nil, nil
 	}
 	return pv, nil
@@ -409,19 +421,22 @@ func mountFor(cfg *config.Config, name string, pvc *corev1.PersistentVolumeClaim
 		ReadOnly: readOnly || pvc.Annotations[v1.AnnotationReadOnly] == "true",
 	}
 	if pv != nil {
-		if pool, dir, ok := poolDir(cfg, pv); ok {
+		if pool, poolRoot, pvRel, ok := poolDir(cfg, pv); ok {
 			m.Pool = pool
-			m.Dir = path.Join(dir, sp)
+			m.PoolRoot = poolRoot
+			m.PVRel = pvRel
+			m.Dir = path.Join(poolRoot, pvRel, sp)
 		}
 	}
 	return m, nil
 }
 
-// poolDir locates a PersistentVolume inside a shared pool.
-func poolDir(cfg *config.Config, pv *corev1.PersistentVolume) (string, string, bool) {
+// poolDir locates a PersistentVolume inside a shared pool, returning
+// (poolName, poolMountPath, pvRelativeDir, ok).
+func poolDir(cfg *config.Config, pv *corev1.PersistentVolume) (string, string, string, bool) {
 	csi := pv.Spec.CSI
 	if csi == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	for i := range cfg.DataPlane.SharedPools {
 		p := &cfg.DataPlane.SharedPools[i]
@@ -446,9 +461,9 @@ func poolDir(cfg *config.Config, pv *corev1.PersistentVolume) (string, string, b
 		if err != nil || clean == "" {
 			continue
 		}
-		return p.Name, path.Join(p.MountPath, clean), true
+		return p.Name, p.MountPath, clean, true
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 func (r *Route) resolveMode(cfg *config.Config, want v1.ExecutionMode) {
@@ -499,7 +514,7 @@ type BackendSpec struct {
 func (r *Route) Backend(cfg *config.Config) BackendSpec {
 	mounts := make([]Mount, len(r.Mounts))
 	for i, m := range r.Mounts {
-		m.Pool, m.Dir = "", ""
+		m.Pool, m.PoolRoot, m.PVRel, m.Dir = "", "", "", ""
 		mounts[i] = m
 	}
 	return BackendSpec{Mounts: mounts, MountAtRoot: r.MountAtRoot, Caps: r.Caps, Pod: r.Pod, Image: cfg.FileServer.BackendImage()}

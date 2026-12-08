@@ -43,7 +43,13 @@ func FileserveOptions(mounts []route.Mount, atRoot bool, caps route.Capabilities
 		if atRoot && len(mounts) == 1 {
 			name = ""
 		}
-		opts.Mounts = append(opts.Mounts, fileserve.Mount{Name: name, Dir: m.Dir, ReadOnly: m.ReadOnly})
+		fm := fileserve.Mount{Name: name, Dir: m.Dir, ReadOnly: m.ReadOnly}
+		if m.PoolRoot != "" {
+			fm.PoolRoot = m.PoolRoot
+			fm.PVRel = m.PVRel
+			fm.SubPath = m.SubPath
+		}
+		opts.Mounts = append(opts.Mounts, fm)
 	}
 	return opts
 }
@@ -120,6 +126,7 @@ func Serve(ctx context.Context) error {
 		Handler:           Handler(token, files),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       5 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 	}
 	health := &http.Server{
 		Addr: fmt.Sprintf(":%d", HealthPort),

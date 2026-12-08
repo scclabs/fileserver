@@ -56,8 +56,8 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes.
 	"$(GOLANGCI_LINT)" run --fix
 
 .PHONY: test
-test: manifests generate fmt vet setup-envtest ## Run the tests against envtest.
-	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test ./... -coverprofile cover.out
+test: manifests generate vet setup-envtest ## Run the tests against envtest.
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race ./... -coverprofile cover.out
 
 .PHONY: build
 build: manifests generate fmt vet ## Build the manager binary.
@@ -101,8 +101,24 @@ helm-lint: ## Lint the Helm chart.
 	$(HELM) lint $(CHART_DIR)
 
 .PHONY: helm-template
-helm-template: ## Render the Helm chart with its default values.
-	$(HELM) template fileserver $(CHART_DIR) --namespace fileserver-system
+helm-template: ## Render the Helm chart with default and feature-enabled values.
+	$(HELM) template fileserver $(CHART_DIR) --namespace fileserver-system > /dev/null
+	$(HELM) template fileserver $(CHART_DIR) --namespace fileserver-system \
+		--set config.gateway.domain=files.example.com \
+		--set config.gateway.routingMode=Path \
+		--set config.gateway.pathPrefix=/files \
+		--set config.gateway.allowCustomHostname=true \
+		--set 'httpRoute.parentRefs[0].name=files' \
+		--set 'httpRoute.parentRefs[0].namespace=gateway-system' \
+		--set 'httpRoute.extraHostnames[0]=custom.example.com' \
+		--set replicas=2 \
+		--set leaderElection=true \
+		--set podDisruptionBudget.enabled=true \
+		--set metrics.enabled=true \
+		--set metrics.serviceMonitor.enabled=true \
+		--set operatorNetworkPolicy.enabled=true \
+		--set 'operatorNetworkPolicy.metricsFrom[0].podSelector.matchLabels.app=prometheus' \
+		--set config.networkPolicy.enabled=true > /dev/null
 
 .PHONY: helm-package
 helm-package: ## Package the Helm chart into dist/.

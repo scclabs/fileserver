@@ -200,18 +200,39 @@ func (r *BackendReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return out
 	})
 	shard := r.Shard.predicate()
+	nsAutoChanged := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return r.Shard.Owns(e.Object.GetName()) && e.Object.GetLabels()[v1.LabelAutoFileServer] == labelTrue
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return r.Shard.Owns(e.ObjectNew.GetName()) &&
+				(e.ObjectOld.GetLabels()[v1.LabelAutoFileServer] != e.ObjectNew.GetLabels()[v1.LabelAutoFileServer] ||
+					e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero())
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return r.Shard.Owns(e.Object.GetName())
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("backend").
 		For(&corev1.Pod{}, builder.WithPredicates(shard, predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool {
-				newPod, ok := e.ObjectNew.(*corev1.Pod)
-				return e.ObjectOld.GetAnnotations()[v1.AnnotationLastActive] == e.ObjectNew.GetAnnotations()[v1.AnnotationLastActive] ||
-					(ok && (newPod.Status.Phase == corev1.PodFailed || newPod.Status.Phase == corev1.PodSucceeded))
+				oldPod, ok1 := e.ObjectOld.(*corev1.Pod)
+				newPod, ok2 := e.ObjectNew.(*corev1.Pod)
+				if !ok1 || !ok2 {
+					return true
+				}
+				return oldPod.DeletionTimestamp.IsZero() != newPod.DeletionTimestamp.IsZero() ||
+					oldPod.Annotations[backend.AnnotationConfigHash] != newPod.Annotations[backend.AnnotationConfigHash] ||
+					(oldPod.Status.Phase != newPod.Status.Phase &&
+						(newPod.Status.Phase == corev1.PodFailed || newPod.Status.Phase == corev1.PodSucceeded))
 			},
 		})).
-		Watches(&v1.FileServer{}, byFS, builder.WithPredicates(shard)).
-		Watches(&corev1.PersistentVolumeClaim{}, byNS, builder.WithPredicates(shard)).
-		Watches(&corev1.Namespace{}, byNS, builder.WithPredicates(predicate.LabelChangedPredicate{})).
+		Watches(&v1.FileServer{}, byFS, builder.WithPredicates(shard, predicate.Or(
+			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
+		Watches(&corev1.PersistentVolumeClaim{}, byNS, builder.WithPredicates(shard, pvcSpecChanged())).
+		Watches(&corev1.Namespace{}, byNS, builder.WithPredicates(nsAutoChanged)).
 		Watches(&corev1.ConfigMap{}, byConfig).
 		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Complete(r)
@@ -242,7 +263,7 @@ func (r *VirtualWakeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if r.Now != nil {
 		now = r.Now()
 	}
-	if ok, _ := wantsBackend(rt, now); !ok {
+	if !wantsBackend(rt, now) {
 		return ctrl.Result{}, nil
 	}
 	pod := &corev1.Pod{}

@@ -26,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,6 +34,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/net/webdav"
 )
@@ -42,8 +45,16 @@ type Mount struct {
 	// Name is the path segment under the instance root. "" means the mount is
 	// served at "/" and is only allowed when it is the only mount.
 	Name string
-	// Dir is the absolute local directory, opened with os.OpenRoot.
+	// Dir is the absolute local directory, opened with os.OpenRoot when
+	// PoolRoot is empty.
 	Dir string
+	// PoolRoot, PVRel and SubPath enable hierarchical os.Root containment for
+	// shared storage pools: os.OpenRoot(PoolRoot) -> OpenRoot(PVRel) ->
+	// OpenRoot(SubPath), preventing symlinks in SubPath from escaping the PV
+	// or pool. When PoolRoot is empty, Dir (and optional SubPath) is used.
+	PoolRoot string
+	PVRel    string
+	SubPath  string
 	// ReadOnly forbids every write method on this mount.
 	ReadOnly bool
 }
@@ -104,10 +115,13 @@ func basePathFrom(ctx context.Context) string {
 }
 
 const (
-	maxPathLen    = 4096
-	tmpPrefix     = ".fileserve-upload-"
-	maxNameLength = 253
+	maxPathLen       = 4096
+	tmpPrefix        = ".fileserve-upload-"
+	maxNameLength    = 253
+	maxLocksPerMount = 4096
 )
+
+var sharedVirtualLS = webdav.NewMemLS()
 
 // WebDAV method names (RFC 4918).
 const (
@@ -170,27 +184,152 @@ func New(opts Options) (*Handler, error) {
 				return nil, fmt.Errorf("fileserve: duplicate mount name %q", m.Name)
 			}
 		}
-		if !filepath.IsAbs(m.Dir) {
-			return nil, fmt.Errorf("fileserve: mount %d: directory must be absolute", i)
-		}
-		root, err := os.OpenRoot(m.Dir)
+		root, err := openMountRoot(i, m)
 		if err != nil {
 			_ = h.Close()
-			return nil, fmt.Errorf("fileserve: mount %q: open root: %w", m.Name, err)
+			return nil, err
 		}
 		mt := &mount{
 			name:     m.Name,
 			readOnly: m.ReadOnly,
 			root:     root,
 			caps:     &h.caps,
-			ls:       webdav.NewMemLS(),
+			ls:       newBoundedLS(maxLocksPerMount),
 		}
 		mt.fs = &rootFS{m: mt}
 		h.mounts = append(h.mounts, mt)
 		h.byName[m.Name] = mt
 	}
-	h.virtualFS, h.virtualLS = &virtualFS{h: h}, webdav.NewMemLS()
+	h.virtualFS, h.virtualLS = &virtualFS{h: h}, sharedVirtualLS
 	return h, nil
+}
+
+func validateRelSubdir(s string) error {
+	if s == "" || path.IsAbs(s) || strings.ContainsAny(s, "\x00\\") || path.Clean(s) != s || s == "." || s == ".." || strings.HasPrefix(s, "../") {
+		return fmt.Errorf("invalid relative path %q", s)
+	}
+	return nil
+}
+
+func openMountRoot(i int, m Mount) (*os.Root, error) {
+	if m.SubPath != "" {
+		if err := validateRelSubdir(m.SubPath); err != nil {
+			return nil, fmt.Errorf("fileserve: mount %q: subPath: %w", m.Name, err)
+		}
+	}
+	if m.PoolRoot != "" {
+		if !filepath.IsAbs(m.PoolRoot) {
+			return nil, fmt.Errorf("fileserve: mount %d: poolRoot must be absolute", i)
+		}
+		if err := validateRelSubdir(m.PVRel); err != nil {
+			return nil, fmt.Errorf("fileserve: mount %q: pvRel: %w", m.Name, err)
+		}
+		poolRoot, err := os.OpenRoot(m.PoolRoot)
+		if err != nil {
+			return nil, fmt.Errorf("fileserve: mount %q: open pool root: %w", m.Name, err)
+		}
+		pvRoot, err := poolRoot.OpenRoot(m.PVRel)
+		_ = poolRoot.Close()
+		if err != nil {
+			return nil, fmt.Errorf("fileserve: mount %q: open pv root: %w", m.Name, err)
+		}
+		if m.SubPath == "" {
+			return pvRoot, nil
+		}
+		subRoot, err := pvRoot.OpenRoot(m.SubPath)
+		_ = pvRoot.Close()
+		if err != nil {
+			return nil, fmt.Errorf("fileserve: mount %q: open subPath root: %w", m.Name, err)
+		}
+		return subRoot, nil
+	}
+	if !filepath.IsAbs(m.Dir) {
+		return nil, fmt.Errorf("fileserve: mount %d: directory must be absolute", i)
+	}
+	baseRoot, err := os.OpenRoot(m.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("fileserve: mount %q: open root: %w", m.Name, err)
+	}
+	if m.SubPath == "" {
+		return baseRoot, nil
+	}
+	subRoot, err := baseRoot.OpenRoot(m.SubPath)
+	_ = baseRoot.Close()
+	if err != nil {
+		return nil, fmt.Errorf("fileserve: mount %q: open subPath root: %w", m.Name, err)
+	}
+	return subRoot, nil
+}
+
+// boundedLS caps the number of active locks held by an in-memory WebDAV
+// LockSystem to prevent memory exhaustion from LOCK floods.
+type boundedLS struct {
+	inner  webdav.LockSystem
+	limit  int
+	mu     sync.Mutex
+	tokens map[string]time.Time // token -> expiry (zero = infinite)
+}
+
+func newBoundedLS(limit int) webdav.LockSystem {
+	return &boundedLS{
+		inner:  webdav.NewMemLS(),
+		limit:  limit,
+		tokens: make(map[string]time.Time),
+	}
+}
+
+func (b *boundedLS) Confirm(now time.Time, name0, name1 string, conditions ...webdav.Condition) (func(), error) {
+	return b.inner.Confirm(now, name0, name1, conditions...)
+}
+
+func (b *boundedLS) Create(now time.Time, details webdav.LockDetails) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.tokens) >= b.limit {
+		for tok, exp := range b.tokens {
+			if !exp.IsZero() && !now.Before(exp) {
+				delete(b.tokens, tok)
+			}
+		}
+		if len(b.tokens) >= b.limit {
+			return "", webdav.ErrLocked
+		}
+	}
+	tok, err := b.inner.Create(now, details)
+	if err != nil {
+		return "", err
+	}
+	var exp time.Time
+	if details.Duration >= 0 {
+		exp = now.Add(details.Duration)
+	}
+	b.tokens[tok] = exp
+	return tok, nil
+}
+
+func (b *boundedLS) Refresh(now time.Time, token string, duration time.Duration) (webdav.LockDetails, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d, err := b.inner.Refresh(now, token, duration)
+	if err != nil {
+		if errors.Is(err, webdav.ErrNoSuchLock) {
+			delete(b.tokens, token)
+		}
+		return d, err
+	}
+	var exp time.Time
+	if duration >= 0 {
+		exp = now.Add(duration)
+	}
+	b.tokens[token] = exp
+	return d, nil
+}
+
+func (b *boundedLS) Unlock(now time.Time, token string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.tokens, token)
+	return b.inner.Unlock(now, token)
 }
 
 // Close releases all mount roots.
@@ -307,47 +446,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rel := relPath(sub)
-	if err := m.check(rel); err != nil {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if err := m.check(rel); err != nil {
+			httpError(w, err)
+			return
+		}
+		h.serveGet(w, r, m, sub, slash, base)
+		return
+	}
+	if err := m.checkHidden(rel); err != nil {
 		httpError(w, err)
 		return
 	}
-
 	switch r.Method {
-	case http.MethodGet, http.MethodHead:
-		h.serveGet(w, r, m, sub, slash, base)
-		return
 	case http.MethodOptions, methodPropfind:
 		// read methods handled by webdav
 	case http.MethodPut, methodMkcol, http.MethodDelete:
-		if rel == "." {
-			httpStatus(w, http.StatusMethodNotAllowed)
-			return
-		}
-		if r.Method == http.MethodPut && slash {
+		if rel == "." || (r.Method == http.MethodPut && slash) {
 			httpStatus(w, http.StatusMethodNotAllowed)
 			return
 		}
 	case methodCopy, methodMove:
-		if r.Method == methodMove && rel == "." {
-			httpStatus(w, http.StatusForbidden)
+		var ok bool
+		if r, ok = h.prepareCopyMove(w, r, m, rel, base); !ok {
 			return
 		}
-		dst, status := h.destination(r, m, base)
-		if status != 0 {
-			httpStatus(w, status)
-			return
-		}
-		drel := relPath(dst)
-		if drel == "." || drel == rel || strings.HasPrefix(drel, rel+"/") || rel == "." {
-			httpStatus(w, http.StatusForbidden)
-			return
-		}
-		if err := m.check(drel); err != nil {
-			httpError(w, err)
-			return
-		}
-		r = r.Clone(r.Context())
-		r.Header.Set("Destination", (&url.URL{Path: h.davPrefix(m, base) + dst}).EscapedPath())
 	case methodProppatch, methodLock, methodUnlock:
 	default:
 		w.Header().Set("Allow", corsMethods)
@@ -362,6 +485,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.serveDAV(w, r, &webdav.Handler{FileSystem: m.fs, LockSystem: m.ls}, h.davPrefix(m, base), sub)
+}
+
+func (h *Handler) prepareCopyMove(w http.ResponseWriter, r *http.Request, m *mount, rel, base string) (*http.Request, bool) {
+	if r.Method == methodMove && rel == "." {
+		httpStatus(w, http.StatusForbidden)
+		return nil, false
+	}
+	dst, status := h.destination(r, m, base)
+	if status != 0 {
+		httpStatus(w, status)
+		return nil, false
+	}
+	drel := relPath(dst)
+	if drel == "." || drel == rel || strings.HasPrefix(drel, rel+"/") || rel == "." {
+		httpStatus(w, http.StatusForbidden)
+		return nil, false
+	}
+	if err := m.check(drel); err != nil {
+		httpError(w, err)
+		return nil, false
+	}
+	r = r.Clone(r.Context())
+	r.Header.Set("Destination", (&url.URL{Path: h.davPrefix(m, base) + dst}).EscapedPath())
+	return r, true
 }
 
 // normalizeDepth rejects infinite-depth PROPFIND (RFC 4918 9.1 allows a 403)
@@ -459,7 +606,7 @@ func (h *Handler) destination(r *http.Request, src *mount, base string) (string,
 	if err != nil {
 		return "", http.StatusBadRequest
 	}
-	if u.Host != "" && u.Host != r.Host {
+	if u.Host != "" && !sameHost(u.Host, r.Host) {
 		return "", http.StatusBadGateway
 	}
 	p := u.Path
@@ -505,6 +652,25 @@ func (h *Handler) serveVirtualRoot(w http.ResponseWriter, r *http.Request, base 
 		w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
 		httpStatus(w, http.StatusMethodNotAllowed)
 	}
+}
+
+func splitHostPortLower(hostport string) (string, string) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return strings.ToLower(strings.TrimSuffix(h, ".")), p
+	}
+	return strings.ToLower(strings.TrimSuffix(hostport, ".")), ""
+}
+
+func sameHost(dstHost, reqHost string) bool {
+	dh, dp := splitHostPortLower(dstHost)
+	rh, rp := splitHostPortLower(reqHost)
+	if dh != rh {
+		return false
+	}
+	if dp == rp {
+		return true
+	}
+	return (dp == "" && (rp == "80" || rp == "443")) || (rp == "" && (dp == "80" || dp == "443"))
 }
 
 func httpStatus(w http.ResponseWriter, status int) {

@@ -148,7 +148,7 @@ func pvCacheTransform(obj any) (any, error) {
 	}
 	if csi := pv.Spec.CSI; csi != nil {
 		spec.CSI = &corev1.CSIPersistentVolumeSource{
-			Driver: csi.Driver, VolumeHandle: csi.VolumeHandle, VolumeAttributes: csi.VolumeAttributes,
+			Driver: csi.Driver, VolumeAttributes: csi.VolumeAttributes,
 		}
 	}
 	pv.Spec = spec

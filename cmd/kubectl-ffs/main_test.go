@@ -24,8 +24,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	rt "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -33,7 +33,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 func testCLIApp(cl client.Client) (*app, *bytes.Buffer, *bytes.Buffer) {
@@ -69,7 +68,7 @@ func TestCLISubcommands(t *testing.T) {
 		},
 	}
 	sec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "fileserver-credentials", Namespace: "team-a"},
+		ObjectMeta: metav1.ObjectMeta{Name: "fileserver-credentials-default", Namespace: "team-a"},
 		Type:       corev1.SecretTypeBasicAuth,
 		Data: map[string][]byte{
 			corev1.BasicAuthUsernameKey:  []byte("fileserver"),
@@ -264,39 +263,9 @@ func TestCLIVirtualFileServers(t *testing.T) {
 			t.Fatalf("expected no secret %s for ineligible PVC, got err=%v", secName, err)
 		}
 	}
-}
-
-func TestCLIMigrate(t *testing.T) {
-	legacy := map[string]string{"app.kubernetes.io/managed-by": "fileserver", "app.kubernetes.io/component": "fileserver"}
-	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "fileserver-a", Namespace: "team-a", Labels: legacy}}
-	other := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "keep", Namespace: "team-a"}}
-	auto := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-data", Namespace: "team-a",
-		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "PersistentVolumeClaim", Name: "data", UID: "u"}}}}
-	explicit := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-mine", Namespace: "team-a"}}
-	cl := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(svc, other, auto, explicit).Build()
-
-	a, out, errBuf := testCLIApp(cl)
-	if code := a.run(context.Background(), []string{"migrate", "--dry-run"}); code != 0 {
-		t.Fatalf("migrate dry-run code=%d stderr=%s", code, errBuf.String())
-	}
-	if !strings.Contains(out.String(), "Service team-a/fileserver-a") || !strings.Contains(out.String(), "FileServer team-a/pvc-data") ||
-		strings.Contains(out.String(), "keep") || strings.Contains(out.String(), "pvc-mine") {
-		t.Fatalf("unexpected migrate plan:\n%s", out.String())
-	}
-	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(svc), &corev1.Service{}); err != nil {
-		t.Fatal("dry-run deleted objects")
-	}
+	// wake --wait times out when no backend Pod becomes ready.
 	a, _, errBuf = testCLIApp(cl)
-	if code := a.run(context.Background(), []string{"migrate"}); code != 0 {
-		t.Fatalf("migrate code=%d stderr=%s", code, errBuf.String())
-	}
-	u := &unstructured.Unstructured{}
-	u.SetAPIVersion("v1")
-	u.SetKind("Service")
-	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(svc), u); err == nil {
-		t.Fatal("legacy Service not deleted")
-	}
-	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(explicit), &v1.FileServer{}); err != nil {
-		t.Fatal("explicit FileServer deleted")
+	if code := a.run(context.Background(), []string{"wake", "pvc-data", "--wait", "--timeout", "0s"}); code == 0 || !strings.Contains(errBuf.String(), "timed out") {
+		t.Fatalf("expected waitPod timeout error, code=%d stderr=%q", code, errBuf.String())
 	}
 }

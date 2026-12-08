@@ -22,9 +22,9 @@ helm install fileserver oci://ghcr.io/scclabs/charts/fileserver \
   --set 'httpRoute.parentRefs[0].namespace=gateway-system'
 ```
 
-Chart 内置 `values.schema.json` 校验，安装 `FileServer` CRD、ClusterRole/Binding、ServiceAccount、算子配置 ConfigMap（`<fullname>-config`）、算子 Deployment、路由器 Service（`<fullname>-router`，端口 `80` → 容器 `router` 端口）、指向它的 `HTTPRoute`（同名），以及按需启用的 `PodDisruptionBudget`、选主 `Role`/`RoleBinding`、指标 `Service`/`ServiceMonitor` 与算子 `NetworkPolicy`。设置了 `config.gateway.domain` 而 `httpRoute.parentRefs` 为空时渲染失败。
+Chart 内置 `values.schema.json` 校验，安装 `FileServer` CRD、ClusterRole/Binding、命名空间级 `Role`/`RoleBinding`（读取本命名空间配置 ConfigMap，开启 `leaderElection` 时附带 `leases`/`events`）、ServiceAccount、算子配置 ConfigMap（`<fullname>-config`）、算子 Deployment、路由器 Service（`<fullname>-router`，端口 `80` → 容器 `router` 端口）、指向它的 `HTTPRoute`（同名），以及按需启用的 `PodDisruptionBudget`、指标 `Service`/`ServiceMonitor` 与算子 `NetworkPolicy`。设置了 `config.gateway.domain` 而 `httpRoute.parentRefs` 为空时渲染失败。
 
-`HTTPRoute` 的主机名为 `*.<domain>`（`Path` 模式为 `<domain>`，路径前缀 `pathPrefix` 或 `/`）加上 `httpRoute.extraHostnames`，后端为路由器 Service，默认 `timeouts.request: 0s` 以支持大文件传输。
+`HTTPRoute` 的主机名为 `*.<domain>`（`Path` 模式为 `<domain>`，路径前缀 `pathPrefix` 或 `/`）加上 `httpRoute.extraHostnames`，后端为路由器 Service，默认 `timeouts.request: 0s` 以支持大文件传输。当 `Path` 模式同时配置了 `pathPrefix`、`allowCustomHostname: true` 与 `httpRoute.extraHostnames` 时，Chart 会额外渲染一条 `<fullname>-router-custom` `HTTPRoute` 以 `PathPrefix: /` 服务自定义主机名，确保主域名 `<domain>` 保持限定在 `pathPrefix` 下。
 
 验证安装：
 
@@ -77,8 +77,8 @@ config:
 | `fileServer.mountAtRoot` | `false` | 恰好 1 个卷时直接位于 `/` 的全局默认 |
 | `fileServer.capabilities.*` | `allowUpload/Delete/Search/Archive`、`enableCORS: true`，`allowSymlink: false`，`hidden: []` | 默认文件操作与隐藏规则；`allowSymlink: true` 后实例才可开启符号链接 |
 | `fileServer.pod.*` | 空 | 后端 Pod 默认 `resources`、`securityContext`、`nodeSelector`、`tolerations`、`affinity`、`priorityClassName`、`imagePullSecrets`、`terminationGracePeriodSeconds` |
-| `volumeFilter.denyLabels` | `voltrash.scclabs.dev/trash: "true"` | 命中任一键值的 PVC 永不服务（另外 `fileserver.scclabs.dev/exclude=true` 始终生效） |
-| `volumeFilter.autoExcludeLabels` | `kubeport.scclabs.dev/expose-fileserver: "false"` | 命中任一键值的 PVC 不参与自动发现与虚拟实例（另外 `fileserver.scclabs.dev/auto-expose=false` 始终生效） |
+| `volumeFilter.denyLabels` | `{}` | 命中任一键值的 PVC 永不服务（另外 `fileserver.scclabs.dev/exclude=true` 始终生效） |
+| `volumeFilter.autoExcludeLabels` | `{}` | 命中任一键值的 PVC 不参与自动发现与虚拟实例（另外 `fileserver.scclabs.dev/auto-expose=false` 始终生效） |
 | `dataPlane.defaultExecutionMode` | `Auto` | 未设置 `spec.executionMode` 的实例及虚拟实例的执行模式：`Auto` / `Shared` / `IsolatedPod` |
 | `dataPlane.sharedPools[]` | `[]` | 共享存储池：`name`（唯一）、`csiDriver`（匹配 PV `spec.csi.driver`）、`volumeAttributes`（须全部相等）、`pathAttribute`（存放卷目录的属性名，为空用 PV 名）、`mountPath`（路由器内的挂载点，绝对路径且非 `/`） |
 | `externalAuth.verifyURL` | `""` | forward-auth 服务基址（http/https，无查询串）；为空时 `External` 实例 fail-closed |
@@ -97,11 +97,11 @@ config:
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `image.repository` / `image.tag` / `image.pullPolicy` | `ghcr.io/scclabs/fileserver` / Chart `appVersion` / `IfNotPresent` | 算子镜像（同时是默认后端镜像） |
-| `replicas` | `1` | 副本数；每个副本都运行路由器，控制器只在 Leader 上运行。`replicas > 1` 时必须 `leaderElection: true` |
-| `leaderElection` | `false` | `--leader-elect`；开启后使用 `RollingUpdate`（否则 `Recreate`），并创建仅含 `leases` / `events` 的 `Role` |
-| `podDisruptionBudget.*` | `enabled: false`, `minAvailable: 1` | 可选 `PodDisruptionBudget`（亦可设 `maxUnavailable`） |
-| `metrics.*` | `enabled: false`, `port: 8080`, `secure: true`, `serviceMonitor.enabled: false` | Prometheus 指标 Service 与 `ServiceMonitor` |
-| `operatorNetworkPolicy.*` | `enabled: false`, `metricsFrom: []`, `routerFrom: []` | 算子 Pod 入站策略：健康端口、指标端口（限 `metricsFrom`）与路由器端口（限 `routerFrom`，通常为网关数据面） |
+| `replicas` | `1` | 副本数；每个副本都运行路由器，控制器只在 Leader 上运行。`replicas > 1` 时必须 `leaderElection: true`（或在 `extraArgs` 中传 `--controller=false` 作为纯路由副本） |
+| `leaderElection` | `false` | `--leader-elect`；开启后（或 `--controller=false`）使用 `RollingUpdate`（否则 `Recreate`），并在命名空间 `Role` 中增加 `leases` / `events` 权限 |
+| `podDisruptionBudget.*` | `enabled: false`, `minAvailable: 1` | 可选 `PodDisruptionBudget`（亦可设 `maxUnavailable`）；启用时 `minAvailable` 须小于 `replicas` 以免阻塞节点驱逐 |
+| `metrics.*` | `enabled: false`, `port: 8443`, `secure: true`, `serviceMonitor.enabled: false` | Prometheus 指标 Service 与 `ServiceMonitor` |
+| `operatorNetworkPolicy.*` | `enabled: false`, `metricsFrom: []`, `routerFrom: []`, `egress: []` | 算子 Pod 网络策略：健康端口、指标端口（`metricsFrom` 为空时默认拒绝入站，fail-closed）、路由器端口（`routerFrom` 通常为网关数据面）与可选出站规则（`egress` 为空时放行全部出站） |
 | `router.port` | `8082` | 路由器容器端口（`--router-bind-address`） |
 | `router.wakeTimeout` | `90s` | 请求等待后端 Pod 就绪的时间（`--wake-timeout`） |
 | `router.service.*` | `type: ClusterIP`, `port: 80`, `annotations: {}` | 路由器 Service |
@@ -114,7 +114,9 @@ config:
 | `podSecurityContext` | `runAsNonRoot: true`, `seccompProfile: RuntimeDefault` | 算子 Pod 安全上下文；共享存储池需特定身份时固定 `runAsUser`/`runAsGroup`/`fsGroup` |
 | `extraArgs` | `[]` | 追加的算子命令行参数（如 `--shard-count`） |
 | `resources` | requests `50m`/`128Mi`，limits `512Mi` 内存 | 算子资源 |
-| `imagePullSecrets`、`nodeSelector`、`tolerations`、`affinity`、`podAnnotations`、`podLabels` | 空 | 算子调度与元数据 |
+| `terminationGracePeriodSeconds` | `60` | 算子 Pod 优雅退出宽限期（用于排空路由器在途传输） |
+| `lifecycle` | `{}` | 可选容器生命周期钩子（默认 distroless 镜像不含 shell） |
+| `imagePullSecrets`、`priorityClassName`、`nodeSelector`、`tolerations`、`affinity`、`topologySpreadConstraints`、`podAnnotations`、`podLabels` | 空 | 算子调度与元数据 |
 
 ## 算子命令行参数
 
@@ -140,15 +142,15 @@ ClusterRole 遵循最小权限：
 
 | 资源 | 权限 |
 |---|---|
-| `configmaps`、`namespaces`、`persistentvolumeclaims`、`persistentvolumes` | `get/list/watch` |
+| `namespaces`、`persistentvolumeclaims`、`persistentvolumes` | `get/list/watch` |
 | `pods` | `get/list/watch/create/delete/patch`（后端 Pod 与活跃度注解） |
-| `secrets` | `get/list/watch/create/patch`（凭据、后端令牌与种子 Secret） |
+| `secrets` | `get/list/watch/create`（凭据、后端令牌与种子 Secret） |
 | `networkpolicies` | `create` |
 | `events`（`""` 与 `events.k8s.io`） | `create/patch` |
 | `fileservers` | `get/list/watch`；`fileservers/status` `get/update/patch` |
 | `tokenreviews`、`subjectaccessreviews` | `create`（`--metrics-secure=true`） |
 
-不需要任何 Gateway API、Deployment、Service 或 `pods/log` 权限。
+命名空间级 `Role`（Release 命名空间内）仅授予 `configmaps`（`get/list/watch`），开启 `leaderElection` 时附带 `leases` 与 `events`。不需要任何 Gateway API、Deployment、Service 或 `pods/log` 权限。
 
 指标暴露（`/metrics`）：
 

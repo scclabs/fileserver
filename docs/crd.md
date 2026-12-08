@@ -53,8 +53,7 @@ spec:
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `mounts[]` | 列表（最多 64 项） | 显式挂载：`claimName`（必填）、`name`（路径段，缺省为 `claimName`，小写 DNS 子域名）、`subPath`（相对目录）、`readOnly`。为空时自动发现 |
-| `volumes[]` / `volumeMounts[]` | 已弃用 | 0.x 字段，分别等价于 `mounts: [{claimName: <volume>}]` 与同结构的 `mounts`，与 `mounts` 合并为显式挂载 |
-| `volumeSelector` | `LabelSelector` | 自动发现时按 PVC 标签过滤；设置了 `mounts`（或弃用字段）时忽略 |
+| `volumeSelector` | `LabelSelector` | 自动发现时按 PVC 标签过滤；设置了 `mounts` 时忽略 |
 | `authMode` | `Basic`（默认）/ `External` | 鉴权模式，见[鉴权](architecture.md#鉴权) |
 | `executionMode` | `Auto` / `Shared` / `IsolatedPod` | 数据面，缺省取 `config.dataPlane.defaultExecutionMode`，见[执行模式](architecture.md#执行模式) |
 | `idleTimeout` | duration | 后端 Pod 空闲多久后删除，覆盖 `config.fileServer.idleTimeout`（必须为正数） |
@@ -62,7 +61,7 @@ spec:
 | `alwaysOn` | `bool` | 后端 Pod 常驻，忽略 `idleTimeout`（`Shared` 模式无影响） |
 | `hostname` | `string` | 在该主机名上服务（需 `config.gateway.allowCustomHostname: true` 并加入 Chart `httpRoute.extraHostnames`）；不得为 `gateway.domain` 本身或其子域名（生成主机名所在域，防止劫持）；冲突时最早创建者生效 |
 | `mountAtRoot` | `*bool` | 单卷直接位于 `/`；缺省取 `config.fileServer.mountAtRoot`，仅在恰好服务 1 个卷时生效 |
-| `credentialsSecretRef` | `LocalObjectReference` | 仅 `Basic` 模式：引用同命名空间已有的 `kubernetes.io/basic-auth` Secret（必须带标签 `fileserver.scclabs.dev/allow-credentials=true`），替代自动生成的 `fileserver-credentials-<name>`（实例 `default` 沿用 0.x 名称 `fileserver-credentials`） |
+| `credentialsSecretRef` | `LocalObjectReference` | 仅 `Basic` 模式：引用同命名空间已有的 `kubernetes.io/basic-auth` Secret（必须带标签 `fileserver.scclabs.dev/allow-credentials=true`），替代自动生成的 `fileserver-credentials-<name>` |
 | `capabilities` | 对象 | `allowUpload`、`allowDelete`、`allowSearch`、`allowArchive`、`allowSymlink`（需平台 `config.fileServer.capabilities.allowSymlink: true`）、`enableCORS`、`hidden`（与平台默认合并，最多 64 条，每条为不含 `/` 的单段通配） |
 | `pod` | 对象 | 覆盖 `IsolatedPod` 后端 Pod 的 `resources`、`securityContext`（`runAsUser`/`runAsGroup`/`fsGroup`/`fsGroupChangePolicy`/`runAsNonRoot`）、`nodeSelector`、`tolerations`（最多 32）、`affinity`、`priorityClassName`（禁止 `system-*`）、`imagePullSecrets`（最多 16）、`terminationGracePeriodSeconds`（0–3600）；与平台默认合并，`tolerations` 与 `imagePullSecrets` 追加 |
 
@@ -107,7 +106,7 @@ CRD 内置 CEL 准入校验，在 `kubectl apply` 阶段拦截：
 | `fileserver.scclabs.dev/auto-expose=false` | PVC 标签 | 退出自动发现与虚拟实例；显式列出仍可服务（等同 `config.volumeFilter.autoExcludeLabels`） |
 | `fileserver.scclabs.dev/allow-credentials=true` | Secret 标签 | 允许算子读取该 Secret 作为 Basic 凭据；算子只缓存带此标签的 Secret |
 
-Chart 默认 `config.volumeFilter.denyLabels` 包含 `voltrash.scclabs.dev/trash: "true"`（回收站卷），`autoExcludeLabels` 包含 `kubeport.scclabs.dev/expose-fileserver: "false"`。
+`config.volumeFilter.denyLabels` 与 `autoExcludeLabels` 默认均为空 `{}`，平台可按需填入任意自定义 PVC 标签键值。
 
 ## 卷的选择与挂载
 

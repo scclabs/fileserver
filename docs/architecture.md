@@ -17,7 +17,7 @@
 |---|---|---|
 | 路由编译器（`router` 控制器） | 每个副本，不参与选主 | 监听 `FileServer`、PVC、PV、带标签的 `Namespace` 与算子 ConfigMap，按命名空间重新编译路由并写入路由表；首次全量编译完成前 `/readyz` 失败 |
 | 路由器 HTTP 服务 | 每个副本，`--router-bind-address`（默认 `:8082`，`0` 关闭） | 匹配主机/路径、鉴权、CORS 预检、进程内服务或代理到后端 Pod，记录活跃度 |
-| `fileserver` 控制器 | 选主 + 分片 | 维护 `FileServer` 状态、创建或接管托管凭据 Secret、根据心跳（或 `alwaysOn`）拉起后端 Pod、处理自定义主机名冲突 |
+| `fileserver` 控制器 | 选主 + 分片 | 维护 `FileServer` 状态、创建托管凭据 Secret、根据心跳（或 `alwaysOn`）拉起后端 Pod、处理自定义主机名冲突 |
 | `backend` 控制器 | 选主 + 分片 | 删除空闲或不再需要的后端 Pod，原因记为 `idle` / `outdated` / `orphaned` / `stopped` / `mode` / `terminated` |
 | `virtualwake` 控制器 | 选主 + 分片 | PVC 上的 `fileserver.scclabs.dev/last-active` 心跳变化时，为虚拟实例 `pvc-<claim>` 拉起后端 Pod |
 | `manager serve` | 后端 Pod 内 | 同一镜像的 `serve` 子命令：校验路由器令牌后用同一文件服务引擎服务挂载在 `/data/<name>` 的卷 |
@@ -58,7 +58,7 @@
 |---|---|
 | 镜像与命令 | `config.fileServer.image`，为空时使用算子镜像（Chart 注入 `OPERATOR_IMAGE`）；参数 `serve`，配置经环境变量 `FILESERVER_SPEC` 传入，令牌经 `FILESERVER_TOKEN` 引用 Secret |
 | 挂载布局 | `1Mi` `emptyDir` 作为 `/data` 根，各 PVC 挂到 `/data/<name>`（`subPath` 与 `readOnly` 直接作用于卷挂载） |
-| 运行身份 | `runAsUser/runAsGroup/fsGroup = 1000`、`runAsNonRoot: true`、`fsGroupChangePolicy: OnRootMismatch`、`seccompProfile: RuntimeDefault`；可经 `config.fileServer.pod.securityContext` 与 `spec.pod.securityContext` 覆盖，平台未放开时禁止 `runAsNonRoot: false` 或 `runAsUser: 0` |
+| 运行身份 | `runAsUser/runAsGroup/fsGroup = 1000`、`runAsNonRoot: true`、`fsGroupChangePolicy: OnRootMismatch`、`seccompProfile: RuntimeDefault`；可经 `config.fileServer.pod.securityContext` 与 `spec.pod.securityContext` 覆盖，平台未放开时禁止 `runAsNonRoot: false`、`runAsUser: 0`、`runAsGroup: 0` 或 `fsGroup: 0` |
 | 加固 | `readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、丢弃全部 capabilities、不挂载 SA Token、`enableServiceLinks: false` |
 | 探针 | 独立健康端口 `5001` 的 `/healthz`（readiness 每 1 秒，liveness 每 15 秒） |
 | 资源与调度 | 默认 requests `50m` / `64Mi`，limits `2` CPU / `512Mi`；可定制 `resources`、`nodeSelector`、`tolerations`、`affinity`、`priorityClassName`（禁止 `system-*`）、`imagePullSecrets`、`terminationGracePeriodSeconds` |
@@ -70,7 +70,7 @@
 | 模式 | 行为 |
 |---|---|
 | `Basic`（默认） | 凭据 Secret 必须为 `kubernetes.io/basic-auth` 类型且带标签 `fileserver.scclabs.dev/allow-credentials=true`（算子缓存只读取此类 Secret）。`username`（缺省 `fileserver`）/`password` 为读写账号，可选 `readOnlyUsername`（缺省 `fileserver-ro`）/`readOnlyPassword` 为只读账号；密码以 SHA-256 摘要常量时间比较。同一客户端 IP（取 `X-Forwarded-For` 最后一跳）每分钟失败 10 次后返回 429 + `Retry-After: 60` |
-| `External` | 向 `externalAuth.verifyURL + verifyPath` 发送 `GET`，转发 `forwardHeaders`（默认 `Authorization`、`Cookie`、`X-Api-Key`）、模板化的 `requestHeaders`（`${namespace}`、`${name}`、`${accessMode}`=`ro`/`rw`、`${hostname}`）以及 `X-Forwarded-Host/Method/Uri/Proto`。2xx 放行并把 `passResponseHeaders` 传给后端；401/403 原样返回客户端；其他响应或超时一律 503。成功结果按凭据与路由缓存 `cacheTTL`（默认 5 秒） |
+| `External` | 向 `externalAuth.verifyURL + verifyPath` 发送 `GET`，转发 `forwardHeaders`（默认 `Authorization`、`Cookie`、`X-Api-Key`）、模板化的 `requestHeaders`（`${namespace}`、`${name}`、`${accessMode}`=`ro`/`rw`、`${hostname}`）以及 `X-Forwarded-Host/Method/Uri/Proto`。2xx 放行并把 `passResponseHeaders` 传给后端；401/403 原样返回客户端；其他响应或超时一律 503。成功结果按凭据、路由、请求方法与 URI 缓存 `cacheTTL`（默认 5 秒） |
 
 - **fail-closed**：`External` 模式在没有 `verifyURL` 时实例进入 `Failed`（`ExternalAuthUnconfigured`），路由器对其所有请求返回 503，绝不放行。
 - **只读访问**：只读账号、所有卷均只读的 `External` 请求只允许 `GET`/`HEAD`/`OPTIONS`/`PROPFIND`，写方法返回 403。

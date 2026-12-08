@@ -273,6 +273,36 @@ var _ = Describe("FileServer controller", func() {
 			}
 		}).Should(Succeed())
 	})
+
+	It("removes legacy RouteAccepted conditions from upgraded FileServers", func() {
+		ns := newNamespace(nil)
+		newPVC(ns, "data", nil)
+		fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "legacy", Namespace: ns}}
+		Expect(k8sClient.Create(ctx, fs)).To(Succeed())
+		Eventually(func(g Gomega) {
+			cur := getFS(ns, "legacy")
+			g.Expect(cur.Status.Phase).To(Equal(v1.FileServerIdle))
+		}).Should(Succeed())
+
+		cur := getFS(ns, "legacy")
+		cur.Status.Conditions = append(cur.Status.Conditions, metav1.Condition{
+			Type:               "RouteAccepted",
+			Status:             metav1.ConditionFalse,
+			Reason:             "Unpublished",
+			Message:            "HTTPRoute is not published",
+			LastTransitionTime: metav1.Now(),
+		})
+		Expect(k8sClient.Status().Update(ctx, cur)).To(Succeed())
+
+		// Trigger a spec reconcile so computeStatus runs and strips the stale condition.
+		updateFS(ns, "legacy", func(f *v1.FileServer) { f.Spec.ExecutionMode = v1.ExecutionModeIsolatedPod })
+		Eventually(func(g Gomega) {
+			got := getFS(ns, "legacy")
+			for _, c := range got.Status.Conditions {
+				g.Expect(c.Type).NotTo(Equal("RouteAccepted"))
+			}
+		}, 10*time.Second).Should(Succeed())
+	})
 })
 
 var _ = Describe("Virtual per-claim file servers", func() {

@@ -418,6 +418,7 @@ func (r *FileServerReconciler) computeStatus(fs *v1.FileServer, rt *route.Route,
 	}
 	_ = now
 	meta.SetStatusCondition(&st.Conditions, cond)
+	meta.RemoveStatusCondition(&st.Conditions, "RouteAccepted")
 }
 
 // podDiagnosis explains why a backend Pod is not ready yet.

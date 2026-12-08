@@ -18,47 +18,33 @@ package metrics
 
 import (
 	"testing"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 )
 
-func TestCollectorPhaseAndLifecycle(t *testing.T) {
-	reg := prometheus.NewRegistry()
-	c := NewCollector(reg)
-	key := types.NamespacedName{Namespace: "ns-a", Name: "default"}
-
-	c.SetPhase(key, v1.FileServerIdle)
+func TestCollectorPhases(t *testing.T) {
+	c := NewCollector(prometheus.NewRegistry())
+	c.SetPhase("ns-a/a", v1.FileServerIdle)
+	c.SetPhase("ns-a/b", v1.FileServerIdle)
+	if got := testutil.ToFloat64(c.Instances.WithLabelValues("Idle")); got != 2 {
+		t.Fatalf("Idle gauge = %v, want 2", got)
+	}
+	c.SetPhase("ns-a/a", v1.FileServerReady)
+	c.SetPhase("ns-a/a", v1.FileServerReady)
 	if got := testutil.ToFloat64(c.Instances.WithLabelValues("Idle")); got != 1 {
-		t.Fatalf("Idle gauge = %v, want 1", got)
+		t.Fatalf("Idle gauge after transition = %v, want 1", got)
 	}
-
-	start := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	c.RecordScale(key, true, start)
-	c.SetPhase(key, v1.FileServerStarting)
-	if got := testutil.ToFloat64(c.Instances.WithLabelValues("Idle")); got != 0 {
-		t.Fatalf("Idle gauge after transition = %v, want 0", got)
+	if got := testutil.ToFloat64(c.Instances.WithLabelValues("Ready")); got != 1 {
+		t.Fatalf("Ready gauge = %v, want 1", got)
 	}
-	if got := testutil.ToFloat64(c.Instances.WithLabelValues("Starting")); got != 1 {
-		t.Fatalf("Starting gauge = %v, want 1", got)
-	}
-
-	c.SetPhase(key, v1.FileServerReady)
-	c.ObserveReady(key, start.Add(4*time.Second))
-	if got := testutil.ToFloat64(c.ScaleOperationsTotal.WithLabelValues("up")); got != 1 {
-		t.Fatalf("up counter = %v, want 1", got)
-	}
-
-	c.RecordScale(key, false, start.Add(10*time.Second))
-	c.Delete(key)
+	c.SetPhase("ns-a/a", "")
+	c.SetPhase("ns-a/missing", "")
 	if got := testutil.ToFloat64(c.Instances.WithLabelValues("Ready")); got != 0 {
-		t.Fatalf("Ready gauge after Delete = %v, want 0", got)
+		t.Fatalf("Ready gauge after delete = %v, want 0", got)
 	}
-	if got := testutil.ToFloat64(c.ScaleOperationsTotal.WithLabelValues("down")); got != 1 {
-		t.Fatalf("down counter = %v, want 1", got)
-	}
+	var nilC *Collector
+	nilC.SetPhase("x", v1.FileServerReady) // must not panic
 }

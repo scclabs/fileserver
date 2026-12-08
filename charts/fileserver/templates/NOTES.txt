@@ -1,21 +1,30 @@
 fileserver {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
-Each namespace gets a FileServer named "default" from its client. Label a
-namespace fileserver.scclabs.dev/enabled=true to also get one FileServer per
-ReadWriteMany claim (pvc-<claim>). The file servers are served at:
+Create a FileServer in a namespace, or label a namespace
+fileserver.scclabs.dev/enabled=true to serve each ReadWriteMany claim as the
+virtual file server pvc-<claim>. Requests reach the router Service
+{{ include "fileserver.routerName" . }} through one HTTPRoute:
 
-  {{- if and .Values.config.gateway.name .Values.config.gateway.domain }}
+  {{- if .Values.config.gateway.domain }}
+  {{- $port := "" }}
+  {{- if and .Values.config.gateway.port (ne (int .Values.config.gateway.port) 443) }}{{ $port = printf ":%v" .Values.config.gateway.port }}{{ end }}
   {{- if eq (.Values.config.gateway.routingMode | default "Subdomain") "Path" }}
-  https://{{ .Values.config.gateway.domain }}{{ if and .Values.config.gateway.port (ne (int .Values.config.gateway.port) 443) }}:{{ .Values.config.gateway.port }}{{ end }}{{ trimSuffix "/" (.Values.config.gateway.pathPrefix | default "") }}/<namespace>
+  https://{{ .Values.config.gateway.domain }}{{ $port }}{{ trimSuffix "/" (.Values.config.gateway.pathPrefix | default "") }}/<namespace>/<name>/
   {{- else }}
-  https://{{ .Values.config.fileServer.hostPrefix }}<namespace>.{{ .Values.config.gateway.domain }}{{ if and .Values.config.gateway.port (ne (int .Values.config.gateway.port) 443) }}:{{ .Values.config.gateway.port }}{{ end }}
+  https://{{ .Values.config.fileServer.hostPrefix }}<name>-<namespace>-<hash>.{{ .Values.config.gateway.domain }}{{ $port }}/
   {{- end }}
-  through the Gateway {{ .Values.config.gateway.namespace | default "<namespace>" }}/{{ .Values.config.gateway.name }}
   {{- else }}
-  Not published: set config.gateway.name and config.gateway.domain to publish the file servers.
+  Not published: set config.gateway.domain and httpRoute.parentRefs.
   {{- end }}
 
-Check the operator:
+The exact URL is in .status.url; credentials and wake-up via the CLI:
 
-  kubectl -n {{ .Release.Namespace }} get deployment {{ include "fileserver.fullname" . }}
   kubectl get fileservers.fileserver.scclabs.dev -A
+  kubectl ffs list -A
+  kubectl ffs creds <name> -n <namespace>
+
+Upgrading from 0.x: remove the per-file-server Deployments, Services,
+HTTPRoutes and auth policies of 0.x with
+
+  kubectl ffs migrate -A --dry-run
+  kubectl ffs migrate -A

@@ -1,0 +1,530 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package fileserve is a kernel-sandboxed HTTP + WebDAV file server engine.
+//
+// Every filesystem access goes through an *os.Root opened per mount, so "..",
+// absolute symlinks and symlink races cannot escape a mount directory. The
+// handler is used both in-process by the shared router and inside per-instance
+// backend Pods.
+package fileserve
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"golang.org/x/net/webdav"
+)
+
+// Mount is one directory exposed by a Handler.
+type Mount struct {
+	// Name is the path segment under the instance root. "" means the mount is
+	// served at "/" and is only allowed when it is the only mount.
+	Name string
+	// Dir is the absolute local directory, opened with os.OpenRoot.
+	Dir string
+	// ReadOnly forbids every write method on this mount.
+	ReadOnly bool
+}
+
+// Capabilities toggles optional features of a Handler.
+type Capabilities struct {
+	AllowUpload, AllowDelete, AllowSearch, AllowArchive, AllowSymlink, EnableCORS bool
+	// Hidden are glob patterns (path.Match against the base name) hidden from
+	// listings, PROPFIND, search and zip. Direct access to a hidden name
+	// returns 404.
+	Hidden []string
+}
+
+// Options configures a Handler.
+type Options struct {
+	Mounts []Mount
+	Caps   Capabilities
+}
+
+// Access is the caller's authorization level, decided by the router before
+// calling ServeHTTP.
+type Access int
+
+const (
+	// AccessReadOnly permits only read methods.
+	AccessReadOnly Access = iota
+	// AccessReadWrite permits write methods subject to Capabilities and mount
+	// read-only flags.
+	AccessReadWrite
+)
+
+type accessKey struct{}
+type basePathKey struct{}
+
+// WithAccess returns a context carrying the caller's access level. Requests
+// whose context carries no access level are treated as AccessReadOnly.
+func WithAccess(ctx context.Context, a Access) context.Context {
+	return context.WithValue(ctx, accessKey{}, a)
+}
+
+// WithBasePath returns a context carrying the external URL prefix (for example
+// "/files/ns/name") used only when rendering links, PROPFIND hrefs and
+// Location headers. Request paths passed to ServeHTTP are already stripped.
+func WithBasePath(ctx context.Context, prefix string) context.Context {
+	return context.WithValue(ctx, basePathKey{}, prefix)
+}
+
+func accessFrom(ctx context.Context) Access {
+	if a, ok := ctx.Value(accessKey{}).(Access); ok && a == AccessReadWrite {
+		return AccessReadWrite
+	}
+	return AccessReadOnly
+}
+
+func basePathFrom(ctx context.Context) string {
+	p, _ := ctx.Value(basePathKey{}).(string)
+	return strings.TrimRight(p, "/")
+}
+
+const (
+	maxPathLen    = 4096
+	tmpPrefix     = ".fileserve-upload-"
+	maxNameLength = 253
+)
+
+// WebDAV method names (RFC 4918).
+const (
+	methodMkcol     = "MKCOL"
+	methodCopy      = "COPY"
+	methodMove      = "MOVE"
+	methodProppatch = "PROPPATCH"
+	methodPropfind  = "PROPFIND"
+	methodLock      = "LOCK"
+	methodUnlock    = "UNLOCK"
+)
+
+var mountNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
+
+// Handler serves files and WebDAV for a fixed set of mounts.
+type Handler struct {
+	caps        Capabilities
+	mounts      []*mount
+	byName      map[string]*mount
+	mountAtRoot bool
+	virtualFS   *virtualFS
+	virtualLS   webdav.LockSystem
+}
+
+type mount struct {
+	name     string
+	readOnly bool
+	root     *os.Root
+	caps     *Capabilities
+	ls       webdav.LockSystem
+	fs       *rootFS
+}
+
+// New validates opts and opens one *os.Root per mount.
+func New(opts Options) (*Handler, error) {
+	if len(opts.Mounts) == 0 {
+		return nil, errors.New("fileserve: at least one mount is required")
+	}
+	for _, p := range opts.Caps.Hidden {
+		if _, err := path.Match(p, ""); err != nil {
+			return nil, fmt.Errorf("fileserve: invalid hidden pattern %q: %w", p, err)
+		}
+	}
+	h := &Handler{
+		caps:   opts.Caps,
+		byName: make(map[string]*mount, len(opts.Mounts)),
+	}
+	h.caps.Hidden = append([]string(nil), opts.Caps.Hidden...)
+	for i, m := range opts.Mounts {
+		if m.Name == "" {
+			if len(opts.Mounts) != 1 {
+				return nil, errors.New("fileserve: an unnamed mount is only allowed as the single mount")
+			}
+			h.mountAtRoot = true
+		} else {
+			if len(m.Name) > maxNameLength || !mountNameRE.MatchString(m.Name) || strings.Contains(m.Name, "..") {
+				return nil, fmt.Errorf("fileserve: invalid mount name %q", m.Name)
+			}
+			if _, dup := h.byName[m.Name]; dup {
+				return nil, fmt.Errorf("fileserve: duplicate mount name %q", m.Name)
+			}
+		}
+		if !filepath.IsAbs(m.Dir) {
+			return nil, fmt.Errorf("fileserve: mount %d: directory must be absolute", i)
+		}
+		root, err := os.OpenRoot(m.Dir)
+		if err != nil {
+			_ = h.Close()
+			return nil, fmt.Errorf("fileserve: mount %q: open root: %w", m.Name, err)
+		}
+		mt := &mount{
+			name:     m.Name,
+			readOnly: m.ReadOnly,
+			root:     root,
+			caps:     &h.caps,
+			ls:       webdav.NewMemLS(),
+		}
+		mt.fs = &rootFS{m: mt}
+		h.mounts = append(h.mounts, mt)
+		h.byName[m.Name] = mt
+	}
+	h.virtualFS, h.virtualLS = &virtualFS{h: h}, webdav.NewMemLS()
+	return h, nil
+}
+
+// Close releases all mount roots.
+func (h *Handler) Close() error {
+	var errs []error
+	for _, m := range h.mounts {
+		if err := m.root.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// IsCORSPreflight reports whether r is a CORS preflight request.
+func IsCORSPreflight(r *http.Request) bool {
+	return r.Method == http.MethodOptions && r.Header.Get("Origin") != "" &&
+		r.Header.Get("Access-Control-Request-Method") != ""
+}
+
+// WriteCORSPreflight answers a CORS preflight request with the headers
+// ServeHTTP would send, without touching any file.
+func WriteCORSPreflight(w http.ResponseWriter) {
+	hdr := w.Header()
+	hdr.Set("Access-Control-Allow-Origin", "*")
+	hdr.Set("Access-Control-Expose-Headers", corsExposeHeaders)
+	hdr.Set("Access-Control-Allow-Methods", corsMethods)
+	hdr.Set("Access-Control-Allow-Headers", corsAllowHeaders)
+	hdr.Set("Access-Control-Max-Age", "86400")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// IsWriteMethod reports whether method modifies files.
+func IsWriteMethod(method string) bool { return isWriteMethod(method) }
+
+const (
+	corsMethods       = "GET, HEAD, PUT, DELETE, OPTIONS, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK"
+	corsAllowHeaders  = "Authorization, Content-Type, Depth, Destination, Overwrite, Range, If, If-Match, If-None-Match, If-Modified-Since, If-Range, Lock-Token, Timeout"
+	corsExposeHeaders = "ETag, Content-Range, Content-Length, Content-Disposition, Content-Type, DAV, Lock-Token, Location, Last-Modified, Accept-Ranges"
+)
+
+func isWriteMethod(m string) bool {
+	switch m {
+	case http.MethodPut, http.MethodDelete, methodMkcol, methodCopy, methodMove, methodProppatch, methodLock, methodUnlock:
+		return true
+	}
+	return false
+}
+
+// cleanRequestPath validates and normalizes a decoded URL path. It returns the
+// cleaned path (always starting with "/", without trailing slash except for
+// "/"), whether the original had a trailing slash, and ok=false when the path
+// must be rejected with 400.
+func cleanRequestPath(p string) (clean string, trailingSlash, ok bool) {
+	if len(p) > maxPathLen || strings.ContainsAny(p, "\x00\\") {
+		return "", false, false
+	}
+	if p == "" {
+		return "/", false, true
+	}
+	// Reject ".." segments outright instead of silently resolving them.
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return "", false, false
+		}
+	}
+	trailingSlash = strings.HasSuffix(p, "/")
+	if p[0] != '/' {
+		p = "/" + p
+	}
+	clean = path.Clean(p)
+	if len(clean) > maxPathLen {
+		return "", false, false
+	}
+	return clean, trailingSlash, true
+}
+
+// ServeHTTP implements http.Handler.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.caps.EnableCORS {
+		hdr := w.Header()
+		hdr.Set("Access-Control-Allow-Origin", "*")
+		hdr.Set("Access-Control-Expose-Headers", corsExposeHeaders)
+		if IsCORSPreflight(r) {
+			hdr.Set("Access-Control-Allow-Methods", corsMethods)
+			hdr.Set("Access-Control-Allow-Headers", corsAllowHeaders)
+			hdr.Set("Access-Control-Max-Age", "86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+
+	clean, slash, ok := cleanRequestPath(r.URL.Path)
+	if !ok {
+		httpStatus(w, http.StatusBadRequest)
+		return
+	}
+	m, sub, found := h.resolve(clean)
+	if !found {
+		httpStatus(w, http.StatusNotFound)
+		return
+	}
+	base := basePathFrom(r.Context())
+
+	if m == nil { // virtual root
+		h.serveVirtualRoot(w, r, base, slash)
+		return
+	}
+
+	write := isWriteMethod(r.Method)
+	if write {
+		if status := h.authorizeWrite(r, m); status != 0 {
+			httpStatus(w, status)
+			return
+		}
+	}
+	rel := relPath(sub)
+	if err := m.check(rel); err != nil {
+		httpError(w, err)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		h.serveGet(w, r, m, sub, slash, base)
+		return
+	case http.MethodOptions, methodPropfind:
+		// read methods handled by webdav
+	case http.MethodPut, methodMkcol, http.MethodDelete:
+		if rel == "." {
+			httpStatus(w, http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Method == http.MethodPut && slash {
+			httpStatus(w, http.StatusMethodNotAllowed)
+			return
+		}
+	case methodCopy, methodMove:
+		if r.Method == methodMove && rel == "." {
+			httpStatus(w, http.StatusForbidden)
+			return
+		}
+		dst, status := h.destination(r, m, base)
+		if status != 0 {
+			httpStatus(w, status)
+			return
+		}
+		drel := relPath(dst)
+		if drel == "." || drel == rel || strings.HasPrefix(drel, rel+"/") || rel == "." {
+			httpStatus(w, http.StatusForbidden)
+			return
+		}
+		if err := m.check(drel); err != nil {
+			httpError(w, err)
+			return
+		}
+		r = r.Clone(r.Context())
+		r.Header.Set("Destination", (&url.URL{Path: h.davPrefix(m, base) + dst}).EscapedPath())
+	case methodProppatch, methodLock, methodUnlock:
+	default:
+		w.Header().Set("Allow", corsMethods)
+		httpStatus(w, http.StatusMethodNotAllowed)
+		return
+	}
+
+	if r.Method == methodPropfind {
+		if status := normalizeDepth(r); status != 0 {
+			httpStatus(w, status)
+			return
+		}
+	}
+	h.serveDAV(w, r, &webdav.Handler{FileSystem: m.fs, LockSystem: m.ls}, h.davPrefix(m, base), sub)
+}
+
+// normalizeDepth rejects infinite-depth PROPFIND (RFC 4918 9.1 allows a 403)
+// and treats a missing Depth header as 1 to bound work per request.
+func normalizeDepth(r *http.Request) int {
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Depth"))) {
+	case "":
+		r.Header.Set("Depth", "1")
+	case "0", "1":
+	case "infinity":
+		return http.StatusForbidden
+	default:
+		return http.StatusBadRequest
+	}
+	return 0
+}
+
+// serveDAV forwards r to wh with the request path rewritten to prefix+sub so
+// webdav strips prefix and renders hrefs including it.
+func (h *Handler) serveDAV(w http.ResponseWriter, r *http.Request, wh *webdav.Handler, prefix, sub string) {
+	wh.Prefix = prefix
+	r2 := new(http.Request)
+	*r2 = *r
+	u := *r.URL
+	u.Path = prefix + sub
+	u.RawPath = ""
+	r2.URL = &u
+	wh.ServeHTTP(w, r2)
+}
+
+func (h *Handler) davPrefix(m *mount, base string) string {
+	if h.mountAtRoot {
+		return base
+	}
+	return base + "/" + m.name
+}
+
+// resolve maps a cleaned request path to a mount and an in-mount path
+// ("/..."). m == nil with found == true denotes the virtual root.
+func (h *Handler) resolve(clean string) (m *mount, sub string, found bool) {
+	if h.mountAtRoot {
+		return h.mounts[0], clean, true
+	}
+	if clean == "/" {
+		return nil, "/", true
+	}
+	name, rest, _ := strings.Cut(clean[1:], "/")
+	m, ok := h.byName[name]
+	if !ok {
+		return nil, "", false
+	}
+	return m, "/" + rest, true
+}
+
+// relPath converts an in-mount path ("/a/b" or "/") to an os.Root relative
+// name ("a/b" or ".").
+func relPath(sub string) string {
+	s := strings.TrimPrefix(path.Clean("/"+sub), "/")
+	if s == "" {
+		return "."
+	}
+	return s
+}
+
+func (h *Handler) authorizeWrite(r *http.Request, m *mount) int {
+	if accessFrom(r.Context()) != AccessReadWrite || m.readOnly {
+		return http.StatusForbidden
+	}
+	c := &h.caps
+	switch r.Method {
+	case http.MethodDelete:
+		if !c.AllowDelete {
+			return http.StatusForbidden
+		}
+	case methodMove:
+		if !c.AllowUpload || !c.AllowDelete {
+			return http.StatusForbidden
+		}
+	default:
+		if !c.AllowUpload {
+			return http.StatusForbidden
+		}
+	}
+	return 0
+}
+
+// destination parses the Destination header of COPY/MOVE and returns the
+// in-mount destination path. Cross-mount or foreign destinations yield 502.
+func (h *Handler) destination(r *http.Request, src *mount, base string) (string, int) {
+	hdr := r.Header.Get("Destination")
+	if hdr == "" {
+		return "", http.StatusBadRequest
+	}
+	u, err := url.Parse(hdr)
+	if err != nil {
+		return "", http.StatusBadRequest
+	}
+	if u.Host != "" && u.Host != r.Host {
+		return "", http.StatusBadGateway
+	}
+	p := u.Path
+	if base != "" {
+		rest, ok := strings.CutPrefix(p, base)
+		if !ok || (rest != "" && rest[0] != '/') {
+			return "", http.StatusBadGateway
+		}
+		p = rest
+	}
+	clean, _, ok := cleanRequestPath(p)
+	if !ok {
+		return "", http.StatusBadRequest
+	}
+	dm, sub, found := h.resolve(clean)
+	if !found || dm == nil {
+		return "", http.StatusBadGateway
+	}
+	if dm != src {
+		return "", http.StatusBadGateway
+	}
+	if dm.readOnly {
+		return "", http.StatusForbidden
+	}
+	return sub, 0
+}
+
+func (h *Handler) serveVirtualRoot(w http.ResponseWriter, r *http.Request, base string, slash bool) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		h.serveVirtualGet(w, r, base, slash)
+	case http.MethodOptions:
+		w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
+		w.Header().Set("DAV", "1, 2")
+		w.WriteHeader(http.StatusOK)
+	case methodPropfind:
+		if status := normalizeDepth(r); status != 0 {
+			httpStatus(w, status)
+			return
+		}
+		h.serveDAV(w, r, &webdav.Handler{FileSystem: h.virtualFS, LockSystem: h.virtualLS}, base, "/")
+	default:
+		w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
+		httpStatus(w, http.StatusMethodNotAllowed)
+	}
+}
+
+func httpStatus(w http.ResponseWriter, status int) {
+	http.Error(w, http.StatusText(status), status)
+}
+
+// httpError maps filesystem errors to HTTP status codes without leaking
+// error details (which may contain paths).
+func httpError(w http.ResponseWriter, err error) {
+	err = mapErr(err)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		httpStatus(w, http.StatusNotFound)
+	case errors.Is(err, os.ErrPermission):
+		httpStatus(w, http.StatusForbidden)
+	case errors.Is(err, os.ErrExist):
+		httpStatus(w, http.StatusMethodNotAllowed)
+	case errors.Is(err, os.ErrInvalid):
+		httpStatus(w, http.StatusBadRequest)
+	default:
+		httpStatus(w, http.StatusInternalServerError)
+	}
+}

@@ -1,79 +1,95 @@
 # 架构与工作原理
 
-`fileserver` 是面向 Kubernetes 命名空间的按需 HTTPS / WebDAV 文件服务算子。每个 `FileServer`（`fileserver.scclabs.dev/v1alpha1`，简称 `ffs`）在被使用时拉起一个 [dufs](https://github.com/sigoden/dufs) Pod，将命名空间内的共享存储卷挂载到 `/<name>`（或单卷直出 `/`）下，经 Gateway API `HTTPRoute` 对外发布；空闲超过 `idleTimeout` 后自动缩容到 0。
+`fileserver` 由一个算子二进制（`cmd/main.go`）构成，同一进程内包含**路由器**（数据面，所有副本都运行）与**控制器**（控制面，选主后运行，可按命名空间分片）。`FileServer` 与按 PVC 的虚拟实例都被编译为不可变的路由（`internal/route`），控制器与路由器共用同一份编译结果，因此状态与实际服务行为始终一致。
 
-## 控制器与内置组件
+```text
+客户端 ──HTTPS──> Gateway ──(Chart 渲染的唯一 HTTPRoute)──> <fullname>-router Service :80
+                                                              │
+                                              算子 Pod 路由器 :8082（每个副本）
+                                    ┌─────────────────────────┴─────────────────────────┐
+                           Shared：进程内 os.Root 直接读写               IsolatedPod：反向代理到
+                           共享存储池（router.extraVolumes）              后端 Pod fileserver-files-<name>:5000
+```
 
-算子包含两个控制器与可选的 Scale-from-Zero Activator：
+## 组件
 
-| 组件 | 监听 / 职责 | 说明 |
+| 组件 | 运行位置 | 职责 |
 |---|---|---|
-| `fileserver` 控制器 | `FileServer`、PVC、`Pod`、算子 ConfigMap 及其拥有的子资源（含可选 `NetworkPolicy`、`AgentgatewayPolicy` / `SecurityPolicy`） | 解析卷与配置，维护 dufs `Deployment` / `Service` / `HTTPRoute` / `Secret` / `NetworkPolicy` / 鉴权策略 / `ReferenceGrant`，根据活跃度伸缩副本并上报状态与 Events |
-| `volume` 控制器 | PVC、`Namespace` 标签、`FileServer`、算子 ConfigMap | 在带 `fileserver.scclabs.dev/enabled=true` 的命名空间为每个可服务 PVC 维护 `FileServer/pvc-<claim>` |
-| `activator`（可选） | 监听 HTTP 代理端口（默认 `:8082`） | 在 0 副本时接管 `HTTPRoute` 流量，自动写心跳唤醒并等待就绪后流式反向代理，同时追踪在途请求防止长传输中断 |
+| 路由编译器（`router` 控制器） | 每个副本，不参与选主 | 监听 `FileServer`、PVC、PV、带标签的 `Namespace` 与算子 ConfigMap，按命名空间重新编译路由并写入路由表；首次全量编译完成前 `/readyz` 失败 |
+| 路由器 HTTP 服务 | 每个副本，`--router-bind-address`（默认 `:8082`，`0` 关闭） | 匹配主机/路径、鉴权、CORS 预检、进程内服务或代理到后端 Pod，记录活跃度 |
+| `fileserver` 控制器 | 选主 + 分片 | 维护 `FileServer` 状态、创建或接管托管凭据 Secret、根据心跳（或 `alwaysOn`）拉起后端 Pod、处理自定义主机名冲突 |
+| `backend` 控制器 | 选主 + 分片 | 删除空闲或不再需要的后端 Pod，原因记为 `idle` / `outdated` / `orphaned` / `stopped` / `mode` / `terminated` |
+| `virtualwake` 控制器 | 选主 + 分片 | PVC 上的 `fileserver.scclabs.dev/last-active` 心跳变化时，为虚拟实例 `pvc-<claim>` 拉起后端 Pod |
+| `manager serve` | 后端 Pod 内 | 同一镜像的 `serve` 子命令：校验路由器令牌后用同一文件服务引擎服务挂载在 `/data/<name>` 的卷 |
 
-## 唤醒、保活与缩容
+`--controller=false` 可让副本只运行路由器；`--shard-count` / `--shard-index` 按命名空间 FNV 哈希把控制器拆分到多组副本（每个分片使用独立 Lease `fileserver.scclabs.dev-shard-<i>`）。
 
-当 `spec.suspend: true` 时强制缩容至 `0` 副本；否则当存在可挂载卷且满足以下任一条件时维持 `1` 副本：
+## 路由与访问地址
 
-1. `spec.alwaysOn: true`（常驻）；
-2. `activator` 存在当前在途请求（`InFlightTracker.IsActive`，并每 15 秒自动刷新心跳；HA 多副本下建议 `idleTimeout >= 1m`）；
-3. `now - 活跃时间 < idleTimeout`，活跃时间取以下三者最大值：
-   - `FileServer` 心跳注解 `fileserver.scclabs.dev/last-active`（RFC3339）；
-   - `status.lastActiveTime`；
-   - 运行中 Pod 的 dufs 访问日志里最后一条非健康检查请求的时间（Pod 运行期间至多每分钟读取一次；失败时递增 `fileserver_activity_probe_errors_total` 指标）。
-
-### Scale-from-Zero Activator
-
-启用 `config.activator.enabled=true` 后：
-
-- 当实例尚未 `Ready`、`wantUp == false`（缩容瞬间）或 `proxyAllTraffic: true` 时，`HTTPRoute` 将后端指向 `activator` Service；若跨命名空间，算子自动在 Activator 所在命名空间创建并清理按命名空间粒度的 `ReferenceGrant`。
-- 收到 HTTP / WebDAV 请求后，Activator 校验网关已发布并通过缓存索引定位目标 `FileServer`，直接拒绝已 `suspend`、空卷 `Idle` 或 `Failed` 实例（503）；对于 `External` 模式实例，在唤醒或代理前先 fail-closed 调用 `externalAuth.verifyURL` 校验权限；唤醒并轮询至 `Ready` 且后端 TCP 端口可达后执行无超时流式代理（`Proxy: nil`）。若浏览器 GET 超时返回自动刷新的等待页（HTTP 503 + `Retry-After: 2`），非浏览器客户端返回 504。
-
-## 生成的资源
-
-每个 `FileServer` 在本命名空间生成的资源均带 `OwnerReference` 级联删除，以及标签 `app.kubernetes.io/managed-by=fileserver`：
-
-| 资源 | 名称 | 说明 |
+| 模式 | 地址 | 匹配方式 |
 |---|---|---|
-| `Deployment` | `fileserver-files-<name>` | 单副本 dufs，`Recreate` 策略；超过 63 字符或含 `.` 时转换为合规 DNS 标签并追加 8 位哈希 |
-| `Service` | 同上 | 端口 `80` → 容器端口 `5000`（`http`） |
-| `HTTPRoute` | 同上 | 仅在配置了 Gateway 时创建；`Timeouts.Request: 0s` 支持大文件流式传输 |
-| `Secret` | `default` 实例为 `fileserver-credentials`，其余为 `fileserver-credentials-<name>` | 仅 Basic 模式且未指定 `spec.credentialsSecretRef` 时创建；凭据变更会自动更新 Pod 注解 `fileserver.scclabs.dev/credentials-hash` 触发滚动更新 |
-| `NetworkPolicy` | `fileserver-files-<name>` | 仅 `config.networkPolicy.enabled=true` 时创建；默认仅允许网关（及 Activator）访问 TCP `5000`，默认 `DenyAll` 出站 |
-| `AgentgatewayPolicy` / `SecurityPolicy` | `fileserver-files-<name>` | 仅 `External` 模式且配置了 `externalAuth.verifyURL` 时按 `externalAuth.provider` 创建，且受控制器 Watch 与调谐期漂移自愈保护 |
-| `ReferenceGrant` | `fileserver-activator-<ns>` | 仅跨命名空间指向 Activator 时在 Activator 命名空间创建，最后一个实例删除后自动清理 |
+| `Subdomain`（默认） | `https://<hostPrefix><name>-<namespace>-<hash>.<domain>/` | 主机名精确匹配；`<hash>` 为 `(namespace, name)` 的 8 位 base32 SHA-256，名称与命名空间按需截断以保证标签不超过 63 字符，`.` 替换为 `-` |
+| `Path` | `https://<domain><pathPrefix>/<namespace>/<name>/` | 主机为 `<domain>` 时按前两段路径精确匹配 `(namespace, name)`，不存在即 404，不回退到其他实例；缺少尾部 `/` 时 308 重定向 |
+| 自定义主机名 | `https://<spec.hostname>/` | 需 `config.gateway.allowCustomHostname: true`，且主机名须加入 Chart `httpRoute.extraHostnames`；多个实例声明同一主机名时最早创建者生效，其余进入 `Failed`（`HostnameConflict`） |
 
-### 访问地址与路由模式
+`config.gateway.port` 非 `443` 时 URL 追加 `:<port>`。`config.gateway.domain` 为空时所有显式实例进入 `Failed`（`GatewayUnconfigured`）。
 
-- **Subdomain 模式（默认）**：`default` 为 `https://<hostPrefix><namespace>.<domain>`，其余为 `https://<hostPrefix><name>-<namespace>.<domain>`（可通过 `spec.hostname` 覆盖）。
-- **Path 模式**：使用 `https://<domain><pathPrefix>/<namespace>`（`default`）或 `https://<domain><pathPrefix>/<namespace>/<name>`，并自动向 dufs 注入 `--path-prefix`；健康探针相应调整为 `<pathPrefix>/__dufs__/health`。
-- `config.gateway.port` 非 `443` 时在域名后追加 `:<port>`。
+## 执行模式
 
-## dufs Pod 规格
+`spec.executionMode`（缺省取 `config.dataPlane.defaultExecutionMode`，默认 `Auto`）决定数据面，实际结果写入 `status.executionMode`：
 
-dufs Pod 基于安全最小权限原则构建，并支持通过平台 `config.fileServer` 与 `FileServer.spec` 精细定制：
+| 模式 | 行为 |
+|---|---|
+| `Shared` | 每个卷都必须位于共享存储池，否则 `Failed`（`NotOnSharedPool`）。路由器以 `os.Root` 打开 `<pool.mountPath>/<目录>/<subPath>`，在进程内服务，无冷启动、无 Pod |
+| `IsolatedPod` | 首个请求或心跳时创建后端 Pod，路由器等待其就绪（`--wake-timeout`，默认 90 秒）后代理；超时返回 504，其他失败返回 503，均带 `Retry-After: 5` |
+| `Auto` | 所有卷都在共享存储池上时为 `Shared`，否则为 `IsolatedPod` |
+
+共享存储池匹配规则：PVC 已绑定 PV，且 PV 的 `spec.claimRef` **回指该 PVC**（命名空间与名称一致）；PV 的 `spec.csi.driver` 等于池的 `csiDriver`，且池的每个 `volumeAttributes` 键值都相等；卷目录取 `volumeAttributes[pathAttribute]`（未配置时为 PV 名），必须是不含 `.`/`..` 的干净相对路径。路由器 Pod 需通过 Chart `router.extraVolumes` / `router.extraVolumeMounts` 把池根目录挂载到 `mountPath`。
+
+## 后端 Pod 生命周期
+
+后端 Pod 是裸 Pod（无 Deployment、Service），名称 `fileserver-files-<name>`（超过 63 字符或含 `.` 时转换为合规 DNS 标签并追加 8 位哈希），标签 `app.kubernetes.io/managed-by=fileserver`、`app.kubernetes.io/component=backend`、`fileserver.scclabs.dev/instance=<pod>`。
+
+- **创建**：路由器在请求时、`fileserver` 控制器在显式实例心跳有效或 `alwaysOn` 时、`virtualwake` 控制器在 PVC 心跳有效时调用同一逻辑创建 Pod。Pod 带随机 `fileserver.scclabs.dev/nonce`，令牌为集群种子（算子命名空间 Secret `fileserver-seed`）对 `<ns>/<pod>/<nonce>` 的 HMAC 摘要，存放在 Pod 拥有的 Secret `<pod>-<nonce>` 中；`config.networkPolicy.enabled` 时同名 `NetworkPolicy` 只允许路由器 Pod 访问 TCP `5000`。Pod 的属主为 `FileServer`，虚拟实例为 PVC，删除属主即级联删除。
+- **活跃度**：路由器记录每个实例的在途请求与最近请求时间，每 20 秒把 `fileserver.scclabs.dev/last-active` 写回 Pod 注解（有在途请求时持续刷新，长传输不会被误删）。
+- **回收**：`backend` 控制器取 Pod 创建时间、Pod 活跃注解与实例心跳三者最大值，超过 `idleTimeout` 删除（`alwaysOn` 除外）；配置变化（`fileserver.scclabs.dev/config-hash` 不一致）、实例被删除、`suspend`/失败、改为 `Shared` 或无卷、Pod 已终止时也会删除。下次请求自动按新配置重建。
 
 | 项 | 默认值与可配置项 |
 |---|---|
-| 挂载布局 | 默认 `1Mi` `emptyDir` 挂 `/data`，各 PVC 挂 `/data/<name>`；`mountAtRoot: true` 且仅 1 卷时直接挂 `/data` |
-| 能力开关 | 默认等同 `--allow-all --enable-cors`；支持独立控制 `allowUpload`/`allowDelete`/`allowSearch`/`allowArchive`/`allowSymlink`/`enableCORS` 与 `--hidden` 隐藏模式 |
-| 运行身份 | 默认 `runAsUser/runAsGroup/fsGroup = 1000`、`fsGroupChangePolicy: OnRootMismatch`、`runAsNonRoot: true`；支持平台默认 → PVC 注解 → `spec.pod.securityContext` 逐级覆盖 |
-| 探针与加固 | 同时配置 `readinessProbe` 与 `livenessProbe`（`/__dufs__/health`），`readOnlyRootFilesystem: true`，丢弃全部 capabilities，禁用 SA Token 自动挂载 |
-| 资源与调度 | 默认 requests `100m` / `128Mi`，limits `1` CPU / `1Gi`；可定制 `resources`、`nodeSelector`、`tolerations`、`affinity`、`priorityClassName`、`imagePullSecrets`、`terminationGracePeriodSeconds` |
+| 镜像与命令 | `config.fileServer.image`，为空时使用算子镜像（Chart 注入 `OPERATOR_IMAGE`）；参数 `serve`，配置经环境变量 `FILESERVER_SPEC` 传入，令牌经 `FILESERVER_TOKEN` 引用 Secret |
+| 挂载布局 | `1Mi` `emptyDir` 作为 `/data` 根，各 PVC 挂到 `/data/<name>`（`subPath` 与 `readOnly` 直接作用于卷挂载） |
+| 运行身份 | `runAsUser/runAsGroup/fsGroup = 1000`、`runAsNonRoot: true`、`fsGroupChangePolicy: OnRootMismatch`、`seccompProfile: RuntimeDefault`；可经 `config.fileServer.pod.securityContext` 与 `spec.pod.securityContext` 覆盖，平台未放开时禁止 `runAsNonRoot: false` 或 `runAsUser: 0` |
+| 加固 | `readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、丢弃全部 capabilities、不挂载 SA Token、`enableServiceLinks: false` |
+| 探针 | 独立健康端口 `5001` 的 `/healthz`（readiness 每 1 秒，liveness 每 15 秒） |
+| 资源与调度 | 默认 requests `50m` / `64Mi`，limits `2` CPU / `512Mi`；可定制 `resources`、`nodeSelector`、`tolerations`、`affinity`、`priorityClassName`（禁止 `system-*`）、`imagePullSecrets`、`terminationGracePeriodSeconds` |
 
-## 鉴权模式
+## 鉴权
 
-| 模式 | dufs 鉴权 | 网关侧 |
-|---|---|---|
-| `Basic`（默认） | 主账号 `username:password`（环境变量 `DUFS_PASSWORD`），若 Secret 含 `readOnlyPassword` 额外附加只读账号规则（`DUFS_RO_PASSWORD`） | 无额外要求 |
-| `External` | 不校验身份，仅执行路径读写规则 | 必须由网关做鉴权，否则 fail-closed |
+路由器在服务或代理前完成鉴权，并剥离客户端伪造的内部头（`X-Fileserver-Token`、`X-Fileserver-Access`、`X-Forwarded-Prefix`）及 `Authorization`。
 
-`External` 模式下遵循 fail-closed 与漂移自愈原则：
+| 模式 | 行为 |
+|---|---|
+| `Basic`（默认） | 凭据 Secret 必须为 `kubernetes.io/basic-auth` 类型且带标签 `fileserver.scclabs.dev/allow-credentials=true`（算子缓存只读取此类 Secret）。`username`（缺省 `fileserver`）/`password` 为读写账号，可选 `readOnlyUsername`（缺省 `fileserver-ro`）/`readOnlyPassword` 为只读账号；密码以 SHA-256 摘要常量时间比较。同一客户端 IP（取 `X-Forwarded-For` 最后一跳）每分钟失败 10 次后返回 429 + `Retry-After: 60` |
+| `External` | 向 `externalAuth.verifyURL + verifyPath` 发送 `GET`，转发 `forwardHeaders`（默认 `Authorization`、`Cookie`、`X-Api-Key`）、模板化的 `requestHeaders`（`${namespace}`、`${name}`、`${accessMode}`=`ro`/`rw`、`${hostname}`）以及 `X-Forwarded-Host/Method/Uri/Proto`。2xx 放行并把 `passResponseHeaders` 传给后端；401/403 原样返回客户端；其他响应或超时一律 503。成功结果按凭据与路由缓存 `cacheTTL`（默认 5 秒） |
 
-- 支持 `Agentgateway`（`agentgateway.dev/v1alpha1` `AgentgatewayPolicy`，`FailClosed`，支持 `addRequestHeaders` 静态注入租户/Scope 头）与 `EnvoyGateway`（`gateway.envoyproxy.io/v1alpha1` `SecurityPolicy`，`failOpen: false`，转发 `Authorization`/`X-Api-Key` 与 `Host` 至 `extAuth.http.path` 前缀并回传 `headersToBackend`，不注入静态头；跨命名空间时自动创建 `ReferenceGrant`），切换 Provider 时先应用新策略再清理旧策略。
-- 控制器在 Watch 与 `isConverged` 中持续校验外部鉴权策略是否存在与一致，一旦被误删或篡改立即自动重建；切换鉴权模式或 Provider 时始终按「`ReferenceGrant`/`NetworkPolicy`/鉴权策略 → `Deployment` → `HTTPRoute`」顺序生效，保证全程 fail-closed。
-- 若未配置 `verifyURL` 也未配置 `config.gateway.labels`/`annotations`，或 `authMode` 非法，实例立即进入 `Failed`，删除路由与策略并缩容至 `0`。
+- **fail-closed**：`External` 模式在没有 `verifyURL` 时实例进入 `Failed`（`ExternalAuthUnconfigured`），路由器对其所有请求返回 503，绝不放行。
+- **只读访问**：只读账号、所有卷均只读的 `External` 请求只允许 `GET`/`HEAD`/`OPTIONS`/`PROPFIND`，写方法返回 403。
+- **CORS 预检**：`capabilities.enableCORS` 为真时，带 `Origin` 的 `OPTIONS` 预检在鉴权前直接应答。
+- **后端令牌**：路由器以 `X-Fileserver-Token` 携带 Pod 令牌、`X-Fileserver-Access` 携带访问级别；后端常量时间校验令牌，不匹配返回 403。
+
+## 文件服务引擎
+
+`Shared` 与 `IsolatedPod` 共用 `internal/fileserve`：
+
+- 每个挂载打开一个 `os.Root`，所有文件访问都在内核层限制于该目录内，`..`、绝对路径与越界符号链接都无法逃逸；默认不跟随符号链接（`allowSymlink` 需平台先开启）。
+- HTTP：`GET`/`HEAD` 支持 `Range` 与 `ETag`；目录列表（HTML 或 `?json`）、`?q=<关键字>` 搜索（`allowSearch`）、`?zip` 打包下载（`allowArchive`）。
+- WebDAV：`PROPFIND`（`Depth: infinity` 返回 403，缺省按 `1` 处理）、`PROPPATCH`、`MKCOL`、`PUT`（临时文件 + 原子重命名）、`DELETE`、`COPY`、`MOVE`、`LOCK`/`UNLOCK`；写操作受 `allowUpload`/`allowDelete`、只读挂载与访问级别约束。
+- `hidden` 通配模式（匹配单个文件名）在列表、`PROPFIND`、搜索与打包中隐藏，直接访问返回 404。
+- 多卷时根目录为只读虚拟目录，各卷位于 `/<name>/`；单卷且 `mountAtRoot` 生效时直接位于 `/`。
+
+## 网络隔离
+
+`config.networkPolicy.enabled: true` 时，每个后端 Pod 获得一条 `NetworkPolicy`：入站只允许 `routerNamespace` 中匹配 `routerPodLabels` 的 Pod 访问 TCP `5000`（Chart 默认填入 Release 命名空间与算子 Pod 选择标签）；`egressPolicy: DenyAll`（默认）同时拒绝全部出站，`AllowAll` 不限制出站。算子自身可通过 Chart `operatorNetworkPolicy` 限制入站。
 
 ## 相关文档
 

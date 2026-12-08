@@ -1,16 +1,16 @@
 apiVersion: v2
 name: fileserver
-description: Kubernetes 按需文件服务算子，基于 dufs 将项目共享存储卷暴露为 HTTPS/WebDAV 服务并支持空闲缩容至 0
+description: Kubernetes 文件服务算子：共享路由数据面以 HTTPS/WebDAV 暴露项目存储卷，按需启动隔离后端 Pod
 home: https://github.com/scclabs/fileserver
 sources:
   - https://github.com/scclabs/fileserver
 type: application
-version: 0.7.0
-appVersion: "0.7.0"
+version: 1.0.0
+appVersion: "1.0.0"
 keywords:
   - kubernetes
   - operator
   - file-server
-  - dufs
+  - webdav
 annotations:
   org.opencontainers.image.source: https://github.com/scclabs/fileserver

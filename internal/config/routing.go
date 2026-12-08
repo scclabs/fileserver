@@ -18,6 +18,7 @@ package config
 
 import (
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -61,64 +62,104 @@ func BoundedDNSLabel(s string) string {
 	return prefix + "-" + hex.EncodeToString(sum[:])[:8]
 }
 
-// WorkloadName names the Deployment, Service, HTTPRoute, and NetworkPolicy of a file server.
-// It is also a label value and a DNS label, so it is at most 63 characters.
+// WorkloadName names the isolated backend Pod (and its token Secret and
+// NetworkPolicy) of a file server. It is a DNS label of at most 63 characters.
 func WorkloadName(fsName string) string { return BoundedDNSLabel("fileserver-files-" + fsName) }
 
 // PodVolumeName names the pod volume of a claim (a DNS label).
 func PodVolumeName(claim string) string { return BoundedDNSLabel("v-" + claim) }
 
-// SecretName returns the credentials Secret name of a FileServer.
-// The default file server keeps the historic name; every other one gets its own Secret.
+// SecretName returns the credentials Secret name of a file server.
 func SecretName(fsName string) string {
-	if fsName == v1.DefaultName {
-		return v1.SecretName
+	if fsName == legacyDefaultName {
+		// v0.x named the Secret of its "default" FileServer without a suffix;
+		// keep it so upgrades keep the password.
+		return legacySecretName
 	}
-	return BoundedName(v1.SecretName+"-"+fsName, 253)
+	return BoundedName(v1.SecretNamePrefix+fsName, 253)
 }
 
-// HostLabel returns the first DNS label of a file server's host in Subdomain mode:
-// <prefix><namespace> for the default file server, <prefix><name>-<namespace>
-// otherwise, bounded to 63 characters.
+const (
+	legacyDefaultName = "default"
+	legacySecretName  = "fileserver-credentials"
+)
+
+var hostHash = base32.HexEncoding.WithPadding(base32.NoPadding)
+
+// HostLabel returns the first DNS label of a file server's host in Subdomain
+// mode: <prefix><name>-<namespace>-<hash>, where name and namespace are
+// truncated so the label fits 63 characters and the 8 character hash of
+// namespace and name keeps every pair distinct (dots become '-').
 func HostLabel(prefix, fsName, namespace string) string {
-	if fsName == v1.DefaultName {
-		return BoundedDNSLabel(prefix + namespace)
+	sum := sha256.Sum256([]byte(namespace + "\x00" + fsName))
+	hash := strings.ToLower(hostHash.EncodeToString(sum[:]))[:8]
+	budget := 63 - len(prefix) - len(hash) - 2
+	name := strings.ReplaceAll(fsName, ".", "-")
+	ns := namespace
+	for len(name)+len(ns) > budget {
+		if len(name) >= len(ns) {
+			name = name[:len(name)-1]
+		} else {
+			ns = ns[:len(ns)-1]
+		}
 	}
-	return BoundedDNSLabel(prefix + fsName + "-" + namespace)
+	name = strings.Trim(name, "-")
+	ns = strings.Trim(ns, "-")
+	parts := []string{}
+	for _, p := range []string{name, ns, hash} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return prefix + strings.Join(parts, "-")
 }
 
-// RouteHost returns the hostname used in the HTTPRoute and external URL for fs.
-// An unpublished Gateway returns ""; otherwise spec.hostname wins when
-// allowCustomHostname is enabled, Path mode uses gateway.domain, and Subdomain
-// mode prepends HostLabel.
+// RouteHost returns the host a file server is served on, or "" when the
+// config names no domain. A custom hostname wins when allowed.
 func RouteHost(cfg *Config, fs *v1.FileServer) string {
+	return routeHost(cfg, fs.Namespace, fs.Name, fs.Spec.Hostname)
+}
+
+func routeHost(cfg *Config, ns, name, custom string) string {
 	if !cfg.Gateway.Published() {
 		return ""
 	}
-	if fs.Spec.Hostname != "" && cfg.Gateway.AllowCustomHostname {
-		return fs.Spec.Hostname
+	if custom != "" && cfg.Gateway.AllowCustomHostname {
+		return custom
 	}
 	if cfg.Gateway.RoutingMode == RoutingModePath {
 		return cfg.Gateway.Domain
 	}
-	return cfg.Gateway.Host(HostLabel(cfg.FileServer.HostPrefix, fs.Name, fs.Namespace))
+	return HostLabel(cfg.FileServer.HostPrefix, name, ns) + "." + cfg.Gateway.Domain
 }
 
-// RoutePathPrefix returns the HTTPRoute path prefix in Path routing mode, or "" in Subdomain mode.
+// PathBase returns the path every route shares in Path mode: the configured
+// prefix, or "".
+func (g Gateway) PathBase() string { return strings.TrimSuffix(g.PathPrefix, "/") }
+
+// RoutePathPrefix returns the URL path prefix of a file server (without the
+// trailing slash): /<pathPrefix>/<namespace>/<name> in Path mode, "" otherwise
+// and for custom hostnames.
 func RoutePathPrefix(cfg *Config, fs *v1.FileServer) string {
-	if cfg.Gateway.RoutingMode != RoutingModePath {
+	return routePathPrefix(cfg, fs.Namespace, fs.Name, fs.Spec.Hostname)
+}
+
+func routePathPrefix(cfg *Config, ns, name, custom string) string {
+	if cfg.Gateway.RoutingMode != RoutingModePath || (custom != "" && cfg.Gateway.AllowCustomHostname) {
 		return ""
 	}
-	base := strings.TrimSuffix(cfg.Gateway.PathPrefix, "/")
-	if fs.Name == v1.DefaultName {
-		return base + "/" + fs.Namespace
-	}
-	return base + "/" + fs.Namespace + "/" + fs.Name
+	return cfg.Gateway.PathBase() + "/" + ns + "/" + name
 }
 
-// ExternalURL returns the full HTTPS URL for fs, or "" when no host can be constructed.
+// ExternalURL returns the full HTTPS URL of a file server (with a trailing
+// slash), or "" when no host can be constructed.
 func ExternalURL(cfg *Config, fs *v1.FileServer) string {
-	host := RouteHost(cfg, fs)
+	return URLFor(cfg, fs.Namespace, fs.Name, fs.Spec.Hostname)
+}
+
+// URLFor returns the URL of the file server ns/name with an optional custom hostname.
+func URLFor(cfg *Config, ns, name, custom string) string {
+	host := routeHost(cfg, ns, name, custom)
 	if host == "" {
 		return ""
 	}
@@ -126,6 +167,5 @@ func ExternalURL(cfg *Config, fs *v1.FileServer) string {
 	if cfg.Gateway.Port != 0 && cfg.Gateway.Port != 443 {
 		u += fmt.Sprintf(":%d", cfg.Gateway.Port)
 	}
-	u += RoutePathPrefix(cfg, fs)
-	return u
+	return u + routePathPrefix(cfg, ns, name, custom) + "/"
 }

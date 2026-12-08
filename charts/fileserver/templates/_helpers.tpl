@@ -22,9 +22,9 @@
 {{- printf "%s-config" (include "fileserver.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
-{{/* Name of the Activator Service. */}}
-{{- define "fileserver.activatorServiceName" -}}
-{{- .Values.config.activator.serviceName | default (printf "%s-activator" (include "fileserver.fullname" . | trunc 53 | trimSuffix "-")) | trunc 63 | trimSuffix "-" }}
+{{/* Name of the router Service and HTTPRoute. */}}
+{{- define "fileserver.routerName" -}}
+{{- printf "%s-router" (include "fileserver.fullname" . | trunc 56 | trimSuffix "-") }}
 {{- end }}
 
 {{/* Name of the Metrics Service. */}}

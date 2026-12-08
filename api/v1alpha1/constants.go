@@ -16,53 +16,47 @@ limitations under the License.
 
 package v1alpha1
 
-// The names and keys below are a contract with the clients that create and
-// wake file servers, and with the volumes they serve.
+// The names and keys below are the operator's own public contract. The
+// operator hard-codes no label, annotation or header of any other project;
+// platform-specific selectors are configured in the operator config.
 const (
-	// DefaultName is the name of the file server a client creates in a namespace.
-	DefaultName = "default"
-	// SecretName is the Secret that holds the basic auth username and password
-	// of a file server. The operator creates it in the file server's namespace.
-	SecretName = "fileserver-credentials"
+	// SecretNamePrefix prefixes the generated Basic credentials Secret of a
+	// file server: fileserver-credentials-<name>.
+	SecretNamePrefix = "fileserver-credentials-"
 	// SecretReadOnlyUsernameKey is the optional Secret data key for a read-only Basic user.
 	SecretReadOnlyUsernameKey = "readOnlyUsername"
 	// SecretReadOnlyPasswordKey is the optional Secret data key for a read-only Basic password.
 	SecretReadOnlyPasswordKey = "readOnlyPassword"
-	// AnnotationLastActive is a client heartbeat on a FileServer (RFC3339).
-	// The file server runs while the heartbeat is recent.
+
+	// AnnotationLastActive is a client heartbeat (RFC3339). On a FileServer it
+	// wakes that file server; on a PersistentVolumeClaim it wakes the virtual
+	// per-claim file server pvc-<claim>; on a backend Pod it records traffic.
 	AnnotationLastActive = "fileserver.scclabs.dev/last-active"
-	// LabelExposeFileServer is the shared exposure contract owned by kubeport.
-	// The value "false" keeps an otherwise eligible ReadWriteMany claim out of
-	// automatic discovery; explicit volumes lists may still serve it.
-	LabelExposeFileServer = "kubeport.scclabs.dev/expose-fileserver"
-	// LabelTrash is the voltrash contract: a PersistentVolumeClaim labelled
-	// voltrash.scclabs.dev/trash=true is in the trash. File servers never serve
-	// it, even when it is listed explicitly.
-	LabelTrash = "voltrash.scclabs.dev/trash"
-	// LabelAutoFileServer on a Namespace (value "true") makes the operator
-	// create one FileServer per servable ReadWriteMany claim of the namespace,
-	// named AutoFileServerPrefix+<claim> and owned by the claim.
-	LabelAutoFileServer = "fileserver.scclabs.dev/enabled"
-	// AutoFileServerPrefix is the name prefix of the per-claim file servers.
-	AutoFileServerPrefix = "pvc-"
-	// AnnotationReadOnly marks a PersistentVolumeClaim (with value "true") so
-	// file servers mount and serve it read-only.
+	// AnnotationReadOnly marks a PersistentVolumeClaim (value "true") so file
+	// servers serve it read-only.
 	AnnotationReadOnly = "fileserver.scclabs.dev/read-only"
 	// AnnotationSubPath restricts serving a PersistentVolumeClaim to a relative
 	// sub-directory inside the claim.
 	AnnotationSubPath = "fileserver.scclabs.dev/subpath"
-	// AnnotationRunAsUser overrides the dufs container UID from a PVC annotation
-	// when not explicitly set in FileServer.spec.pod.securityContext.
-	AnnotationRunAsUser = "fileserver.scclabs.dev/run-as-user"
-	// AnnotationRunAsGroup overrides the dufs container GID from a PVC annotation
-	// when not explicitly set in FileServer.spec.pod.securityContext.
-	AnnotationRunAsGroup = "fileserver.scclabs.dev/run-as-group"
-	// AnnotationFSGroup overrides the dufs pod fsGroup from a PVC annotation
-	// when not explicitly set in FileServer.spec.pod.securityContext.
-	AnnotationFSGroup = "fileserver.scclabs.dev/fs-group"
 
-	// ConditionReady reports whether the FileServer workload is ready to serve requests.
+	// LabelExclude (value "true") on a PersistentVolumeClaim means it is never
+	// served, not even when listed explicitly.
+	LabelExclude = "fileserver.scclabs.dev/exclude"
+	// LabelAutoExpose (value "false") on a PersistentVolumeClaim keeps it out
+	// of automatic discovery and virtual per-claim file servers; explicit
+	// mounts may still serve it.
+	LabelAutoExpose = "fileserver.scclabs.dev/auto-expose"
+	// LabelAllowCredentials (value "true") on a Secret authorizes the operator
+	// to read it as the Basic credentials of spec.credentialsSecretRef. Only
+	// Secrets carrying it are watched by the operator.
+	LabelAllowCredentials = "fileserver.scclabs.dev/allow-credentials"
+	// LabelAutoFileServer on a Namespace (value "true") serves every eligible
+	// ReadWriteMany claim of the namespace as the virtual file server
+	// pvc-<claim>, without creating any object until it is used.
+	LabelAutoFileServer = "fileserver.scclabs.dev/enabled"
+	// AutoFileServerPrefix is the name prefix of the virtual per-claim file servers.
+	AutoFileServerPrefix = "pvc-"
+
+	// ConditionReady reports whether the FileServer is ready to serve requests.
 	ConditionReady = "Ready"
-	// ConditionRouteAccepted reports whether the Gateway accepted and resolved the HTTPRoute.
-	ConditionRouteAccepted = "RouteAccepted"
 )

@@ -244,9 +244,9 @@ func expand(tpl string, rt *route.Route, access string) string {
 
 // verify returns the response headers to pass on (status 0 = allowed), or
 // the status to send to the client and a body.
-func (f *forwardAuth) verify(ctx context.Context, ea *config.ExternalAuth, rt *route.Route, r *http.Request, access string) (http.Header, int, []byte) {
+func (f *forwardAuth) verify(ctx context.Context, cfgVer uint64, ea *config.ExternalAuth, rt *route.Route, r *http.Request, access string) (http.Header, int, []byte) {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s", ea.VerifyURL, rt.Key, rt.Host, access)
+	_, _ = fmt.Fprintf(h, "%d\x00%s\x00%s\x00%s\x00%s\x00%s", cfgVer, ea.VerifyURL, ea.VerifyPath, rt.Key, rt.Host, access)
 	for _, name := range ea.ForwardHeaders {
 		for _, v := range r.Header.Values(name) {
 			_, _ = fmt.Fprintf(h, "\x00%s=%s", name, v)

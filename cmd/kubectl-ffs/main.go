@@ -295,6 +295,10 @@ func (a *app) resolve(ctx context.Context, cl client.Client, ns, name string) (*
 		}
 		return nil, err
 	}
+	cfg, _ := a.platformConfig(ctx, cl)
+	if !route.AutoServable(cfg, pvc) {
+		return nil, fmt.Errorf("PVC %s/%s is not eligible for a virtual file server", ns, claim)
+	}
 	return &target{pvc: pvc, ns: ns, nm: name}, nil
 }
 

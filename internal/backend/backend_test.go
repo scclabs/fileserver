@@ -17,19 +17,29 @@ limitations under the License.
 package backend
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"go.uber.org/goleak"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
@@ -233,6 +243,16 @@ func TestPodForCustomization(t *testing.T) {
 	}
 	if got := ps.Containers[0].Resources.Limits.Memory().String(); got != "1Gi" {
 		t.Errorf("memory limit = %s", got)
+	}
+	// Per-key merge preserves unspecified default requests and limits.
+	if got := ps.Containers[0].Resources.Requests.Cpu().String(); got != "50m" {
+		t.Errorf("default cpu request dropped: %s", got)
+	}
+	if got := ps.Containers[0].Resources.Requests.Memory().String(); got != "64Mi" {
+		t.Errorf("default memory request dropped: %s", got)
+	}
+	if got := ps.Containers[0].Resources.Limits.Cpu().String(); got != "2" {
+		t.Errorf("default cpu limit dropped: %s", got)
 	}
 	// Mutating the pod must not change the route.
 	ps.NodeSelector["zone"] = "b"
@@ -461,5 +481,83 @@ func TestHandlerAccessAndPrefix(t *testing.T) {
 	rec = do(http.MethodGet, "/", "", "/files/ns/name", "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/files/ns/name/") {
 		t.Errorf("root listing does not use the prefix: %s", rec.Body.String())
+	}
+}
+
+func TestManagerEnsureOrderAndRollback(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse([]byte(`
+gateway:
+  domain: files.example.com
+fileServer:
+  image: example.com/fs:1
+networkPolicy:
+  enabled: true
+  routerNamespace: fileserver-system
+  routerPodLabels:
+    control-plane: controller-manager
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := testRoute(cfg)
+	seed := []byte("0123456789abcdef0123456789abcdef")
+
+	var order []string
+	cl := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			switch obj.(type) {
+			case *corev1.Pod:
+				order = append(order, "Pod")
+			case *networkingv1.NetworkPolicy:
+				order = append(order, "NetworkPolicy")
+			case *corev1.Secret:
+				order = append(order, "Secret")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}).Build()
+	mgr := &Manager{Client: cl, Reader: cl, Seed: seed}
+	pod, err := mgr.Ensure(context.Background(), cfg, rt)
+	if err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	if !slices.Equal(order, []string{"Pod", "NetworkPolicy", "Secret"}) {
+		t.Fatalf("creation order = %v, want [Pod NetworkPolicy Secret]", order)
+	}
+	if pod.Annotations[AnnotationNonce] == "" {
+		t.Fatal("expected nonce on created pod")
+	}
+
+	boom := errors.New("boom")
+	for _, failKind := range []string{"NetworkPolicy", "Secret"} {
+		t.Run("rollback_on_"+failKind+"_error", func(t *testing.T) {
+			c2 := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					switch obj.(type) {
+					case *networkingv1.NetworkPolicy:
+						if failKind == "NetworkPolicy" {
+							return boom
+						}
+					case *corev1.Secret:
+						if failKind == "Secret" {
+							return boom
+						}
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).Build()
+			m2 := &Manager{Client: c2, Reader: c2, Seed: seed}
+			if _, err := m2.Ensure(context.Background(), cfg, rt); !errors.Is(err, boom) {
+				t.Fatalf("err = %v, want boom", err)
+			}
+			gotPod := &corev1.Pod{}
+			if err := c2.Get(context.Background(), PodKey(rt.Key), gotPod); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected pod rollback on %s failure, got err=%v", failKind, err)
+			}
+		})
 	}
 }

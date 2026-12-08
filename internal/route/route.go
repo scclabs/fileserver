@@ -300,7 +300,7 @@ func (r *Route) explicitMounts(ctx context.Context, cfg *config.Config, rd Reade
 			r.skip(s.ClaimName, v1.SkippedReasonTerminating)
 			continue
 		}
-		pv, err := boundPV(ctx, rd, pvc)
+		pv, err := BoundPV(ctx, rd, pvc)
 		if err != nil {
 			return err
 		}
@@ -344,7 +344,7 @@ func (r *Route) discoverMounts(ctx context.Context, cfg *config.Config, rd Reade
 		if !AutoServable(cfg, pvc) || (selector != nil && !selector.Matches(klabels.Set(pvc.Labels))) {
 			continue
 		}
-		pv, err := boundPV(ctx, rd, pvc)
+		pv, err := BoundPV(ctx, rd, pvc)
 		if err != nil {
 			return err
 		}
@@ -359,8 +359,10 @@ func (r *Route) discoverMounts(ctx context.Context, cfg *config.Config, rd Reade
 	return nil
 }
 
-func boundPV(ctx context.Context, rd Reader, pvc *corev1.PersistentVolumeClaim) (*corev1.PersistentVolume, error) {
-	if pvc.Spec.VolumeName == "" {
+// BoundPV returns the PersistentVolume bound back to pvc, or nil if pvc is not
+// bound or the PV's claimRef does not match pvc's identity.
+func BoundPV(ctx context.Context, rd Reader, pvc *corev1.PersistentVolumeClaim) (*corev1.PersistentVolume, error) {
+	if pvc.Spec.VolumeName == "" || (pvc.Status.Phase != "" && pvc.Status.Phase != corev1.ClaimBound) {
 		return nil, nil
 	}
 	pv := &corev1.PersistentVolume{}
@@ -370,8 +372,12 @@ func boundPV(ctx context.Context, rd Reader, pvc *corev1.PersistentVolumeClaim) 
 		}
 		return nil, err
 	}
-	if ref := pv.Spec.ClaimRef; ref == nil || ref.Namespace != pvc.Namespace || ref.Name != pvc.Name {
+	ref := pv.Spec.ClaimRef
+	if ref == nil || ref.Namespace != pvc.Namespace || ref.Name != pvc.Name {
 		// Only a volume bound back to this claim may be served from a pool.
+		return nil, nil
+	}
+	if ref.UID != "" && pvc.UID != "" && ref.UID != pvc.UID {
 		return nil, nil
 	}
 	return pv, nil

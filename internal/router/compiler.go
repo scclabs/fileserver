@@ -84,16 +84,9 @@ func CompileNamespace(ctx context.Context, cfg *config.Config, rd client.Reader,
 		if explicit[route.VirtualName(pvc.Name)] || !route.AutoServable(cfg, pvc) {
 			continue
 		}
-		var pv *corev1.PersistentVolume
-		if pvc.Spec.VolumeName != "" {
-			p := &corev1.PersistentVolume{}
-			if err := rd.Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, p); err == nil {
-				if ref := p.Spec.ClaimRef; ref != nil && ref.Namespace == ns && ref.Name == pvc.Name {
-					pv = p
-				}
-			} else if !apierrors.IsNotFound(err) {
-				return nil, err
-			}
+		pv, err := route.BoundPV(ctx, rd, pvc)
+		if err != nil {
+			return nil, err
 		}
 		if r := route.CompileVirtual(cfg, pvc, pv); r != nil {
 			out = append(out, r)

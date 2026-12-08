@@ -77,7 +77,7 @@ func Resolve(ctx context.Context, c client.Reader, cfg *config.Config, k route.K
 	if err := c.Get(ctx, types.NamespacedName{Name: k.Namespace}, ns); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	if ns.Labels[v1.LabelAutoFileServer] != labelTrue || len(k.Name) <= len(v1.AutoFileServerPrefix) {
+	if ns.Labels[v1.LabelAutoFileServer] != labelTrue || !ns.DeletionTimestamp.IsZero() || len(k.Name) <= len(v1.AutoFileServerPrefix) {
 		return nil, nil
 	}
 	claim := k.Name[len(v1.AutoFileServerPrefix):]
@@ -85,16 +85,9 @@ func Resolve(ctx context.Context, c client.Reader, cfg *config.Config, k route.K
 	if err := c.Get(ctx, types.NamespacedName{Namespace: k.Namespace, Name: claim}, pvc); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	var pv *corev1.PersistentVolume
-	if pvc.Spec.VolumeName != "" {
-		p := &corev1.PersistentVolume{}
-		if err := c.Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, p); err == nil {
-			if ref := p.Spec.ClaimRef; ref != nil && ref.Namespace == pvc.Namespace && ref.Name == pvc.Name {
-				pv = p
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return nil, err
-		}
+	pv, err := route.BoundPV(ctx, c, pvc)
+	if err != nil {
+		return nil, err
 	}
 	return route.CompileVirtual(cfg, pvc, pv), nil
 }
@@ -211,8 +204,9 @@ func (r *BackendReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Named("backend").
 		For(&corev1.Pod{}, builder.WithPredicates(shard, predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool {
+				newPod, ok := e.ObjectNew.(*corev1.Pod)
 				return e.ObjectOld.GetAnnotations()[v1.AnnotationLastActive] == e.ObjectNew.GetAnnotations()[v1.AnnotationLastActive] ||
-					e.ObjectNew.(*corev1.Pod).Status.Phase == corev1.PodFailed
+					(ok && (newPod.Status.Phase == corev1.PodFailed || newPod.Status.Phase == corev1.PodSucceeded))
 			},
 		})).
 		Watches(&v1.FileServer{}, byFS, builder.WithPredicates(shard)).

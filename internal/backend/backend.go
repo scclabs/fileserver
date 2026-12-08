@@ -141,7 +141,12 @@ func PodFor(cfg *config.Config, r *route.Route) (*corev1.Pod, string) {
 		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("512Mi")},
 	}
 	if ps.Resources != nil {
-		resources = *ps.Resources.DeepCopy()
+		if len(ps.Resources.Requests) > 0 {
+			maps.Copy(resources.Requests, ps.Resources.Requests)
+		}
+		if len(ps.Resources.Limits) > 0 {
+			maps.Copy(resources.Limits, ps.Resources.Limits)
+		}
 	}
 	uid, gid, fsg := int64(1000), int64(1000), int64(1000)
 	nonRoot := true
@@ -269,6 +274,13 @@ func (m *Manager) Ensure(ctx context.Context, cfg *config.Config, r *route.Route
 		return nil, err
 	}
 	podRef := metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: want.Name, UID: want.UID}
+	if cfg.NetworkPolicy.Enabled {
+		np := networkPolicy(cfg, want, companionName(want.Name, n), podRef)
+		if err := m.Client.Create(ctx, np); err != nil && !apierrors.IsAlreadyExists(err) {
+			_ = m.Delete(ctx, want)
+			return nil, fmt.Errorf("create backend network policy: %w", err)
+		}
+	}
 	sec := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: secretName, Namespace: want.Namespace, Labels: Labels(want.Name),
@@ -278,13 +290,8 @@ func (m *Manager) Ensure(ctx context.Context, cfg *config.Config, r *route.Route
 		Data: map[string][]byte{tokenKey: []byte(Token(m.Seed, want.Namespace, want.Name, n))},
 	}
 	if err := m.Client.Create(ctx, sec); err != nil && !apierrors.IsAlreadyExists(err) {
+		_ = m.Delete(ctx, want)
 		return nil, fmt.Errorf("create backend token secret: %w", err)
-	}
-	if cfg.NetworkPolicy.Enabled {
-		np := networkPolicy(cfg, want, companionName(want.Name, n), podRef)
-		if err := m.Client.Create(ctx, np); err != nil && !apierrors.IsAlreadyExists(err) {
-			return nil, fmt.Errorf("create backend network policy: %w", err)
-		}
 	}
 	return want, nil
 }
@@ -300,9 +307,11 @@ func IsReplacing(err error) bool { _, ok := err.(replacingError); return ok }
 
 // Delete deletes a backend Pod (only that exact Pod).
 func (m *Manager) Delete(ctx context.Context, pod *corev1.Pod) error {
-	uid := pod.UID
-	err := m.Client.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}},
-		client.Preconditions{UID: &uid}, client.PropagationPolicy(metav1.DeletePropagationBackground))
+	opts := []client.DeleteOption{client.PropagationPolicy(metav1.DeletePropagationBackground)}
+	if uid := pod.UID; uid != "" {
+		opts = append(opts, client.Preconditions{UID: &uid})
+	}
+	err := m.Client.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}}, opts...)
 	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 		return nil
 	}

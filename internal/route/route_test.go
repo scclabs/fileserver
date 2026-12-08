@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -961,6 +962,59 @@ func TestResolvePodMerge(t *testing.T) {
 	cfg.FileServer.Pod.SecurityContext.RunAsNonRoot = &fa
 	if _, err := resolvePod(cfg, &v1.FileServerPodSpec{SecurityContext: &v1.FileServerSecurityContext{RunAsUser: new(int64)}}); err != nil {
 		t.Errorf("platform allowing root: %v", err)
+	}
+
+	// Per-key resource merging keeps platform limits when only one request changes.
+	cfg.FileServer.Pod.Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
+		Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+	}
+	resOut, err := resolvePod(cfg, &v1.FileServerPodSpec{
+		Resources: &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resOut.Resources.Requests.Cpu().String(); got != "250m" {
+		t.Errorf("merged cpu request = %s", got)
+	}
+	if got := resOut.Resources.Requests.Memory().String(); got != "128Mi" {
+		t.Errorf("merged mem request = %s", got)
+	}
+	if got := resOut.Resources.Limits.Memory().String(); got != "1Gi" {
+		t.Errorf("merged mem limit = %s", got)
+	}
+	if got := cfg.FileServer.Pod.Resources.Requests.Cpu().String(); got != "100m" {
+		t.Errorf("resolvePod mutated platform cpu request to %s", got)
+	}
+}
+
+func TestBoundPVValidation(t *testing.T) {
+	pvcBound := pvc("data", withVolume("pv-data"))
+	pvcBound.Status.Phase = corev1.ClaimBound
+	pvUIDMatch := pv("pv-data", testNS, "data", nfsDriver, poolAttrs("vols/data"))
+	pvUIDMatch.Spec.ClaimRef.UID = pvcBound.UID
+
+	pvUIDMismatch := pv("pv-stale", testNS, "data", nfsDriver, poolAttrs("vols/stale"))
+	pvUIDMismatch.Spec.ClaimRef.UID = "old-pvc-uid"
+
+	pvcPending := pvc("pending", withVolume("pv-pending"))
+	pvcPending.Status.Phase = corev1.ClaimPending
+	pvPending := pv("pv-pending", testNS, "pending", nfsDriver, poolAttrs("vols/pending"))
+	pvPending.Spec.ClaimRef.UID = pvcPending.UID
+
+	rd := newReader(t, pvcBound, pvcPending, pvUIDMatch, pvUIDMismatch, pvPending)
+	if got, err := BoundPV(context.Background(), rd, pvcBound); err != nil || got == nil {
+		t.Fatalf("expected matching bound PV, got (%v, %v)", got, err)
+	}
+	if got, err := BoundPV(context.Background(), rd, pvcPending); err != nil || got != nil {
+		t.Fatalf("expected nil PV for pending PVC, got (%v, %v)", got, err)
+	}
+	pvcWrongUID := pvc("data", withVolume("pv-stale"))
+	if got, err := BoundPV(context.Background(), rd, pvcWrongUID); err != nil || got != nil {
+		t.Fatalf("expected nil PV on claimRef.UID mismatch, got (%v, %v)", got, err)
 	}
 }
 

@@ -20,11 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -293,7 +293,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, h := range cfg.ExternalAuth.PassResponseHeaders {
 		out.Header.Del(h)
 	}
-	maps.Copy(out.Header, pass)
+	for k, vals := range pass {
+		out.Header[k] = slices.Clone(vals)
+	}
 	if prefix != "" {
 		out.URL.Path = strings.TrimPrefix(r.URL.Path, prefix)
 		if r.URL.RawPath != "" {
@@ -329,10 +331,12 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, cfg *confi
 		if readMethod(r.Method) || rt.ReadOnly() {
 			access = accessRO
 		}
-		pass, status, body := s.auth.verify(r.Context(), &cfg.ExternalAuth, rt, r, access)
+		pass, status, body := s.auth.verify(r.Context(), cfg.Version, &cfg.ExternalAuth, rt, r, access)
 		if status != 0 {
 			s.authFailure(rt, strconv.Itoa(status))
-			maps.Copy(w.Header(), pass)
+			for k, vals := range pass {
+				w.Header()[k] = slices.Clone(vals)
+			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(status)
 			_, _ = w.Write(body)

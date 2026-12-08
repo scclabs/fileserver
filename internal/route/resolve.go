@@ -18,6 +18,7 @@ package route
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -124,7 +125,22 @@ func resolvePod(cfg *config.Config, spec *v1.FileServerPodSpec) (v1.FileServerPo
 	}
 	s := spec.DeepCopy()
 	if s.Resources != nil {
-		out.Resources = s.Resources
+		if out.Resources == nil {
+			out.Resources = s.Resources.DeepCopy()
+		} else {
+			if len(s.Resources.Requests) > 0 {
+				if out.Resources.Requests == nil {
+					out.Resources.Requests = make(corev1.ResourceList, len(s.Resources.Requests))
+				}
+				maps.Copy(out.Resources.Requests, s.Resources.Requests)
+			}
+			if len(s.Resources.Limits) > 0 {
+				if out.Resources.Limits == nil {
+					out.Resources.Limits = make(corev1.ResourceList, len(s.Resources.Limits))
+				}
+				maps.Copy(out.Resources.Limits, s.Resources.Limits)
+			}
+		}
 	}
 	if s.SecurityContext != nil {
 		if out.SecurityContext == nil {

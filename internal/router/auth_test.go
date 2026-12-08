@@ -307,7 +307,7 @@ func TestForwardAuthVerify(t *testing.T) {
 	svc.hdr.Set("X-User", "alice")
 	svc.hdr.Set("X-Other", "dropped")
 
-	pass, status, _ := fa.verify(context.Background(), ea, rt, r, accessRO)
+	pass, status, _ := fa.verify(context.Background(), 1, ea, rt, r, accessRO)
 	if status != 0 {
 		t.Fatalf("status = %d", status)
 	}
@@ -341,7 +341,7 @@ func TestForwardAuthVerify(t *testing.T) {
 	}
 
 	// cacheTTL 0 disables caching.
-	_, _, _ = fa.verify(context.Background(), ea, rt, r, accessRO)
+	_, _, _ = fa.verify(context.Background(), 1, ea, rt, r, accessRO)
 	if svc.count() != 2 {
 		t.Errorf("calls = %d, want 2 with caching disabled", svc.count())
 	}
@@ -353,7 +353,7 @@ func TestForwardAuthDefaults(t *testing.T) {
 	fa := newTestForwardAuth(t)
 	r := httptest.NewRequest(http.MethodPut, "/x", nil)
 	r.Header.Set("X-Api-Key", "k")
-	if _, status, _ := fa.verify(context.Background(), ea, extRoute(), r, accessRW); status != 0 {
+	if _, status, _ := fa.verify(context.Background(), 1, ea, extRoute(), r, accessRW); status != 0 {
 		t.Fatalf("status = %d", status)
 	}
 	c := svc.last()
@@ -375,7 +375,7 @@ func TestForwardAuthCache(t *testing.T) {
 		return r
 	}
 	for range 3 {
-		pass, status, _ := fa.verify(context.Background(), ea, rt, req("a"), accessRO)
+		pass, status, _ := fa.verify(context.Background(), 1, ea, rt, req("a"), accessRO)
 		if status != 0 || pass.Get("X-User") != "alice" {
 			t.Fatalf("status=%d pass=%v", status, pass)
 		}
@@ -383,24 +383,28 @@ func TestForwardAuthCache(t *testing.T) {
 	if svc.count() != 1 {
 		t.Errorf("calls = %d, want 1 (cache hit)", svc.count())
 	}
-	// A different credential, access mode or route misses the cache.
-	_, _, _ = fa.verify(context.Background(), ea, rt, req("b"), accessRO)
-	_, _, _ = fa.verify(context.Background(), ea, rt, req("a"), accessRW)
+	// A different credential, access mode, route, config version, or verifyPath misses the cache.
+	_, _, _ = fa.verify(context.Background(), 1, ea, rt, req("b"), accessRO)
+	_, _, _ = fa.verify(context.Background(), 1, ea, rt, req("a"), accessRW)
 	other := extRoute()
 	other.Name = "other"
-	_, _, _ = fa.verify(context.Background(), ea, other, req("a"), accessRO)
-	if svc.count() != 4 {
-		t.Errorf("calls = %d, want 4", svc.count())
+	_, _, _ = fa.verify(context.Background(), 1, ea, other, req("a"), accessRO)
+	_, _, _ = fa.verify(context.Background(), 2, ea, rt, req("a"), accessRO)
+	ea2 := *ea
+	ea2.VerifyPath = "/v2"
+	_, _, _ = fa.verify(context.Background(), 2, &ea2, rt, req("a"), accessRO)
+	if svc.count() != 6 {
+		t.Errorf("calls = %d, want 6", svc.count())
 	}
 	// Denials are not cached.
 	svc.status.Store(http.StatusUnauthorized)
 	for range 2 {
-		if _, status, _ := fa.verify(context.Background(), ea, rt, req("c"), accessRO); status != http.StatusUnauthorized {
+		if _, status, _ := fa.verify(context.Background(), 1, ea, rt, req("c"), accessRO); status != http.StatusUnauthorized {
 			t.Errorf("status = %d", status)
 		}
 	}
-	if svc.count() != 6 {
-		t.Errorf("calls = %d, want 6 (denials uncached)", svc.count())
+	if svc.count() != 8 {
+		t.Errorf("calls = %d, want 8 (denials uncached)", svc.count())
 	}
 	// Expired entries are re-verified.
 	fa.mu.Lock()
@@ -410,9 +414,9 @@ func TestForwardAuthCache(t *testing.T) {
 	}
 	fa.mu.Unlock()
 	svc.status.Store(http.StatusOK)
-	_, _, _ = fa.verify(context.Background(), ea, rt, req("a"), accessRO)
-	if svc.count() != 7 {
-		t.Errorf("calls = %d, want 7 after expiry", svc.count())
+	_, _, _ = fa.verify(context.Background(), 1, ea, rt, req("a"), accessRO)
+	if svc.count() != 9 {
+		t.Errorf("calls = %d, want 9 after expiry", svc.count())
 	}
 }
 
@@ -439,7 +443,7 @@ func TestForwardAuthDenials(t *testing.T) {
 			}
 			ea := externalConfig(t, svc.srv.URL, "")
 			fa := newTestForwardAuth(t)
-			hdr, status, body := fa.verify(context.Background(), ea, extRoute(), httptest.NewRequest(http.MethodGet, "/", nil), accessRO)
+			hdr, status, body := fa.verify(context.Background(), 1, ea, extRoute(), httptest.NewRequest(http.MethodGet, "/", nil), accessRO)
 			if status != tc.wantStatus {
 				t.Fatalf("status = %d, want %d", status, tc.wantStatus)
 			}
@@ -462,7 +466,7 @@ func TestForwardAuthUnreachable(t *testing.T) {
 	_ = ln.Close()
 	ea := externalConfig(t, "http://"+addr, "  timeout: 2s\n")
 	fa := newTestForwardAuth(t)
-	_, status, _ := fa.verify(context.Background(), ea, extRoute(), httptest.NewRequest(http.MethodGet, "/", nil), accessRO)
+	_, status, _ := fa.verify(context.Background(), 1, ea, extRoute(), httptest.NewRequest(http.MethodGet, "/", nil), accessRO)
 	if status != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want 503", status)
 	}
@@ -481,7 +485,7 @@ func TestForwardAuthTimeout(t *testing.T) {
 	ea := externalConfig(t, srv.URL, "  timeout: 100ms\n")
 	fa := newTestForwardAuth(t)
 	start := time.Now()
-	_, status, _ := fa.verify(context.Background(), ea, extRoute(), httptest.NewRequest(http.MethodGet, "/", nil), accessRO)
+	_, status, _ := fa.verify(context.Background(), 1, ea, extRoute(), httptest.NewRequest(http.MethodGet, "/", nil), accessRO)
 	if status != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want 503", status)
 	}

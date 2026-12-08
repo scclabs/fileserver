@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 func testCLIApp(cl client.Client) (*app, *bytes.Buffer, *bytes.Buffer) {
@@ -247,11 +248,20 @@ func TestCLIVirtualFileServers(t *testing.T) {
 		t.Fatal("wake did not annotate the claim")
 	}
 
-	// unknown claim and suspend of a virtual file server fail.
-	for _, args := range [][]string{{"wake", "pvc-missing"}, {"suspend", "pvc-data"}} {
+	// unknown claim, ineligible claim and suspend of a virtual file server fail without creating secrets.
+	rwo := pvc.DeepCopy()
+	rwo.Name, rwo.UID = "rwo", "rwo-uid"
+	rwo.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+	_ = cl.Create(context.Background(), rwo)
+	for _, args := range [][]string{{"wake", "pvc-missing"}, {"wake", "pvc-trash"}, {"creds", "pvc-trash"}, {"creds", "pvc-rwo"}, {"suspend", "pvc-data"}} {
 		a, _, _ = testCLIApp(cl)
 		if code := a.run(context.Background(), args); code == 0 {
 			t.Fatalf("%v: expected failure", args)
+		}
+	}
+	for _, secName := range []string{"fileserver-credentials-pvc-trash", "fileserver-credentials-pvc-rwo"} {
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: secName}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected no secret %s for ineligible PVC, got err=%v", secName, err)
 		}
 	}
 }

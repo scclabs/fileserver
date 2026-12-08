@@ -20,7 +20,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -28,8 +27,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,21 +38,25 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
+	"github.com/scclabs/fileserver/internal/backend"
 	"github.com/scclabs/fileserver/internal/config"
 	"github.com/scclabs/fileserver/internal/metrics"
 )
 
-// These tests use Ginkgo (BDD-style Go testing framework). Refer to
-// http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
-
 const configNamespace = "fileserver-system"
 
 const testConfig = `
-gateway: {name: files, namespace: gateway-system, domain: example.com, port: 7443}
-fileServer: {idleTimeout: 30m}
+gateway: {domain: example.com, port: 7443}
+fileServer: {idleTimeout: 3s, image: example.com/fileserver:test}
+volumeFilter:
+  denyLabels: {voltrash.scclabs.dev/trash: "true"}
+  autoExcludeLabels: {kubeport.scclabs.dev/expose-fileserver: "false"}
+networkPolicy:
+  enabled: true
+  routerNamespace: fileserver-system
+  routerPodLabels: {app.kubernetes.io/name: fileserver}
 `
 
 var (
@@ -60,57 +65,40 @@ var (
 	testEnv   *envtest.Environment
 	cfg       *rest.Config
 	k8sClient client.Client
-	activity  = &fakeActivity{}
+	scheme    *runtime.Scheme
+	backends  *backend.Manager
+	loader    *config.Loader
 )
-
-// fakeActivity stands in for reading the dufs access log.
-type fakeActivity struct {
-	mu sync.Mutex
-	t  time.Time
-}
-
-func (f *fakeActivity) get(context.Context, string, string, time.Time) (time.Time, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.t, nil
-}
 
 func TestControllers(t *testing.T) {
 	RegisterFailHandler(Fail)
-
 	RunSpecs(t, "Controller Suite")
 }
 
 var _ = BeforeSuite(func() {
 	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
-
+	SetDefaultEventuallyTimeout(15 * time.Second)
+	SetDefaultEventuallyPollingInterval(100 * time.Millisecond)
 	ctx, cancel = context.WithCancel(context.TODO())
 
-	var err error
-	err = v1.AddToScheme(scheme.Scheme)
-	Expect(err).NotTo(HaveOccurred())
-	Expect(gwv1.Install(scheme.Scheme)).To(Succeed())
+	scheme = runtime.NewScheme()
+	Expect(clientgoscheme.AddToScheme(scheme)).To(Succeed())
+	Expect(v1.AddToScheme(scheme)).To(Succeed())
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths: []string{
-			filepath.Join("..", "..", "config", "crd", "bases"),
-			filepath.Join("..", "..", "config", "crd", "gateway-api"),
-		},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
 	}
-
-	if getFirstFoundEnvTestBinaryDir() != "" {
-		testEnv.BinaryAssetsDirectory = getFirstFoundEnvTestBinaryDir()
+	if dir := getFirstFoundEnvTestBinaryDir(); dir != "" {
+		testEnv.BinaryAssetsDirectory = dir
 	}
-
+	var err error
 	cfg, err = testEnv.Start()
 	Expect(err).NotTo(HaveOccurred())
-	Expect(cfg).NotTo(BeNil())
 
-	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
+	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
 	Expect(err).NotTo(HaveOccurred())
-	Expect(k8sClient).NotTo(BeNil())
 
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: configNamespace}})).To(Succeed())
 	Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
@@ -119,24 +107,25 @@ var _ = BeforeSuite(func() {
 	})).To(Succeed())
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:  scheme.Scheme,
+		Scheme:  scheme,
 		Cache:   CacheOptions(configNamespace),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
-	loader := &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
+	loader = &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
+	seed, err := backend.LoadSeed(ctx, k8sClient, k8sClient, configNamespace)
+	Expect(err).NotTo(HaveOccurred())
+	backends = &backend.Manager{Client: mgr.GetClient(), Reader: mgr.GetClient(), Seed: seed}
+	collector := metrics.NewCollector(nil)
 	Expect((&FileServerReconciler{
-		Client:            mgr.GetClient(),
-		APIReader:         mgr.GetAPIReader(),
-		Scheme:            mgr.GetScheme(),
-		Config:            loader,
-		Activity:          activity.get,
-		Recorder:          mgr.GetEventRecorder("fileserver-controller"),
-		Metrics:           metrics.NewCollector(nil),
-		OperatorNamespace: configNamespace,
+		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Config: loader, Backends: backends,
+		Recorder: mgr.GetEventRecorder("fileserver-controller"), Metrics: collector,
 	}).SetupWithManager(mgr)).To(Succeed())
-	Expect((&VolumeReconciler{
-		Client: mgr.GetClient(), Config: loader,
+	Expect((&BackendReconciler{
+		Client: mgr.GetClient(), Config: loader, Backends: backends, Metrics: collector,
+	}).SetupWithManager(mgr)).To(Succeed())
+	Expect((&VirtualWakeReconciler{
+		Client: mgr.GetClient(), Config: loader, Backends: backends,
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {
@@ -169,4 +158,12 @@ func getFirstFoundEnvTestBinaryDir() string {
 		}
 	}
 	return ""
+}
+
+func mustQty(s string) resource.Quantity { return resource.MustParse(s) }
+
+func mustConfig() *config.Config {
+	c, err := config.Parse([]byte(testConfig))
+	Expect(err).NotTo(HaveOccurred())
+	return c
 }

@@ -21,8 +21,12 @@ package config
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +34,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
@@ -40,186 +45,220 @@ const (
 	// ConfigKey is the key of the ConfigMap that holds the YAML document.
 	ConfigKey = "config.yaml"
 	// DefaultConfigMapName is the ConfigMap read when none is given.
-	DefaultConfigMapName = "fileserver"
-	// DefaultImage is the dufs image served when the config does not name one.
-	DefaultImage = "docker.io/sigoden/dufs:v0.46.0"
+	DefaultConfigMapName = "fileserver-config"
+	// ImageEnv names the environment variable holding the operator's own image,
+	// used for isolated backend Pods when fileServer.image is empty.
+	ImageEnv = "OPERATOR_IMAGE"
 	// reloadAfter bounds how stale the cached config can be. Changes of the
 	// ConfigMap invalidate the cache at once, so this is only a backstop.
 	reloadAfter = 15 * time.Second
 
-	// RoutingModeSubdomain publishes each FileServer on its own subdomain (<hostPrefix><...>.<domain>).
+	// RoutingModeSubdomain serves each file server on its own subdomain of gateway.domain.
 	RoutingModeSubdomain = "Subdomain"
-	// RoutingModePath publishes each FileServer under a path prefix on <domain>.
+	// RoutingModePath serves each file server under /<pathPrefix>/<namespace>/<name>/ on gateway.domain.
 	RoutingModePath = "Path"
 
-	// ExternalAuthProviderAgentgateway attaches AgentgatewayPolicy resources to HTTPRoutes.
-	ExternalAuthProviderAgentgateway = "Agentgateway"
-	// ExternalAuthProviderEnvoyGateway attaches Envoy Gateway SecurityPolicy resources to HTTPRoutes.
-	ExternalAuthProviderEnvoyGateway = "EnvoyGateway"
-
-	// EgressPolicyDenyAll blocks all pod egress traffic in generated NetworkPolicies.
+	// EgressPolicyDenyAll blocks all egress of isolated backend Pods.
 	EgressPolicyDenyAll = "DenyAll"
-	// EgressPolicyAllowAll omits egress restrictions in generated NetworkPolicies.
+	// EgressPolicyAllowAll omits egress restrictions of isolated backend Pods.
 	EgressPolicyAllowAll = "AllowAll"
+)
+
+// Template variables usable in externalAuth.requestHeaders values.
+const (
+	VarNamespace  = "${namespace}"
+	VarName       = "${name}"
+	VarAccessMode = "${accessMode}"
+	VarHostname   = "${hostname}"
 )
 
 // Config is the operator configuration.
 type Config struct {
 	Gateway       Gateway             `json:"gateway"`
 	FileServer    FileServer          `json:"fileServer"`
-	ExternalAuth  ExternalAuth        `json:"externalAuth"`
+	VolumeFilter  VolumeFilter        `json:"volumeFilter,omitzero"`
+	DataPlane     DataPlane           `json:"dataPlane,omitzero"`
+	ExternalAuth  ExternalAuth        `json:"externalAuth,omitzero"`
 	NetworkPolicy NetworkPolicyConfig `json:"networkPolicy,omitzero"`
-	Activator     ActivatorConfig     `json:"activator,omitzero"`
 	Version       uint64              `json:"-"`
 }
 
-// ExternalAuth configures gateway-enforced forward authentication for
-// FileServers with authMode: External. When configured, Agentgateway attaches an
-// AgentgatewayPolicy injecting static namespace, audience, scope, and
-// require_namespace headers; EnvoyGateway attaches a SecurityPolicy forwarding
-// Authorization/X-Api-Key and Host to extAuth.http.path (no static header
-// injection). Without VerifyURL, External FileServers fail closed rather than
-// exposing unauthenticated dufs.
-type ExternalAuth struct {
-	// Provider selects the gateway policy CRD to manage: Agentgateway (default) or EnvoyGateway.
-	Provider string `json:"provider,omitempty"`
-	// VerifyURL is the base URL of the ext-authz server, for example
-	// "http://kp-kp-apiserver.kubeport-system.svc".
-	VerifyURL string `json:"verifyURL,omitempty"`
-	// VerifyPath is the path sent to VerifyURL (defaults to "/v1/auth/verify").
-	VerifyPath string `json:"verifyPath,omitempty"`
-	// Audience is the expected STS JWT audience (defaults to "fileserver").
-	Audience string `json:"audience,omitempty"`
-	// Scope is the required credential/STS scope (defaults to "files:rw").
-	Scope string `json:"scope,omitempty"`
-}
-
-// Configured reports whether external auth is configured.
-func (e ExternalAuth) Configured() bool { return e.VerifyURL != "" }
-
-// Gateway is how the file servers are exposed: one Gateway API HTTPRoute per
-// file server, attached to a shared Gateway that terminates TLS.
+// Gateway describes how the platform exposes the router: the Helm chart
+// renders one HTTPRoute for the router Service from it, and the operator uses
+// it to build the URLs of the file servers. The operator itself creates no
+// Gateway API objects.
 type Gateway struct {
-	// Name of the parent Gateway. Empty means the file servers cannot be published.
-	Name string `json:"name,omitempty"`
-	// Namespace of the parent Gateway. Empty means the file server's namespace.
-	Namespace string `json:"namespace,omitempty"`
-	// SectionName optionally pins the routes to one listener of the Gateway.
-	SectionName string `json:"sectionName,omitempty"`
-	// Domain is the wildcard DNS suffix served by the Gateway listener, e.g.
-	// dev1.example.com. Empty means the file servers cannot be published.
+	// Domain is the DNS suffix served by the Gateway listener, e.g.
+	// files.example.com. Empty means no file server can be reached.
 	Domain string `json:"domain,omitempty"`
 	// Port is the external HTTPS port (443 is omitted from URLs).
 	Port int `json:"port,omitempty"`
 	// RoutingMode selects Subdomain (default) or Path routing.
 	RoutingMode string `json:"routingMode,omitempty"`
-	// PathPrefix sets an optional base URL path prefix when RoutingMode is Path (e.g. "/files").
+	// PathPrefix is an optional base path in Path mode, e.g. "/files".
 	PathPrefix string `json:"pathPrefix,omitempty"`
-	// AllowCustomHostname permits FileServers to override the host with spec.hostname.
+	// AllowCustomHostname honours spec.hostname. The hostnames must be routed
+	// to the router too (chart httpRoute.extraHostnames).
 	AllowCustomHostname bool `json:"allowCustomHostname,omitempty"`
-	// Labels and Annotations are merged onto each HTTPRoute, e.g. to select
-	// gateway policies such as external authentication.
-	Labels      map[string]string `json:"labels,omitempty"`
-	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
-// Published reports whether the config names a Gateway and a domain.
-func (g Gateway) Published() bool { return g.Name != "" && g.Domain != "" }
+// Published reports whether the config names a domain.
+func (g Gateway) Published() bool { return g.Domain != "" }
 
-// URL returns the external URL of host <sub>.<domain>.
-func (g Gateway) URL(sub string) string {
-	u := "https://" + g.Host(sub)
-	if g.Port != 0 && g.Port != 443 {
-		u += fmt.Sprintf(":%d", g.Port)
-	}
-	return u
-}
-
-// Host returns <sub>.<domain>.
-func (g Gateway) Host(sub string) string { return sub + "." + g.Domain }
-
-// FileServer configures the on-demand file transfer service.
+// FileServer configures the file servers.
 type FileServer struct {
-	// Image is the dufs image.
+	// Image is the image of isolated backend Pods. Empty means the operator image.
 	Image string `json:"image,omitempty"`
-	// IdleTimeout stops a file server after no activity for this long.
+	// IdleTimeout releases an isolated backend Pod after no activity for this long.
 	IdleTimeout metav1.Duration `json:"idleTimeout,omitzero"`
-	// HostPrefix builds the host <prefix><namespace>.<gateway domain>.
+	// HostPrefix prefixes the generated host label in Subdomain mode.
 	HostPrefix string `json:"hostPrefix,omitempty"`
-	// DefaultAuthMode is the authMode (Basic or External) of the per-claim
-	// file servers the operator creates. Defaults to Basic.
+	// DefaultAuthMode is the authMode (Basic or External) of the virtual
+	// per-claim file servers. Defaults to Basic.
 	DefaultAuthMode string `json:"defaultAuthMode,omitempty"`
-	// MountAtRoot mounts single-volume servers directly at / when true.
+	// MountAtRoot serves a file server with exactly one volume at / by default.
 	MountAtRoot bool `json:"mountAtRoot,omitempty"`
-	// Capabilities configures default dufs operations and hidden patterns.
+	// Capabilities are the default file operations and hidden patterns.
 	Capabilities v1.FileServerCapabilities `json:"capabilities,omitzero"`
-	// Pod configures default scheduling, security context, resources, and pull secrets for dufs Pods.
+	// Pod is the default customization of isolated backend Pods.
 	Pod v1.FileServerPodSpec `json:"pod,omitzero"`
 }
 
-// NetworkPolicyConfig controls automatic NetworkPolicy generation for dufs Pods.
+// BackendImage returns the image of isolated backend Pods.
+func (f FileServer) BackendImage() string {
+	if f.Image != "" {
+		return f.Image
+	}
+	return os.Getenv(ImageEnv)
+}
+
+// VolumeFilter configures which claims may be served, with platform labels
+// instead of hard-coded third-party ones.
+type VolumeFilter struct {
+	// DenyLabels: a claim carrying any of these label key=value pairs is never
+	// served, not even when listed explicitly (in addition to
+	// fileserver.scclabs.dev/exclude=true).
+	DenyLabels map[string]string `json:"denyLabels,omitempty"`
+	// AutoExcludeLabels: a claim carrying any of these pairs is left out of
+	// automatic discovery and virtual per-claim file servers (in addition to
+	// fileserver.scclabs.dev/auto-expose=false).
+	AutoExcludeLabels map[string]string `json:"autoExcludeLabels,omitempty"`
+}
+
+// Denied reports whether a claim with labels may never be served.
+func (f VolumeFilter) Denied(labels map[string]string) bool {
+	if labels[v1.LabelExclude] == "true" {
+		return true
+	}
+	return anyLabelMatch(labels, f.DenyLabels)
+}
+
+// AutoExcluded reports whether a claim with labels stays out of automatic discovery.
+func (f VolumeFilter) AutoExcluded(labels map[string]string) bool {
+	if labels[v1.LabelAutoExpose] == "false" {
+		return true
+	}
+	return anyLabelMatch(labels, f.AutoExcludeLabels)
+}
+
+func anyLabelMatch(labels, sel map[string]string) bool {
+	for k, v := range sel {
+		if got, ok := labels[k]; ok && got == v {
+			return true
+		}
+	}
+	return false
+}
+
+// DataPlane configures where file servers are served.
+type DataPlane struct {
+	// DefaultExecutionMode applies to file servers without spec.executionMode
+	// and to virtual per-claim file servers: Auto (default), Shared or IsolatedPod.
+	DefaultExecutionMode v1.ExecutionMode `json:"defaultExecutionMode,omitempty"`
+	// SharedPools are storage backends the router has mounted itself, so it
+	// can serve their volumes in-process without starting a Pod.
+	SharedPools []SharedPool `json:"sharedPools,omitempty"`
+}
+
+// SharedPool maps the PersistentVolumes of one storage backend into a
+// directory mounted into the router Pods.
+type SharedPool struct {
+	// Name identifies the pool in logs and metrics.
+	Name string `json:"name"`
+	// CSIDriver matches spec.csi.driver of the PersistentVolume.
+	CSIDriver string `json:"csiDriver"`
+	// VolumeAttributes must all be equal in spec.csi.volumeAttributes of the
+	// PersistentVolume, e.g. the NFS server and export.
+	VolumeAttributes map[string]string `json:"volumeAttributes,omitempty"`
+	// PathAttribute names the volumeAttribute holding the volume's directory
+	// relative to MountPath (e.g. "subdir"). Empty uses the PersistentVolume name.
+	PathAttribute string `json:"pathAttribute,omitempty"`
+	// MountPath is where the router Pods mount the root of the pool.
+	MountPath string `json:"mountPath"`
+}
+
+// ExternalAuth configures the HTTP forward-auth contract used for
+// authMode: External. The router sends a GET to VerifyURL+VerifyPath with the
+// ForwardHeaders of the client request and the templated RequestHeaders;
+// 2xx allows the request, 401/403 are passed to the client, anything else
+// fails closed with 503.
+type ExternalAuth struct {
+	// VerifyURL is the base URL of the auth service. Empty means External
+	// file servers fail closed.
+	VerifyURL string `json:"verifyURL,omitempty"`
+	// VerifyPath is appended to VerifyURL (defaults to "/").
+	VerifyPath string `json:"verifyPath,omitempty"`
+	// Timeout bounds a verification (defaults to 5s).
+	Timeout metav1.Duration `json:"timeout,omitzero"`
+	// RequestHeaders are added to the verification request. Values may use
+	// ${namespace}, ${name}, ${accessMode} (ro|rw) and ${hostname}. Client
+	// copies of these headers are never forwarded.
+	RequestHeaders map[string]string `json:"requestHeaders,omitempty"`
+	// ForwardHeaders are copied from the client request (defaults to
+	// Authorization, Cookie, X-Api-Key).
+	ForwardHeaders []string `json:"forwardHeaders,omitempty"`
+	// PassResponseHeaders are copied from a successful verification response
+	// to the request sent to the backend, e.g. a user header. Client copies are removed.
+	PassResponseHeaders []string `json:"passResponseHeaders,omitempty"`
+	// CacheTTL caches successful verifications per credential and route
+	// (defaults to 5s; 0s disables caching).
+	CacheTTL *metav1.Duration `json:"cacheTTL,omitempty"`
+}
+
+// Configured reports whether external auth is configured.
+func (e ExternalAuth) Configured() bool { return e.VerifyURL != "" }
+
+// NetworkPolicyConfig controls the NetworkPolicy created for each isolated backend Pod.
 type NetworkPolicyConfig struct {
-	// Enabled generates a per-FileServer NetworkPolicy restricting ingress to TCP 5000.
+	// Enabled creates a NetworkPolicy per backend Pod admitting only the router Pods.
 	Enabled bool `json:"enabled,omitempty"`
-	// GatewayNamespaceSelector overrides the namespaceSelector matching Gateway pods.
-	GatewayNamespaceSelector map[string]string `json:"gatewayNamespaceSelector,omitempty"`
-	// GatewayPodSelector optionally restricts ingress to matching Gateway pods inside the selected namespace(s).
-	GatewayPodSelector map[string]string `json:"gatewayPodSelector,omitempty"`
-	// AllowActivator allows ingress from the operator's activator Pods when Activator is enabled (defaults to true).
-	AllowActivator *bool `json:"allowActivator,omitempty"`
-	// AllowSameNamespace permits Pods in the same namespace as the FileServer to reach TCP 5000.
-	AllowSameNamespace bool `json:"allowSameNamespace,omitempty"`
+	// RouterNamespace is the namespace of the router Pods.
+	RouterNamespace string `json:"routerNamespace,omitempty"`
+	// RouterPodLabels select the router Pods.
+	RouterPodLabels map[string]string `json:"routerPodLabels,omitempty"`
 	// EgressPolicy controls egress rules: DenyAll (default) or AllowAll.
 	EgressPolicy string `json:"egressPolicy,omitempty"`
-}
-
-// AllowActivatorEnabled reports whether activator ingress should be permitted.
-func (n NetworkPolicyConfig) AllowActivatorEnabled() bool {
-	return n.AllowActivator == nil || *n.AllowActivator
-}
-
-// ActivatorConfig configures the scale-from-zero reverse proxy activator.
-type ActivatorConfig struct {
-	// Enabled routes idle (or all) HTTPRoute traffic through the operator activator Service.
-	Enabled bool `json:"enabled,omitempty"`
-	// ServiceName is the activator Kubernetes Service name. Required when Enabled is true.
-	ServiceName string `json:"serviceName,omitempty"`
-	// ServiceNamespace is the activator Service namespace (defaults to the operator namespace).
-	ServiceNamespace string `json:"serviceNamespace,omitempty"`
-	// ServicePort is the activator Service port (defaults to 8080).
-	ServicePort int32 `json:"servicePort,omitempty"`
-	// WakeTimeout is how long the activator waits for an idle FileServer to become Ready (defaults to 60s).
-	WakeTimeout metav1.Duration `json:"wakeTimeout,omitzero"`
-	// ProxyAllTraffic keeps HTTPRoutes pointing at the activator even when Ready,
-	// tracking in-flight long uploads/downloads to prevent premature scale-down.
-	ProxyAllTraffic bool `json:"proxyAllTraffic,omitempty"`
 }
 
 // Parse decodes the YAML document and fills in the defaults.
 func Parse(data []byte) (*Config, error) {
 	c := &Config{}
-	if err := yaml.Unmarshal(data, c); err != nil {
+	if err := yaml.UnmarshalStrict(data, c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if err := validateGateway(&c.Gateway); err != nil {
-		return nil, err
-	}
-	if err := validateFileServer(&c.FileServer); err != nil {
-		return nil, err
-	}
-	if err := validateExternalAuth(&c.ExternalAuth); err != nil {
-		return nil, err
-	}
-	if err := validateNetworkPolicy(&c.NetworkPolicy); err != nil {
-		return nil, err
-	}
-	if err := validateActivator(&c.Activator); err != nil {
-		return nil, err
+	for _, fn := range []func(*Config) error{
+		validateGateway, validateFileServer, validateVolumeFilter,
+		validateDataPlane, validateExternalAuth, validateNetworkPolicy,
+	} {
+		if err := fn(c); err != nil {
+			return nil, err
+		}
 	}
 	return c, nil
 }
 
-func validateGateway(g *Gateway) error {
+func validateGateway(c *Config) error {
+	g := &c.Gateway
 	if g.Port == 0 {
 		g.Port = 443
 	} else if g.Port < 1 || g.Port > 65535 {
@@ -231,6 +270,12 @@ func validateGateway(g *Gateway) error {
 	case RoutingModeSubdomain, RoutingModePath:
 	default:
 		return fmt.Errorf("parse config: gateway.routingMode %q must be Subdomain or Path", g.RoutingMode)
+	}
+	g.Domain = strings.ToLower(strings.TrimSuffix(g.Domain, "."))
+	if g.Domain != "" {
+		if errs := validation.IsDNS1123Subdomain(g.Domain); len(errs) > 0 {
+			return fmt.Errorf("parse config: gateway.domain %q: %s", g.Domain, strings.Join(errs, "; "))
+		}
 	}
 	if g.PathPrefix != "" {
 		if err := ValidatePathPrefix("gateway.pathPrefix", g.PathPrefix); err != nil {
@@ -246,26 +291,28 @@ func ValidatePathPrefix(field, prefix string) error {
 		return err
 	}
 	if !strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") ||
-		strings.Contains(prefix, "..") || strings.Contains(prefix, "//") ||
-		strings.Contains(prefix, "\\") || path.Clean(prefix) != prefix {
+		strings.Contains(prefix, "\\") || path.Clean(prefix) != prefix ||
+		slices.Contains(strings.Split(prefix, "/"), "..") {
 		return fmt.Errorf("parse config: %s %q must start with '/', not end with '/', and contain no dot segments or '//'", field, prefix)
 	}
 	return nil
 }
 
-func validateFileServer(f *FileServer) error {
+var hostPrefixRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,14})?$`)
+
+func validateFileServer(c *Config) error {
+	f := &c.FileServer
 	switch f.DefaultAuthMode {
 	case "":
-		f.DefaultAuthMode = "Basic"
-	case "Basic", "External":
+		f.DefaultAuthMode = string(v1.AuthModeBasic)
+	case string(v1.AuthModeBasic), string(v1.AuthModeExternal):
 	default:
 		return fmt.Errorf("parse config: fileServer.defaultAuthMode %q must be Basic or External", f.DefaultAuthMode)
 	}
-	if f.Image == "" {
-		f.Image = DefaultImage
-	}
 	if f.HostPrefix == "" {
 		f.HostPrefix = "files-"
+	} else if !hostPrefixRE.MatchString(f.HostPrefix) {
+		return fmt.Errorf("parse config: fileServer.hostPrefix %q must be at most 16 lowercase alphanumerics or '-' starting with an alphanumeric", f.HostPrefix)
 	}
 	if f.IdleTimeout.Duration < 0 {
 		return fmt.Errorf("parse config: fileServer.idleTimeout %s must not be negative", f.IdleTimeout.Duration)
@@ -289,18 +336,18 @@ func validateFileServer(f *FileServer) error {
 	return nil
 }
 
-// ValidateHiddenPatterns validates dufs --hidden patterns against empty values,
-// commas, leading dashes, variable expansion ($), and control characters.
+// ValidateHiddenPatterns validates hidden glob patterns: single path segments
+// without control characters.
 func ValidateHiddenPatterns(patterns []string) error {
 	for _, p := range patterns {
-		if p == "" || len(p) > 128 {
-			return fmt.Errorf("pattern %q length must be between 1 and 128", p)
+		if p == "" || len(p) > 256 {
+			return fmt.Errorf("pattern %q length must be between 1 and 256", p)
 		}
-		if strings.HasPrefix(p, "-") {
-			return fmt.Errorf("pattern %q must not start with '-'", p)
+		if strings.ContainsRune(p, '/') {
+			return fmt.Errorf("pattern %q must not contain '/'", p)
 		}
-		if strings.ContainsAny(p, ",$") {
-			return fmt.Errorf("pattern %q must not contain ',' or '$'", p)
+		if _, err := path.Match(p, ""); err != nil {
+			return fmt.Errorf("pattern %q: %w", p, err)
 		}
 		for i := range len(p) {
 			if b := p[i]; b < 0x20 || b == 0x7f {
@@ -311,41 +358,134 @@ func ValidateHiddenPatterns(patterns []string) error {
 	return nil
 }
 
-func validateExternalAuth(e *ExternalAuth) error {
-	switch e.Provider {
-	case "":
-		e.Provider = ExternalAuthProviderAgentgateway
-	case ExternalAuthProviderAgentgateway, ExternalAuthProviderEnvoyGateway:
-	default:
-		return fmt.Errorf("parse config: externalAuth.provider %q must be Agentgateway or EnvoyGateway", e.Provider)
-	}
-	if e.VerifyURL != "" {
-		u, err := url.Parse(e.VerifyURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("parse config: externalAuth.verifyURL %q must be an http(s) URL with a host", e.VerifyURL)
+func validateLabelMap(field string, m map[string]string) error {
+	for k, v := range m {
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			return fmt.Errorf("parse config: %s key %q: %s", field, k, strings.Join(errs, "; "))
 		}
-	}
-	if e.VerifyPath == "" {
-		e.VerifyPath = "/v1/auth/verify"
-	} else if err := validateHeaderSafe("externalAuth.verifyPath", e.VerifyPath); err != nil {
-		return err
-	} else if !strings.HasPrefix(e.VerifyPath, "/") || strings.Contains(e.VerifyPath, "..") || path.Clean(e.VerifyPath) == "." {
-		return fmt.Errorf("parse config: externalAuth.verifyPath %q must be an absolute path without dot segments", e.VerifyPath)
-	}
-	if e.Audience == "" {
-		e.Audience = "fileserver"
-	} else if err := validateHeaderSafe("externalAuth.audience", e.Audience); err != nil {
-		return err
-	}
-	if e.Scope == "" {
-		e.Scope = "files:rw"
-	} else if err := validateHeaderSafe("externalAuth.scope", e.Scope); err != nil {
-		return err
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			return fmt.Errorf("parse config: %s value %q: %s", field, v, strings.Join(errs, "; "))
+		}
 	}
 	return nil
 }
 
-func validateNetworkPolicy(n *NetworkPolicyConfig) error {
+func validateVolumeFilter(c *Config) error {
+	if err := validateLabelMap("volumeFilter.denyLabels", c.VolumeFilter.DenyLabels); err != nil {
+		return err
+	}
+	return validateLabelMap("volumeFilter.autoExcludeLabels", c.VolumeFilter.AutoExcludeLabels)
+}
+
+func validateDataPlane(c *Config) error {
+	d := &c.DataPlane
+	switch d.DefaultExecutionMode {
+	case "":
+		d.DefaultExecutionMode = v1.ExecutionModeAuto
+	case v1.ExecutionModeAuto, v1.ExecutionModeShared, v1.ExecutionModeIsolatedPod:
+	default:
+		return fmt.Errorf("parse config: dataPlane.defaultExecutionMode %q must be Auto, Shared or IsolatedPod", d.DefaultExecutionMode)
+	}
+	names := map[string]bool{}
+	for i := range d.SharedPools {
+		p := &d.SharedPools[i]
+		field := fmt.Sprintf("dataPlane.sharedPools[%d]", i)
+		if p.Name == "" || names[p.Name] {
+			return fmt.Errorf("parse config: %s.name must be set and unique", field)
+		}
+		names[p.Name] = true
+		if p.CSIDriver == "" {
+			return fmt.Errorf("parse config: %s.csiDriver must be set", field)
+		}
+		if !path.IsAbs(p.MountPath) || path.Clean(p.MountPath) != p.MountPath || p.MountPath == "/" {
+			return fmt.Errorf("parse config: %s.mountPath %q must be a clean absolute path other than /", field, p.MountPath)
+		}
+	}
+	return nil
+}
+
+// DefaultForwardHeaders are the client headers sent to the auth service by default.
+var DefaultForwardHeaders = []string{"Authorization", "Cookie", "X-Api-Key"}
+
+func validateExternalAuth(c *Config) error {
+	e := &c.ExternalAuth
+	if e.VerifyURL != "" {
+		u, err := url.Parse(e.VerifyURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("parse config: externalAuth.verifyURL %q must be an http(s) URL with a host and no query", e.VerifyURL)
+		}
+	}
+	if e.VerifyPath == "" {
+		e.VerifyPath = "/"
+	} else if err := validateHeaderSafe("externalAuth.verifyPath", e.VerifyPath); err != nil {
+		return err
+	} else if !strings.HasPrefix(e.VerifyPath, "/") || slices.Contains(strings.Split(e.VerifyPath, "/"), "..") {
+		return fmt.Errorf("parse config: externalAuth.verifyPath %q must be an absolute path without dot segments", e.VerifyPath)
+	}
+	if e.Timeout.Duration < 0 {
+		return fmt.Errorf("parse config: externalAuth.timeout must not be negative")
+	}
+	if e.Timeout.Duration == 0 {
+		e.Timeout.Duration = 5 * time.Second
+	}
+	if e.CacheTTL == nil {
+		e.CacheTTL = &metav1.Duration{Duration: 5 * time.Second}
+	} else if e.CacheTTL.Duration < 0 || e.CacheTTL.Duration > 5*time.Minute {
+		return fmt.Errorf("parse config: externalAuth.cacheTTL must be between 0s and 5m")
+	}
+	if e.RequestHeaders == nil {
+		e.RequestHeaders = map[string]string{
+			"X-Auth-Request-Namespace": VarNamespace,
+			"X-Auth-Request-Name":      VarName,
+			"X-Auth-Request-Access":    VarAccessMode,
+		}
+	}
+	canon := make(map[string]string, len(e.RequestHeaders))
+	for k, v := range e.RequestHeaders {
+		if err := validateHeaderName("externalAuth.requestHeaders", k); err != nil {
+			return err
+		}
+		for i := range len(v) {
+			if b := v[i]; (b < 0x20 && b != '\t') || b == 0x7f {
+				return fmt.Errorf("parse config: externalAuth.requestHeaders[%s] must not contain control characters", k)
+			}
+		}
+		canon[http.CanonicalHeaderKey(k)] = v
+	}
+	e.RequestHeaders = canon
+	if e.ForwardHeaders == nil {
+		e.ForwardHeaders = slices.Clone(DefaultForwardHeaders)
+	}
+	for i, h := range e.ForwardHeaders {
+		if err := validateHeaderName("externalAuth.forwardHeaders", h); err != nil {
+			return err
+		}
+		e.ForwardHeaders[i] = http.CanonicalHeaderKey(h)
+	}
+	for i, h := range e.PassResponseHeaders {
+		if err := validateHeaderName("externalAuth.passResponseHeaders", h); err != nil {
+			return err
+		}
+		e.PassResponseHeaders[i] = http.CanonicalHeaderKey(h)
+	}
+	return nil
+}
+
+var headerNameRE = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+func validateHeaderName(field, h string) error {
+	if !headerNameRE.MatchString(h) {
+		return fmt.Errorf("parse config: %s: invalid header name %q", field, h)
+	}
+	switch http.CanonicalHeaderKey(h) {
+	case "Host", "Content-Length", "Transfer-Encoding", "Connection", "Upgrade", "Te", "Trailer":
+		return fmt.Errorf("parse config: %s: header %q is not allowed", field, h)
+	}
+	return nil
+}
+
+func validateNetworkPolicy(c *Config) error {
+	n := &c.NetworkPolicy
 	switch n.EgressPolicy {
 	case "":
 		n.EgressPolicy = EgressPolicyDenyAll
@@ -353,35 +493,10 @@ func validateNetworkPolicy(n *NetworkPolicyConfig) error {
 	default:
 		return fmt.Errorf("parse config: networkPolicy.egressPolicy %q must be DenyAll or AllowAll", n.EgressPolicy)
 	}
-	return nil
-}
-
-func validateActivator(a *ActivatorConfig) error {
-	if a.ServicePort == 0 {
-		a.ServicePort = 8080
-	} else if a.ServicePort < 1 || a.ServicePort > 65535 {
-		return fmt.Errorf("parse config: activator.servicePort %d must be between 1 and 65535", a.ServicePort)
+	if n.Enabled && (n.RouterNamespace == "" || len(n.RouterPodLabels) == 0) {
+		return fmt.Errorf("parse config: networkPolicy.routerNamespace and routerPodLabels are required when networkPolicy.enabled is true")
 	}
-	if a.WakeTimeout.Duration < 0 {
-		return fmt.Errorf("parse config: activator.wakeTimeout %s must not be negative", a.WakeTimeout.Duration)
-	}
-	if a.WakeTimeout.Duration == 0 {
-		a.WakeTimeout.Duration = 60 * time.Second
-	}
-	if a.ServiceName != "" {
-		if err := validateHeaderSafe("activator.serviceName", a.ServiceName); err != nil {
-			return err
-		}
-	}
-	if a.ServiceNamespace != "" {
-		if err := validateHeaderSafe("activator.serviceNamespace", a.ServiceNamespace); err != nil {
-			return err
-		}
-	}
-	if a.Enabled && a.ServiceName == "" {
-		return fmt.Errorf("parse config: activator.serviceName is required when activator.enabled is true")
-	}
-	return nil
+	return validateLabelMap("networkPolicy.routerPodLabels", n.RouterPodLabels)
 }
 
 func validateHeaderSafe(field, val string) error {
@@ -430,17 +545,26 @@ func (l *Loader) Get(ctx context.Context) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if l.cfg != nil && l.cfg.equal(cfg) {
+		// Unchanged content keeps its version, so consumers keyed on it stay converged.
+		l.time = time.Now()
+		return l.cfg, nil
+	}
 	l.ver++
 	cfg.Version = l.ver
 	l.cfg, l.time = cfg, time.Now()
 	return cfg, nil
 }
 
-// Invalidate drops the cached config, so that the next Get reads the
-// ConfigMap again. Controllers call it when the ConfigMap changes, so that a
-// change takes effect at once instead of after the cache expires.
+func (c *Config) equal(o *Config) bool {
+	a, errA := yaml.Marshal(c)
+	b, errB := yaml.Marshal(o)
+	return errA == nil && errB == nil && string(a) == string(b)
+}
+
+// Invalidate makes the next Get read the ConfigMap again.
 func (l *Loader) Invalidate() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.cfg = nil
+	l.time = time.Time{}
 }

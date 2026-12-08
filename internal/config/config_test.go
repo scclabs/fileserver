@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -25,122 +26,109 @@ import (
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 )
 
-func TestParseGateway(t *testing.T) {
-	raw := []byte(`
-gateway:
-  name: files
-  namespace: gateway-system
-  domain: files.example.com
-  annotations:
-    example.com/policy: auth
-`)
-	cfg, err := Parse(raw)
+func TestParseDefaults(t *testing.T) {
+	cfg, err := Parse([]byte("gateway: {domain: files.example.com}"))
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
-	if !cfg.Gateway.Published() || cfg.Gateway.Annotations["example.com/policy"] != "auth" {
-		t.Fatalf("got gateway = %+v", cfg.Gateway)
-	}
-	if cfg.Gateway.Port != 443 || cfg.Gateway.RoutingMode != RoutingModeSubdomain ||
+	if !cfg.Gateway.Published() || cfg.Gateway.Port != 443 || cfg.Gateway.RoutingMode != RoutingModeSubdomain ||
 		cfg.FileServer.HostPrefix != "files-" || cfg.FileServer.DefaultAuthMode != "Basic" ||
-		cfg.ExternalAuth.Provider != ExternalAuthProviderAgentgateway ||
 		cfg.NetworkPolicy.EgressPolicy != EgressPolicyDenyAll ||
-		cfg.Activator.ServicePort != 8080 || cfg.Activator.WakeTimeout.Duration != 60*time.Second {
+		cfg.ExternalAuth.VerifyPath != "/" || cfg.ExternalAuth.Timeout.Duration != 5*time.Second ||
+		cfg.ExternalAuth.CacheTTL.Duration != 5*time.Second {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
-	if got := cfg.Gateway.URL("files-a"); got != "https://files-a.files.example.com" {
-		t.Fatalf("URL() = %q", got)
+	if len(cfg.ExternalAuth.ForwardHeaders) == 0 || len(cfg.ExternalAuth.RequestHeaders) == 0 {
+		t.Fatalf("missing externalAuth header defaults: %+v", cfg.ExternalAuth)
+	}
+	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "ns-a"}}
+	host := RouteHost(cfg, fs)
+	if !strings.HasPrefix(host, "files-data-ns-a-") || !strings.HasSuffix(host, ".files.example.com") {
+		t.Fatalf("RouteHost() = %q", host)
+	}
+	if got := ExternalURL(cfg, fs); got != "https://"+host+"/" {
+		t.Fatalf("ExternalURL() = %q", got)
 	}
 }
 
-func TestParseExtendedFeatures(t *testing.T) {
-	raw := []byte(`
+func TestParseRejectsUnknownFields(t *testing.T) {
+	if _, err := Parse([]byte("activator: {enabled: true}")); err == nil {
+		t.Fatal("Parse() accepted a removed field")
+	}
+}
+
+func TestPathModeAndCustomHostname(t *testing.T) {
+	cfg, err := Parse([]byte(`
 gateway:
-  name: files
   domain: files.example.com
+  port: 8443
   routingMode: Path
   pathPrefix: /files
   allowCustomHostname: true
-fileServer:
-  mountAtRoot: true
-  capabilities:
-    allowArchive: false
-    hidden: [".git", "*.secret"]
-  pod:
-    priorityClassName: storage-high
-    terminationGracePeriodSeconds: 120
-    securityContext:
-      runAsUser: 2000
-      runAsGroup: 2000
-      fsGroup: 2000
-externalAuth:
-  provider: EnvoyGateway
-  verifyURL: http://auth.svc
-networkPolicy:
-  enabled: true
-  egressPolicy: AllowAll
-  allowSameNamespace: true
-activator:
-  enabled: true
-  serviceName: fileserver-activator
-  serviceNamespace: fileserver-system
-  servicePort: 8082
-  wakeTimeout: 45s
-  proxyAllTraffic: true
-`)
-	cfg, err := Parse(raw)
-	if err != nil {
-		t.Fatalf("Parse() error = %v", err)
-	}
-	if cfg.Gateway.RoutingMode != RoutingModePath || cfg.Gateway.PathPrefix != "/files" {
-		t.Fatalf("unexpected gateway path config: %+v", cfg.Gateway)
-	}
-	if !cfg.FileServer.MountAtRoot || cfg.FileServer.Capabilities.AllowArchive == nil || *cfg.FileServer.Capabilities.AllowArchive {
-		t.Fatalf("unexpected capabilities/mountAtRoot: %+v", cfg.FileServer)
-	}
-	if cfg.ExternalAuth.Provider != ExternalAuthProviderEnvoyGateway {
-		t.Fatalf("provider = %q, want EnvoyGateway", cfg.ExternalAuth.Provider)
-	}
-	if !cfg.NetworkPolicy.Enabled || !cfg.NetworkPolicy.AllowActivatorEnabled() || cfg.NetworkPolicy.EgressPolicy != EgressPolicyAllowAll {
-		t.Fatalf("unexpected networkPolicy: %+v", cfg.NetworkPolicy)
-	}
-	if !cfg.Activator.Enabled || cfg.Activator.ServicePort != 8082 || cfg.Activator.WakeTimeout.Duration != 45*time.Second || !cfg.Activator.ProxyAllTraffic {
-		t.Fatalf("unexpected activator: %+v", cfg.Activator)
-	}
-
-	fsDefault := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "ns-a"}}
-	fsNamed := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-data", Namespace: "ns-a"}}
-	fsCustomHost := &v1.FileServer{
-		ObjectMeta: metav1.ObjectMeta{Name: "custom", Namespace: "ns-a"},
-		Spec:       v1.FileServerSpec{Hostname: "data.custom.org"},
-	}
-	if got := RoutePathPrefix(cfg, fsDefault); got != "/files/ns-a" {
-		t.Fatalf("RoutePathPrefix(default) = %q, want /files/ns-a", got)
-	}
-	if got := RoutePathPrefix(cfg, fsNamed); got != "/files/ns-a/pvc-data" {
-		t.Fatalf("RoutePathPrefix(named) = %q, want /files/ns-a/pvc-data", got)
-	}
-	if got := ExternalURL(cfg, fsNamed); got != "https://files.example.com/files/ns-a/pvc-data" {
-		t.Fatalf("ExternalURL(named) = %q", got)
-	}
-	if got := ExternalURL(cfg, fsCustomHost); got != "https://data.custom.org/files/ns-a/custom" {
-		t.Fatalf("ExternalURL(customHost) = %q", got)
-	}
-}
-
-func TestParseRejectsUnknownAuthMode(t *testing.T) {
-	if _, err := Parse([]byte("fileServer: {defaultAuthMode: Digest}")); err == nil {
-		t.Fatal("Parse() accepted an unknown defaultAuthMode")
-	}
-}
-
-func TestUnpublishedWithoutGatewayName(t *testing.T) {
-	cfg, err := Parse([]byte("gateway: {domain: files.example.com}"))
+`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Gateway.Published() {
-		t.Fatal("a config without a Gateway name must not be published")
+	fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-data", Namespace: "ns-a"}}
+	if got := RoutePathPrefix(cfg, fs); got != "/files/ns-a/pvc-data" {
+		t.Fatalf("RoutePathPrefix() = %q", got)
+	}
+	if got := ExternalURL(cfg, fs); got != "https://files.example.com:8443/files/ns-a/pvc-data/" {
+		t.Fatalf("ExternalURL() = %q", got)
+	}
+	custom := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "custom", Namespace: "ns-a"},
+		Spec:       v1.FileServerSpec{Hostname: "data.custom.org"},
+	}
+	if got := RoutePathPrefix(cfg, custom); got != "" {
+		t.Fatalf("custom hostname path prefix = %q, want empty", got)
+	}
+	if got := RouteHost(cfg, custom); got != "data.custom.org" {
+		t.Fatalf("custom RouteHost() = %q", got)
+	}
+
+	noCustom, _ := Parse([]byte("gateway: {domain: files.example.com}"))
+	if got := RouteHost(noCustom, custom); got == "data.custom.org" {
+		t.Fatal("custom hostname honoured although allowCustomHostname is false")
+	}
+	unpublished, _ := Parse(nil)
+	if got := RouteHost(unpublished, custom); got != "" {
+		t.Fatalf("RouteHost(unpublished) = %q, want empty", got)
+	}
+}
+
+func TestHostLabelBoundedAndUnique(t *testing.T) {
+	long := strings.Repeat("a", 63)
+	a := HostLabel("files-", long, "ns-a")
+	b := HostLabel("files-", long, "ns-b")
+	if len(a) > 63 || len(b) > 63 || a == b {
+		t.Fatalf("HostLabel() = %q / %q", a, b)
+	}
+	// "a-b" in "c" and "a" in "b-c" must not collide.
+	if HostLabel("files-", "a-b", "c") == HostLabel("files-", "a", "b-c") {
+		t.Fatal("HostLabel collision on dashed names")
+	}
+}
+
+func TestVolumeFilter(t *testing.T) {
+	cfg, err := Parse([]byte(`
+volumeFilter:
+  denyLabels: {voltrash.scclabs.dev/trash: "true"}
+  autoExcludeLabels: {kubeport.scclabs.dev/expose-fileserver: "false"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vf := cfg.VolumeFilter
+	if !vf.Denied(map[string]string{"voltrash.scclabs.dev/trash": "true"}) || vf.Denied(map[string]string{"voltrash.scclabs.dev/trash": "false"}) {
+		t.Fatal("denyLabels not applied")
+	}
+	if !vf.Denied(map[string]string{v1.LabelExclude: "true"}) {
+		t.Fatal("exclude label must always deny")
+	}
+	if !vf.AutoExcluded(map[string]string{"kubeport.scclabs.dev/expose-fileserver": "false"}) ||
+		!vf.AutoExcluded(map[string]string{v1.LabelAutoExpose: "false"}) {
+		t.Fatal("autoExcludeLabels not applied")
 	}
 }
 
@@ -153,24 +141,26 @@ func TestParseValidationRejectsUnsafeValues(t *testing.T) {
 		`gateway: {routingMode: Path, pathPrefix: "/files/"}`,
 		`gateway: {routingMode: Path, pathPrefix: "/files/../bad"}`,
 		`fileServer: {idleTimeout: -5s}`,
-		`fileServer: {capabilities: {hidden: ["a,b"]}}`,
-		`fileServer: {capabilities: {hidden: ["$(DUFS_PASSWORD)"]}}`,
-		`fileServer: {capabilities: {hidden: ["--allow-all"]}}`,
+		`fileServer: {defaultAuthMode: Digest}`,
+		`fileServer: {hostPrefix: "UPPER"}`,
+		`fileServer: {capabilities: {hidden: ["a/b"]}}`,
 		`fileServer: {capabilities: {hidden: [""]}}`,
+		`fileServer: {capabilities: {hidden: ["["]}}`,
 		`fileServer: {pod: {securityContext: {runAsUser: -1}}}`,
 		`fileServer: {pod: {terminationGracePeriodSeconds: -5}}`,
-		`externalAuth: {provider: Traefik}`,
+		`dataPlane: {defaultExecutionMode: Lambda}`,
+		`dataPlane: {sharedPools: [{name: a, mountPath: /mnt/a}]}`,
+		`dataPlane: {sharedPools: [{name: a, csiDriver: x, mountPath: /}]}`,
+		`dataPlane: {sharedPools: [{name: a, csiDriver: x, mountPath: /a}, {name: a, csiDriver: y, mountPath: /b}]}`,
 		`externalAuth: {verifyURL: "ftp://bad.local"}`,
 		`externalAuth: {verifyURL: "http:///nohost"}`,
 		`externalAuth: {verifyPath: "relative/path"}`,
 		`externalAuth: {verifyPath: "/v1/../escape"}`,
-		`externalAuth: {verifyPath: "/v1/auth\nX-Injected: 1"}`,
-		`externalAuth: {audience: "fileserver bad"}`,
-		`externalAuth: {scope: "files:rw\r\n"}`,
+		`externalAuth: {cacheTTL: 1h}`,
+		`externalAuth: {forwardHeaders: ["Bad Header"]}`,
 		`networkPolicy: {egressPolicy: Block}`,
-		`activator: {enabled: true}`,
-		`activator: {servicePort: 70000}`,
-		`activator: {wakeTimeout: -1s}`,
+		`networkPolicy: {enabled: true}`,
+		`volumeFilter: {denyLabels: {"bad key!": "x"}}`,
 	}
 	for _, raw := range invalid {
 		if _, err := Parse([]byte(raw)); err == nil {
@@ -179,25 +169,33 @@ func TestParseValidationRejectsUnsafeValues(t *testing.T) {
 	}
 }
 
-func TestCustomHostnameAndUnpublishedRouting(t *testing.T) {
-	fs := &v1.FileServer{
-		ObjectMeta: metav1.ObjectMeta{Name: v1.DefaultName, Namespace: "ns-a"},
-		Spec:       v1.FileServerSpec{Hostname: "custom.example.com"},
+func FuzzConfigParse(f *testing.F) {
+	for _, s := range []string{"", "gateway: {domain: a.b}", "dataPlane: {sharedPools: [{name: a, csiDriver: x, mountPath: /a}]}",
+		"externalAuth: {verifyURL: http://a, requestHeaders: {X-A: '${namespace}'}}"} {
+		f.Add(s)
 	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		cfg, err := Parse([]byte(raw))
+		if err != nil {
+			return
+		}
+		// A valid config always yields bounded DNS labels and clean prefixes.
+		if cfg.Gateway.RoutingMode == RoutingModePath && cfg.Gateway.PathPrefix != "" {
+			if err := ValidatePathPrefix("p", cfg.Gateway.PathPrefix); err != nil {
+				t.Fatalf("accepted invalid pathPrefix %q", cfg.Gateway.PathPrefix)
+			}
+		}
+		if l := HostLabel(cfg.FileServer.HostPrefix, "name", "ns"); len(l) > 63 {
+			t.Fatalf("HostLabel too long: %q", l)
+		}
+	})
+}
 
-	unpublished, err := Parse([]byte("gateway: {domain: files.example.com, allowCustomHostname: true}"))
-	if err != nil {
-		t.Fatal(err)
+func TestSecretNameKeepsLegacyDefault(t *testing.T) {
+	if got := SecretName("default"); got != "fileserver-credentials" {
+		t.Fatalf("SecretName(default) = %q", got)
 	}
-	if got := RouteHost(unpublished, fs); got != "" {
-		t.Fatalf("RouteHost(unpublished) = %q, want empty", got)
-	}
-
-	disabledCustom, err := Parse([]byte("gateway: {name: gw, domain: files.example.com}"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := RouteHost(disabledCustom, fs); got != "files-ns-a.files.example.com" {
-		t.Fatalf("RouteHost(allowCustomHostname=false) = %q, want default host", got)
+	if got := SecretName("data"); got != "fileserver-credentials-data" {
+		t.Fatalf("SecretName(data) = %q", got)
 	}
 }

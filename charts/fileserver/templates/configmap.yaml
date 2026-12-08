@@ -1,11 +1,9 @@
 {{- $cfg := deepCopy .Values.config }}
-{{- if $cfg.activator.enabled }}
-{{- if not $cfg.activator.serviceName }}
-{{- $_ := set $cfg.activator "serviceName" (include "fileserver.activatorServiceName" .) }}
+{{- if not $cfg.networkPolicy.routerNamespace }}
+{{- $_ := set $cfg.networkPolicy "routerNamespace" .Release.Namespace }}
 {{- end }}
-{{- if not $cfg.activator.serviceNamespace }}
-{{- $_ := set $cfg.activator "serviceNamespace" .Release.Namespace }}
-{{- end }}
+{{- if not $cfg.networkPolicy.routerPodLabels }}
+{{- $_ := set $cfg.networkPolicy "routerPodLabels" (include "fileserver.selectorLabels" . | fromYaml) }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap

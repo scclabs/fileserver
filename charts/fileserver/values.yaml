@@ -9,6 +9,7 @@ image:
 nameOverride: ""
 fullnameOverride: ""
 
+# Every replica serves the router; the controllers run on the leader only.
 replicas: 1
 
 # Leader election is required when running more than one replica.
@@ -22,7 +23,8 @@ podDisruptionBudget:
 metrics:
   enabled: false
   port: 8080
-  secure: false
+  # Serve metrics over HTTPS with authentication and authorization.
+  secure: true
   serviceMonitor:
     enabled: false
     interval: 30s
@@ -33,16 +35,60 @@ operatorNetworkPolicy:
   enabled: false
   # Optional NetworkPolicyPeer list allowed to scrape the metrics port.
   metricsFrom: []
+  # Optional NetworkPolicyPeer list allowed to reach the router port
+  # (typically the Gateway data plane). Empty allows every source.
+  routerFrom: []
+
+# The shared router: one Service and one HTTPRoute for every file server.
+router:
+  port: 8082
+  # How long a request waits for an isolated backend Pod to start.
+  wakeTimeout: 90s
+  service:
+    type: ClusterIP
+    port: 80
+    annotations: {}
+  # Volumes and mounts of the router container, e.g. the NFS shares of
+  # config.dataPlane.sharedPools (mounted at each pool's mountPath).
+  extraVolumes: []
+  extraVolumeMounts: []
+
+# The HTTPRoute that sends every file server host (Subdomain mode) or the
+# domain (Path mode) to the router.
+httpRoute:
+  enabled: true
+  # Parent Gateway of the route. It must terminate TLS for *.<domain>
+  # (or <domain> in Path mode) and allow routes from the release namespace.
+  parentRefs: []
+  #  - name: files-gateway
+  #    namespace: gateway-system
+  #    sectionName: https
+  # Extra hostnames, e.g. the custom spec.hostname values allowed by
+  # config.gateway.allowCustomHostname.
+  extraHostnames: []
+  # Gateway API timeouts of the rule ("0s" disables the request timeout for
+  # large uploads and downloads where the Gateway supports it).
+  timeouts:
+    request: 0s
+  labels: {}
+  annotations: {}
 
 # Extra arguments for the manager binary.
 extraArgs: []
 
 resources:
   requests:
-    cpu: 10m
-    memory: 64Mi
+    cpu: 50m
+    memory: 128Mi
   limits:
-    memory: 256Mi
+    memory: 512Mi
+
+# Pod security context. Pin runAsUser/runAsGroup/fsGroup when the shared
+# pools need a specific identity to read and write files (e.g. NFS).
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
 
 imagePullSecrets: []
 nodeSelector: {}
@@ -54,42 +100,31 @@ podLabels: {}
 # The operator configuration, rendered to the ConfigMap read at startup.
 config:
   gateway:
-    # Parent Gateway (Gateway API) of the file server HTTPRoutes. It must
-    # terminate TLS for *.<domain> (or <domain> in Path mode) and allow routes
-    # from the file server namespaces. Empty name or domain means the file
-    # servers are not published, and their status reports Failed.
-    name: ""
-    # Namespace of the Gateway; empty means each file server's namespace.
-    namespace: ""
-    # Optional listener of the Gateway to attach to.
-    sectionName: ""
-    # Wildcard DNS suffix, e.g. dev1.example.com.
+    # DNS suffix served by the Gateway listener, e.g. files.example.com.
+    # Empty means no file server is published.
     domain: ""
     # External HTTPS port of the Gateway listener; 443 is left out of the URLs.
     port: 443
-    # Routing mode: Subdomain (default) or Path.
+    # Routing mode: Subdomain (<hostPrefix><name>-<namespace>-<hash>.<domain>)
+    # or Path (<domain><pathPrefix>/<namespace>/<name>/).
     routingMode: Subdomain
     # Optional base path prefix when routingMode is Path (e.g. /files).
     pathPrefix: ""
-    # Allow FileServer objects to override the route host via spec.hostname.
+    # Honour FileServer spec.hostname. Add the hostnames to httpRoute.extraHostnames.
     allowCustomHostname: false
-    # Extra labels and annotations merged onto generated HTTPRoutes, e.g. to
-    # attach external-auth policies.
-    labels: {}
-    annotations: {}
   fileServer:
-    # The dufs image that serves the volumes.
-    image: docker.io/sigoden/dufs:v0.46.0
-    # A file server is scaled to zero after this long without activity.
+    # Image of isolated backend Pods. Empty means the operator image.
+    image: ""
+    # An isolated backend Pod is deleted after this long without activity.
     idleTimeout: 30m
-    # Prefix of the file server host name in Subdomain routing mode.
+    # Prefix of the file server host label in Subdomain routing mode.
     hostPrefix: files-
-    # authMode (Basic or External) of the per-claim file servers the operator
-    # creates in namespaces labelled fileserver.scclabs.dev/enabled=true.
+    # authMode (Basic or External) of the virtual per-claim file servers
+    # pvc-<claim> of namespaces labelled fileserver.scclabs.dev/enabled=true.
     defaultAuthMode: Basic
-    # Mount a single served volume directly at / instead of /<name>.
+    # Serve a single volume directly at / instead of /<name>/.
     mountAtRoot: false
-    # Default dufs capability toggles and hidden patterns.
+    # Default file operations and hidden patterns.
     capabilities:
       allowUpload: true
       allowDelete: true
@@ -98,7 +133,7 @@ config:
       allowSymlink: false
       enableCORS: true
       hidden: []
-    # Default dufs Pod overrides (resources, securityContext, scheduling, imagePullSecrets).
+    # Default overrides of isolated backend Pods.
     pod:
       resources: {}
       securityContext: {}
@@ -107,31 +142,48 @@ config:
       affinity: {}
       priorityClassName: ""
       imagePullSecrets: []
-      terminationGracePeriodSeconds: null
+  volumeFilter:
+    # Claims with any of these labels are never served, not even when listed
+    # explicitly (fileserver.scclabs.dev/exclude=true always applies).
+    denyLabels:
+      voltrash.scclabs.dev/trash: "true"
+    # Claims with any of these labels are left out of automatic discovery and
+    # virtual per-claim file servers (fileserver.scclabs.dev/auto-expose=false
+    # always applies).
+    autoExcludeLabels:
+      kubeport.scclabs.dev/expose-fileserver: "false"
+  dataPlane:
+    # Auto (Shared when the volume is on a shared pool, else IsolatedPod),
+    # Shared or IsolatedPod.
+    defaultExecutionMode: Auto
+    # Storage backends mounted into the router (router.extraVolumes) so their
+    # volumes are served in-process without a Pod.
+    sharedPools: []
+    #  - name: nfs
+    #    csiDriver: nfs.csi.k8s.io
+    #    volumeAttributes: {server: nfs.example.com, share: /exports}
+    #    pathAttribute: subdir
+    #    mountPath: /pools/nfs
   externalAuth:
-    # Gateway policy provider for External authMode: Agentgateway or EnvoyGateway.
-    provider: Agentgateway
-    # Base URL of the ext-authz server (for example
-    # http://kp-kp-apiserver.kubeport-system.svc). Required when any FileServer
-    # uses authMode: External; empty fails closed.
+    # Forward-auth service for authMode: External. Empty fails closed (503).
     verifyURL: ""
-    verifyPath: "/v1/auth/verify"
-    audience: "fileserver"
-    scope: "files:rw"
+    verifyPath: /
+    timeout: 5s
+    # Headers sent to the auth service; values may use ${namespace}, ${name},
+    # ${accessMode} (ro|rw) and ${hostname}.
+    requestHeaders:
+      X-Auth-Request-Namespace: ${namespace}
+      X-Auth-Request-Name: ${name}
+      X-Auth-Request-Access: ${accessMode}
+    # Client headers forwarded to the auth service.
+    forwardHeaders: [Authorization, Cookie, X-Api-Key]
+    # Auth response headers passed to the backend.
+    passResponseHeaders: []
+    cacheTTL: 5s
   networkPolicy:
-    # Generate a NetworkPolicy per FileServer limiting ingress to TCP 5000.
+    # Create a NetworkPolicy per isolated backend Pod admitting only the router.
     enabled: false
-    gatewayNamespaceSelector: {}
-    gatewayPodSelector: {}
-    allowActivator: true
-    allowSameNamespace: false
+    # Defaults to the release namespace and the router Pod labels.
+    routerNamespace: ""
+    routerPodLabels: {}
     egressPolicy: DenyAll
-  activator:
-    # Enable scale-from-zero reverse proxy on incoming HTTPRoute requests.
-    enabled: false
-    # Defaults to <fullname>-activator and the release namespace when empty.
-    serviceName: ""
-    serviceNamespace: ""
-    servicePort: 8080
-    wakeTimeout: 60s
-    proxyAllTraffic: false

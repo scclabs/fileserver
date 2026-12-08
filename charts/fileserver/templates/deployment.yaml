@@ -36,13 +36,10 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "fileserver.fullname" . }}
-      {{- if .Values.config.activator.enabled }}
+      # Let the router drain in-flight transfers.
       terminationGracePeriodSeconds: 60
-      {{- end }}
       securityContext:
-        runAsNonRoot: true
-        seccompProfile:
-          type: RuntimeDefault
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -59,11 +56,8 @@ spec:
             - --metrics-bind-address=0
             {{- end }}
             - --health-probe-bind-address=:8081
-            {{- if .Values.config.activator.enabled }}
-            - --activator-bind-address=:8082
-            {{- else }}
-            - --activator-bind-address=0
-            {{- end }}
+            - --router-bind-address=:{{ .Values.router.port }}
+            - --wake-timeout={{ .Values.router.wakeTimeout }}
             - --config-name={{ include "fileserver.configMapName" . }}
             - --leader-elect={{ .Values.leaderElection }}
             {{- with .Values.extraArgs }}
@@ -75,6 +69,9 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Isolated backend Pods run this image unless config.fileServer.image is set.
+            - name: OPERATOR_IMAGE
+              value: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           ports:
             - name: health
               containerPort: 8081
@@ -84,11 +81,9 @@ spec:
               containerPort: {{ .Values.metrics.port }}
               protocol: TCP
             {{- end }}
-            {{- if .Values.config.activator.enabled }}
-            - name: activator
-              containerPort: 8082
+            - name: router
+              containerPort: {{ .Values.router.port }}
               protocol: TCP
-            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -109,6 +104,14 @@ spec:
             capabilities:
               drop:
                 - ALL
+          {{- with .Values.router.extraVolumeMounts }}
+          volumeMounts:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with .Values.router.extraVolumes }}
+      volumes:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

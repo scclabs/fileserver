@@ -22,6 +22,9 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
+    - jsonPath: .status.executionMode
+      name: Mode
+      type: string
     - jsonPath: .status.url
       name: URL
       type: string
@@ -32,9 +35,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          FileServer is an on-demand file transfer service (dufs) for the volumes of
-          a project. Clients wake it by updating the fileserver.scclabs.dev/last-active
-          annotation; it scales to zero after idleTimeout.
+          FileServer serves the volumes of a namespace over HTTP and WebDAV through
+          the shared fileserver router. It holds no running objects while idle.
         properties:
           apiVersion:
             description: |-
@@ -57,20 +59,19 @@ spec:
             description: spec defines the desired state of FileServer
             properties:
               alwaysOn:
-                description: alwaysOn keeps the server scaled to 1 replica whenever
-                  volumes are present, ignoring idleTimeout.
+                description: alwaysOn keeps the isolated backend Pod running, ignoring
+                  idleTimeout.
                 type: boolean
               authMode:
                 default: Basic
-                description: |-
-                  authMode selects Basic (default generated Secret) or External (proxy-authenticated)
-                  mode for dufs.
+                description: authMode selects Basic (credentials Secret) or External
+                  (platform forward-auth).
                 enum:
                 - Basic
                 - External
                 type: string
               capabilities:
-                description: capabilities configures dufs operations (upload, delete,
+                description: capabilities configures file operations (upload, delete,
                   search, archive, symlink, CORS, hidden).
                 properties:
                   allowArchive:
@@ -94,21 +95,28 @@ spec:
                       to true.
                     type: boolean
                   enableCORS:
-                    description: enableCORS enables permissive CORS headers on dufs
-                      responses. Defaults to true.
+                    description: enableCORS enables permissive CORS headers on responses.
+                      Defaults to true.
                     type: boolean
                   hidden:
                     description: hidden lists glob patterns hidden from directory
                       listings (e.g. ".git", "*.env").
                     items:
+                      maxLength: 256
+                      minLength: 1
                       type: string
                     maxItems: 64
                     type: array
+                    x-kubernetes-validations:
+                    - message: hidden patterns match single path segments and must
+                        not contain '/'
+                      rule: self.all(p, !p.contains('/'))
                 type: object
               credentialsSecretRef:
                 description: |-
-                  credentialsSecretRef references an existing BasicAuth Secret in the same namespace
-                  instead of generating a random password Secret.
+                  credentialsSecretRef references an existing basic-auth Secret in the same
+                  namespace, labelled fileserver.scclabs.dev/allow-credentials=true,
+                  instead of the generated fileserver-credentials-<name> Secret.
                 properties:
                   name:
                     default: ""
@@ -121,28 +129,85 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
+              executionMode:
+                description: |-
+                  executionMode selects the data plane: Auto (default from the platform
+                  config), Shared (in-process in the router) or IsolatedPod (one Pod per
+                  file server while in use).
+                enum:
+                - Auto
+                - Shared
+                - IsolatedPod
+                type: string
               hostname:
-                description: hostname overrides the generated host in the HTTPRoute
-                  and status URL.
+                description: |-
+                  hostname serves the file server on this exact host (it must be routed to
+                  the router by the platform HTTPRoute). When several file servers claim
+                  the same hostname the earliest created one wins.
                 maxLength: 253
                 pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?\.)*[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
               idleTimeout:
                 description: |-
-                  idleTimeout stops the server after no activity for this long. Defaults
-                  to the platform setting.
+                  idleTimeout releases the isolated backend Pod after no activity for this
+                  long. Defaults to the platform setting.
                 type: string
               mountAtRoot:
-                description: mountAtRoot mounts a single served volume directly at
-                  / instead of /<name>.
+                description: |-
+                  mountAtRoot serves the single mount directly at / instead of /<name>.
+                  Defaults to the platform setting, which only applies when exactly one
+                  volume is served.
                 type: boolean
+              mounts:
+                description: |-
+                  mounts lists the PersistentVolumeClaims to serve, each under /<name>.
+                  Empty serves every eligible ReadWriteMany claim of the namespace
+                  (automatic discovery, narrowed by volumeSelector).
+                items:
+                  description: FileServerMount serves one PersistentVolumeClaim of
+                    the namespace.
+                  properties:
+                    claimName:
+                      description: claimName is the PersistentVolumeClaim in the same
+                        namespace.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    name:
+                      description: name is the path segment (/<name>) the claim is
+                        served under. Defaults to claimName.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    readOnly:
+                      description: readOnly serves this mount without write permissions.
+                      type: boolean
+                    subPath:
+                      description: subPath serves a relative directory inside the
+                        claim instead of its root.
+                      maxLength: 512
+                      type: string
+                  required:
+                  - claimName
+                  type: object
+                  x-kubernetes-validations:
+                  - message: subPath must be a clean relative path without leading/trailing
+                      whitespace, dot segments, or backslashes
+                    rule: '!has(self.subPath) || size(self.subPath) == 0 || (self.subPath
+                      == self.subPath.trim() && !self.subPath.startsWith(''/'') &&
+                      !self.subPath.contains(''\\'') && !self.subPath.split(''/'').exists(s,
+                      s == ''.'' || s == ''..''))'
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: atomic
               pod:
-                description: pod overrides dufs Pod scheduling, resources, securityContext,
-                  and imagePullSecrets.
+                description: pod customizes the isolated backend Pod.
                 properties:
                   affinity:
                     description: affinity specifies advanced scheduling constraints
-                      for the dufs Pod.
+                      of the backend Pod.
                     properties:
                       nodeAffinity:
                         description: Describes node affinity scheduling rules for
@@ -1061,7 +1126,7 @@ spec:
                         type: object
                     type: object
                   imagePullSecrets:
-                    description: imagePullSecrets lists Secrets for pulling the dufs
+                    description: imagePullSecrets lists Secrets for pulling the backend
                       image from private registries.
                     items:
                       description: |-
@@ -1079,20 +1144,26 @@ spec:
                           type: string
                       type: object
                       x-kubernetes-map-type: atomic
+                    maxItems: 16
                     type: array
                   nodeSelector:
                     additionalProperties:
                       type: string
-                    description: nodeSelector constrains which nodes the dufs Pod
+                    description: nodeSelector constrains which nodes the backend Pod
                       may be scheduled onto.
                     type: object
                   priorityClassName:
-                    description: priorityClassName sets the PriorityClass of the dufs
-                      Pod.
+                    description: |-
+                      priorityClassName sets the PriorityClass of the backend Pod. system-*
+                      classes are reserved for cluster components.
+                    maxLength: 253
                     type: string
+                    x-kubernetes-validations:
+                    - message: system- priority classes are reserved
+                      rule: '!self.startsWith(''system-'')'
                   resources:
                     description: resources overrides CPU/memory requests and limits
-                      for the dufs container.
+                      of the backend container.
                     properties:
                       claims:
                         description: |-
@@ -1152,7 +1223,7 @@ spec:
                     type: object
                   securityContext:
                     description: securityContext overrides user/group/fsGroup settings
-                      for the dufs Pod.
+                      of the backend Pod.
                     properties:
                       fsGroup:
                         description: fsGroup sets the pod supplemental fsGroup. Defaults
@@ -1165,7 +1236,7 @@ spec:
                           changes on volume mounts. Defaults to OnRootMismatch.
                         type: string
                       runAsGroup:
-                        description: runAsGroup sets the GID of the dufs container.
+                        description: runAsGroup sets the GID of the backend container.
                           Defaults to 1000.
                         format: int64
                         minimum: 0
@@ -1175,20 +1246,25 @@ spec:
                           Defaults to true.
                         type: boolean
                       runAsUser:
-                        description: runAsUser sets the UID of the dufs container.
+                        description: runAsUser sets the UID of the backend container.
                           Defaults to 1000.
                         format: int64
                         minimum: 0
                         type: integer
                     type: object
+                    x-kubernetes-validations:
+                    - message: 'runAsUser 0 requires runAsNonRoot: false'
+                      rule: '!has(self.runAsUser) || self.runAsUser != 0 || (has(self.runAsNonRoot)
+                        && !self.runAsNonRoot)'
                   terminationGracePeriodSeconds:
                     description: terminationGracePeriodSeconds sets how long Kubernetes
                       waits before forcing Pod termination.
                     format: int64
+                    maximum: 3600
                     minimum: 0
                     type: integer
                   tolerations:
-                    description: tolerations allows the dufs Pod to schedule onto
+                    description: tolerations allows the backend Pod to schedule onto
                       tainted nodes.
                     items:
                       description: |-
@@ -1227,44 +1303,45 @@ spec:
                             If the operator is Exists, the value should be empty, otherwise just a regular string.
                           type: string
                       type: object
+                    maxItems: 32
                     type: array
                 type: object
               suspend:
-                description: suspend immediately scales the server to 0 replicas and
-                  blocks wakeups while true.
+                description: suspend stops serving immediately and blocks wakeups
+                  while true.
                 type: boolean
               volumeMounts:
                 description: |-
-                  volumeMounts explicitly names mounted PVCs with optional subPath and readOnly
-                  controls. Can be combined with or used instead of volumes.
+                  volumeMounts is the v0.x list of named mounts.
+                  Deprecated: use mounts, which has the same fields.
                 items:
-                  description: FileServerVolumeMount declares a named mount backed
-                    by a PVC and optional subPath.
+                  description: FileServerMount serves one PersistentVolumeClaim of
+                    the namespace.
                   properties:
                     claimName:
-                      description: claimName is the PersistentVolumeClaim to mount
-                        in the same namespace.
+                      description: claimName is the PersistentVolumeClaim in the same
+                        namespace.
+                      maxLength: 253
                       minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
                     name:
-                      description: name is the path segment under the file server
-                        root (/<name>) and volume mount name.
-                      maxLength: 63
+                      description: name is the path segment (/<name>) the claim is
+                        served under. Defaults to claimName.
+                      maxLength: 253
                       minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
                     readOnly:
-                      description: readOnly serves this mount without write/upload/delete
-                        permissions.
+                      description: readOnly serves this mount without write permissions.
                       type: boolean
                     subPath:
-                      description: subPath mounts a relative subdirectory inside the
-                        PVC instead of its root.
+                      description: subPath serves a relative directory inside the
+                        claim instead of its root.
                       maxLength: 512
                       type: string
                   required:
                   - claimName
-                  - name
                   type: object
                   x-kubernetes-validations:
                   - message: subPath must be a clean relative path without leading/trailing
@@ -1275,15 +1352,11 @@ spec:
                       s == ''.'' || s == ''..''))'
                 maxItems: 64
                 type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
+                x-kubernetes-list-type: atomic
               volumeSelector:
                 description: |-
-                  volumeSelector narrows automatic discovery to ReadWriteMany PVCs whose
-                  labels match. It has no effect when volumes or volumeMounts are set,
-                  because those are explicit lists. An empty selector keeps the default:
-                  every live ReadWriteMany PVC except ignored and opt-out claims.
+                  volumeSelector narrows automatic discovery to ReadWriteMany claims whose
+                  labels match. It has no effect when mounts is set.
                 properties:
                   matchExpressions:
                     description: matchExpressions is a list of label selector requirements.
@@ -1330,11 +1403,13 @@ spec:
                 x-kubernetes-map-type: atomic
               volumes:
                 description: |-
-                  volumes lists the PVCs to serve. Empty serves every ReadWriteMany volume
-                  of the namespace that is not in the trash (voltrash.scclabs.dev/trash=true).
+                  volumes is the v0.x list of claims to serve.
+                  Deprecated: use mounts. Each entry is served as a mount named after the claim.
                 items:
                   type: string
+                maxItems: 64
                 type: array
+                x-kubernetes-list-type: atomic
             type: object
             x-kubernetes-validations:
             - message: suspend and alwaysOn cannot both be true
@@ -1342,13 +1417,16 @@ spec:
                 self.alwaysOn)'
             - message: idleTimeout must be positive
               rule: '!has(self.idleTimeout) || duration(self.idleTimeout) > duration(''0s'')'
-            - message: mountAtRoot requires at most one explicit volume
-              rule: '!(has(self.mountAtRoot) && self.mountAtRoot) || ((has(self.volumes)
-                ? size(self.volumes) : 0) + (has(self.volumeMounts) ? size(self.volumeMounts)
-                : 0) <= 1)'
+            - message: mountAtRoot requires exactly one explicit mount
+              rule: '!(has(self.mountAtRoot) && self.mountAtRoot) || (has(self.mounts)
+                ? size(self.mounts) : 0) + (has(self.volumes) ? size(self.volumes)
+                : 0) + (has(self.volumeMounts) ? size(self.volumeMounts) : 0) == 1'
             - message: credentialsSecretRef is only valid in Basic authMode
               rule: '!has(self.credentialsSecretRef) || !has(self.authMode) || self.authMode
                 == ''Basic'''
+            - message: mount names must be unique
+              rule: '!has(self.mounts) || self.mounts.all(m, self.mounts.exists_one(o,
+                (has(o.name) ? o.name : o.claimName) == (has(m.name) ? m.name : m.claimName)))'
           status:
             description: status defines the observed state of FileServer
             properties:
@@ -1411,11 +1489,24 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              executionMode:
+                description: executionMode is the data plane actually serving the
+                  file server.
+                enum:
+                - Auto
+                - Shared
+                - IsolatedPod
+                type: string
               lastActiveTime:
                 description: lastActiveTime is the latest activity seen (client heartbeat
                   or request).
                 format: date-time
                 type: string
+              observedGeneration:
+                description: observedGeneration is the spec generation the status
+                  reflects.
+                format: int64
+                type: integer
               phase:
                 description: FileServerPhase summarises the server state.
                 enum:
@@ -1430,7 +1521,7 @@ spec:
                 type: string
               skippedVolumes:
                 description: skippedVolumes lists explicitly referenced PVCs that
-                  were skipped (not found, trashed, or terminating).
+                  were skipped (not found, excluded, or terminating).
                 items:
                   description: SkippedVolume records an explicitly requested PVC that
                     could not be mounted.
@@ -1442,7 +1533,7 @@ spec:
                       description: reason explains why the PVC was skipped.
                       enum:
                       - NotFound
-                      - Trashed
+                      - Excluded
                       - Terminating
                       type: string
                   required:

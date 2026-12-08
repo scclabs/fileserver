@@ -29,5 +29,8 @@ jobs:
       - name: Run linter
         run: make lint
 
+      - name: Verify generated files and chart copies
+        run: make verify-generated
+
       - name: Lint the Helm chart
         run: make helm-lint

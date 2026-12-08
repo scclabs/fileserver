@@ -10,7 +10,7 @@ rules:
   - configmaps
   - namespaces
   - persistentvolumeclaims
-  - pods
+  - persistentvolumes
   verbs:
   - get
   - list
@@ -18,14 +18,18 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods/log
+  - pods
   verbs:
+  - create
+  - delete
   - get
+  - list
+  - patch
+  - watch
 - apiGroups:
   - ""
   resources:
   - secrets
-  - services
   verbs:
   - create
   - get
@@ -40,28 +44,6 @@ rules:
   verbs:
   - create
   - patch
-- apiGroups:
-  - agentgateway.dev
-  resources:
-  - agentgatewaypolicies
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - watch
-- apiGroups:
-  - apps
-  resources:
-  - deployments
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - watch
 - apiGroups:
   - authentication.k8s.io
   resources:
@@ -79,18 +61,9 @@ rules:
   resources:
   - fileservers
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
   - watch
-- apiGroups:
-  - fileserver.scclabs.dev
-  resources:
-  - fileservers/finalizers
-  verbs:
-  - update
 - apiGroups:
   - fileserver.scclabs.dev
   resources:
@@ -100,36 +73,8 @@ rules:
   - patch
   - update
 - apiGroups:
-  - gateway.envoyproxy.io
-  resources:
-  - securitypolicies
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - watch
-- apiGroups:
-  - gateway.networking.k8s.io
-  resources:
-  - httproutes
-  - referencegrants
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - watch
-- apiGroups:
   - networking.k8s.io
   resources:
   - networkpolicies
   verbs:
   - create
-  - delete
-  - get
-  - list
-  - patch
-  - watch

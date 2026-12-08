@@ -87,6 +87,15 @@ CHART_DIR ?= charts/fileserver
 CHART_VERSION ?= $(shell awk '/^version:/ {print $$2}' $(CHART_DIR)/Chart.yaml)
 CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
+.PHONY: sync-chart
+sync-chart: manifests ## Copy the generated CRD and ClusterRole into the Helm chart.
+	cp config/crd/bases/fileserver.scclabs.dev_fileservers.yaml $(CHART_DIR)/templates/crd.yaml
+	sed 's/^  name: manager-role$$/  name: {{ include "fileserver.fullname" . }}/' config/rbac/role.yaml > $(CHART_DIR)/templates/clusterrole.yaml
+
+.PHONY: verify-generated
+verify-generated: manifests generate sync-chart ## Fail when generated files or the chart copies are stale.
+	git diff --exit-code -- config/ api/ $(CHART_DIR)/templates/crd.yaml $(CHART_DIR)/templates/clusterrole.yaml
+
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.
 	$(HELM) lint $(CHART_DIR)

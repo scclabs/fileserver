@@ -24,6 +24,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash/fnv"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,6 +58,8 @@ import (
 const (
 	idxFileServerHostname = "spec.hostname"
 	idxFileServerSecret   = "spec.credentialsSecretRef"
+	idxFileServerClaim    = "spec.mounts.claimName"
+	claimIndexWildcard    = "*"
 	// lastActiveGranularity throttles status.lastActiveTime updates from Pod activity.
 	lastActiveGranularity = time.Minute
 	maxConcurrent         = 16
@@ -64,9 +68,8 @@ const (
 // +kubebuilder:rbac:groups=fileserver.scclabs.dev,resources=fileservers,verbs=get;list;watch
 // +kubebuilder:rbac:groups=fileserver.scclabs.dev,resources=fileservers/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete;patch
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims;persistentvolumes;namespaces,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=create
@@ -184,14 +187,14 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 
-	orig := fs.Status.DeepCopy()
-	r.computeStatus(fs, rt, secret, hasPod, pod, now)
-	if fs.Status.Phase == v1.FileServerFailed && orig.Phase != v1.FileServerFailed {
+	origFS := fs.DeepCopy()
+	r.computeStatus(fs, rt, secret, hasPod, pod)
+	if fs.Status.Phase == v1.FileServerFailed && origFS.Status.Phase != v1.FileServerFailed {
 		r.event(fs, corev1.EventTypeWarning, rt.Failure.Reason, "%s", rt.Failure.Message)
 	}
 	r.Metrics.SetPhase(req.String(), fs.Status.Phase)
-	if !equality.Semantic.DeepEqual(*orig, fs.Status) {
-		if err := r.Status().Update(ctx, fs); err != nil {
+	if !equality.Semantic.DeepEqual(origFS.Status, fs.Status) {
+		if err := r.Status().Patch(ctx, fs, client.MergeFrom(origFS)); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -205,15 +208,11 @@ func (r *FileServerReconciler) wakeBackend(ctx context.Context, cfg *config.Conf
 	if !rt.Serving() || rt.Mode != v1.ExecutionModeIsolatedPod || len(rt.Mounts) == 0 {
 		return ctrl.Result{}, nil
 	}
-	wake, until := wantsBackend(rt, now)
-	switch {
-	case !wake:
+	if !wantsBackend(rt, now) {
 		return ctrl.Result{}, nil
-	case *hasPod && pod.Annotations[backend.AnnotationConfigHash] == rt.BackendHash:
-		if rt.AlwaysOn {
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{RequeueAfter: until.Sub(now) + time.Second}, nil
+	}
+	if *hasPod && pod.Annotations[backend.AnnotationConfigHash] == rt.BackendHash {
+		return ctrl.Result{}, nil
 	}
 	created, err := r.Backends.Ensure(ctx, cfg, rt)
 	if backend.IsReplacing(err) {
@@ -227,14 +226,12 @@ func (r *FileServerReconciler) wakeBackend(ctx context.Context, cfg *config.Conf
 	return ctrl.Result{}, nil
 }
 
-// wantsBackend reports whether a heartbeat (or alwaysOn) asks for a running
-// backend, and until when.
-func wantsBackend(rt *route.Route, now time.Time) (bool, time.Time) {
+// wantsBackend reports whether a heartbeat (or alwaysOn) asks for a running backend.
+func wantsBackend(rt *route.Route, now time.Time) bool {
 	if rt.AlwaysOn {
-		return true, time.Time{}
+		return true
 	}
-	until := rt.Heartbeat.Add(rt.IdleTimeout)
-	return !rt.Heartbeat.IsZero() && now.Before(until), until
+	return !rt.Heartbeat.IsZero() && now.Before(rt.Heartbeat.Add(rt.IdleTimeout))
 }
 
 type failure struct{ reason, msg string }
@@ -253,7 +250,7 @@ func (r *FileServerReconciler) hostnameWinner(ctx context.Context, fs *v1.FileSe
 			continue
 		}
 		if c := o.CreationTimestamp.Compare(fs.CreationTimestamp.Time); c < 0 ||
-			(c == 0 && (o.Namespace+"/"+o.Name) < (fs.Namespace+"/"+fs.Name)) {
+			(c == 0 && (o.Namespace < fs.Namespace || (o.Namespace == fs.Namespace && o.Name < fs.Name))) {
 			return o.Namespace + "/" + o.Name, nil
 		}
 	}
@@ -266,13 +263,13 @@ func (r *FileServerReconciler) reconcileCredentials(ctx context.Context, fs *v1.
 	s := &corev1.Secret{}
 	err := r.Get(ctx, key, s)
 	if err == nil {
-		if !rt.ManagedCredentials || metav1.IsControlledBy(s, fs) || metav1.GetControllerOf(s) == nil {
+		if !rt.ManagedCredentials || metav1.IsControlledBy(s, fs) || len(s.OwnerReferences) == 0 {
 			if _, perr := router.ParseCredentials(s); perr != nil {
 				return "", &failure{reasonInvalidCredentials, perr.Error()}
 			}
 			return s.Name, nil
 		}
-		return "", &failure{reasonInvalidCredentials, fmt.Sprintf("secret %s is controlled by another object", key.Name)}
+		return "", &failure{reasonInvalidCredentials, fmt.Sprintf("secret %s is owned by another object", key.Name)}
 	}
 	if !apierrors.IsNotFound(err) {
 		return "", err
@@ -334,31 +331,34 @@ func CreateCredentials(ctx context.Context, c client.Client, apiReader client.Re
 		return false, err
 	}
 	// The cache only holds released Secrets: look at the real object.
-	cur := &corev1.Secret{}
-	if err := apiReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, cur); err != nil {
-		return false, err
+	rd := apiReader
+	if rd == nil {
+		rd = c
 	}
-	if owner != nil && cur.Type == corev1.SecretTypeBasicAuth && cur.Labels[v1.LabelAllowCredentials] != labelTrue {
-		// Adopt a Secret this owner generated before the label existed (v0.x).
-		for _, ref := range cur.OwnerReferences {
-			if ref.UID == owner.UID {
-				patch := client.MergeFrom(cur.DeepCopy())
-				if cur.Labels == nil {
-					cur.Labels = map[string]string{}
-				}
-				cur.Labels[v1.LabelAllowCredentials] = labelTrue
-				return false, c.Patch(ctx, cur, patch)
-			}
-		}
+	cur := &corev1.Secret{}
+	if err := rd.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, cur); err != nil {
+		return false, err
 	}
 	if cur.Labels[v1.LabelAllowCredentials] != labelTrue || cur.Type != corev1.SecretTypeBasicAuth {
 		return false, &failure{reasonInvalidCredentials, fmt.Sprintf(
 			"secret %s already exists but is not a %s Secret labelled %s=true", name, corev1.SecretTypeBasicAuth, v1.LabelAllowCredentials)}
 	}
+	if owner != nil && len(cur.OwnerReferences) > 0 {
+		owned := false
+		for _, ref := range cur.OwnerReferences {
+			if ref.UID == owner.UID {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return false, &failure{reasonInvalidCredentials, fmt.Sprintf("secret %s is owned by another object", name)}
+		}
+	}
 	return false, nil
 }
 
-func (r *FileServerReconciler) computeStatus(fs *v1.FileServer, rt *route.Route, secret string, hasPod bool, pod *corev1.Pod, now time.Time) {
+func (r *FileServerReconciler) computeStatus(fs *v1.FileServer, rt *route.Route, secret string, hasPod bool, pod *corev1.Pod) {
 	st := &fs.Status
 	st.ObservedGeneration = fs.Generation
 	st.ExecutionMode = rt.Mode
@@ -416,9 +416,7 @@ func (r *FileServerReconciler) computeStatus(fs *v1.FileServer, rt *route.Route,
 			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "Starting", podDiagnosis(pod)
 		}
 	}
-	_ = now
 	meta.SetStatusCondition(&st.Conditions, cond)
-	meta.RemoveStatusCondition(&st.Conditions, "RouteAccepted")
 }
 
 // podDiagnosis explains why a backend Pod is not ready yet.
@@ -438,8 +436,26 @@ func podDiagnosis(pod *corev1.Pod) string {
 
 // SetupWithManager registers the controller.
 func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	ctx := context.Background()
-	idx := mgr.GetFieldIndexer()
+	if err := registerFileServerIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return err
+	}
+	c := mgr.GetClient()
+	shard := r.Shard.predicate()
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("fileserver").
+		For(&v1.FileServer{}, builder.WithPredicates(shard, predicate.Or(
+			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
+		Watches(&v1.FileServer{}, r.hostnameHandler(c)).
+		Watches(&corev1.Secret{}, secretHandler(c), builder.WithPredicates(shard)).
+		Watches(&corev1.Pod{}, podHandler(), builder.WithPredicates(shard, podChanged())).
+		Watches(&corev1.PersistentVolumeClaim{}, pvcHandler(c), builder.WithPredicates(shard, pvcSpecChanged())).
+		Watches(&corev1.PersistentVolume{}, r.pvHandler(c)).
+		Watches(&corev1.ConfigMap{}, r.configHandler(c)).
+		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: maxConcurrent}).
+		Complete(r)
+}
+
+func registerFileServerIndexes(ctx context.Context, idx client.FieldIndexer) error {
 	if err := idx.IndexField(ctx, &v1.FileServer{}, idxFileServerHostname, func(o client.Object) []string {
 		if h := o.(*v1.FileServer).Spec.Hostname; h != "" {
 			return []string{strings.ToLower(h)}
@@ -457,19 +473,47 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}); err != nil {
 		return err
 	}
-	c := mgr.GetClient()
-	allInNS := func(ctx context.Context, ns string) []reconcile.Request {
+	return idx.IndexField(ctx, &v1.FileServer{}, idxFileServerClaim, func(o client.Object) []string {
+		fs := o.(*v1.FileServer)
+		if len(fs.Spec.Mounts) == 0 {
+			return []string{claimIndexWildcard}
+		}
+		seen := make(map[string]struct{}, len(fs.Spec.Mounts))
+		keys := make([]string, 0, len(fs.Spec.Mounts))
+		for _, m := range fs.Spec.Mounts {
+			if _, ok := seen[m.ClaimName]; !ok {
+				seen[m.ClaimName] = struct{}{}
+				keys = append(keys, m.ClaimName)
+			}
+		}
+		return keys
+	})
+}
+
+func fileServersByClaim(ctx context.Context, c client.Client, ns, claim string) []reconcile.Request {
+	var out []reconcile.Request
+	seen := map[types.NamespacedName]struct{}{}
+	for _, key := range []string{claim, claimIndexWildcard} {
+		if key == "" {
+			continue
+		}
 		list := &v1.FileServerList{}
-		if err := c.List(ctx, list, client.InNamespace(ns)); err != nil {
-			return nil
+		if err := c.List(ctx, list, client.InNamespace(ns), client.MatchingFields{idxFileServerClaim: key}); err != nil {
+			continue
 		}
-		out := make([]reconcile.Request, 0, len(list.Items))
 		for i := range list.Items {
-			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+			nn := client.ObjectKeyFromObject(&list.Items[i])
+			if _, ok := seen[nn]; !ok {
+				seen[nn] = struct{}{}
+				out = append(out, reconcile.Request{NamespacedName: nn})
+			}
 		}
-		return out
 	}
-	bySecret := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+	return out
+}
+
+func secretHandler(c client.Client) handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 		list := &v1.FileServerList{}
 		if err := c.List(ctx, list, client.InNamespace(o.GetNamespace()),
 			client.MatchingFields{idxFileServerSecret: o.GetName()}); err != nil {
@@ -481,7 +525,10 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return out
 	})
-	byPod := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+}
+
+func podHandler() handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 		if o.GetAnnotations()[backend.AnnotationVirtual] == labelTrue {
 			return nil
 		}
@@ -491,16 +538,43 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: k.Namespace, Name: k.Name}}}
 	})
-	byNS := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
-		return allInNS(ctx, o.GetNamespace())
+}
+
+func pvcHandler(c client.Client) handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		return fileServersByClaim(ctx, c, o.GetNamespace(), o.GetName())
 	})
-	byPV := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
-		pv := o.(*corev1.PersistentVolume)
-		if pv.Spec.ClaimRef == nil || !r.Shard.Owns(pv.Spec.ClaimRef.Namespace) {
-			return nil
+}
+
+func (r *FileServerReconciler) pvHandler(c client.Client) handler.EventHandler {
+	enqueueRef := func(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], ref *corev1.ObjectReference) {
+		if ref == nil || ref.Namespace == "" || !r.Shard.Owns(ref.Namespace) {
+			return
 		}
-		return allInNS(ctx, pv.Spec.ClaimRef.Namespace)
-	})
+		for _, req := range fileServersByClaim(ctx, c, ref.Namespace, ref.Name) {
+			q.Add(req)
+		}
+	}
+	return handler.TypedFuncs[client.Object, reconcile.Request]{
+		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueueRef(ctx, q, e.Object.(*corev1.PersistentVolume).Spec.ClaimRef)
+		},
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			o, ok1 := e.ObjectOld.(*corev1.PersistentVolume)
+			n, ok2 := e.ObjectNew.(*corev1.PersistentVolume)
+			if !ok1 || !ok2 || !pvChanged(o, n) {
+				return
+			}
+			enqueueRef(ctx, q, o.Spec.ClaimRef)
+			enqueueRef(ctx, q, n.Spec.ClaimRef)
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueueRef(ctx, q, e.Object.(*corev1.PersistentVolume).Spec.ClaimRef)
+		},
+	}
+}
+
+func (r *FileServerReconciler) hostnameHandler(c client.Client) handler.EventHandler {
 	contenders := func(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], hosts ...string) {
 		for _, h := range hosts {
 			if h == "" {
@@ -517,7 +591,10 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 		}
 	}
-	byHostname := handler.TypedFuncs[client.Object, reconcile.Request]{
+	return handler.TypedFuncs[client.Object, reconcile.Request]{
+		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			contenders(ctx, q, e.Object.(*v1.FileServer).Spec.Hostname)
+		},
 		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			o, n := e.ObjectOld.(*v1.FileServer), e.ObjectNew.(*v1.FileServer)
 			if o.Spec.Hostname != n.Spec.Hostname || !n.DeletionTimestamp.IsZero() {
@@ -528,7 +605,10 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			contenders(ctx, q, e.Object.(*v1.FileServer).Spec.Hostname)
 		},
 	}
-	byConfig := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+}
+
+func (r *FileServerReconciler) configHandler(c client.Client) handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 		if o.GetNamespace() != r.Config.Namespace || o.GetName() != r.Config.ConfigMapName() {
 			return nil
 		}
@@ -545,19 +625,37 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return out
 	})
-	shard := r.Shard.predicate()
-	return ctrl.NewControllerManagedBy(mgr).
-		Named("fileserver").
-		For(&v1.FileServer{}, builder.WithPredicates(shard, predicate.Or(
-			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
-		Watches(&v1.FileServer{}, byHostname).
-		Watches(&corev1.Secret{}, bySecret, builder.WithPredicates(shard)).
-		Watches(&corev1.Pod{}, byPod, builder.WithPredicates(shard, podChanged())).
-		Watches(&corev1.PersistentVolumeClaim{}, byNS, builder.WithPredicates(shard)).
-		Watches(&corev1.PersistentVolume{}, byPV).
-		Watches(&corev1.ConfigMap{}, byConfig).
-		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: maxConcurrent}).
-		Complete(r)
+}
+
+// pvcSpecChanged passes PVC events that can affect mount resolution or binding,
+// ignoring heartbeat (last-active) and unrelated status churn.
+func pvcSpecChanged() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*corev1.PersistentVolumeClaim)
+			n, ok2 := e.ObjectNew.(*corev1.PersistentVolumeClaim)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return o.DeletionTimestamp.IsZero() != n.DeletionTimestamp.IsZero() ||
+				o.Spec.VolumeName != n.Spec.VolumeName ||
+				o.Status.Phase != n.Status.Phase ||
+				!slices.Equal(o.Spec.AccessModes, n.Spec.AccessModes) ||
+				!maps.Equal(o.Labels, n.Labels) ||
+				o.Annotations[v1.AnnotationReadOnly] != n.Annotations[v1.AnnotationReadOnly] ||
+				o.Annotations[v1.AnnotationSubPath] != n.Annotations[v1.AnnotationSubPath]
+		},
+	}
+}
+
+func pvChanged(o, n *corev1.PersistentVolume) bool {
+	if o.DeletionTimestamp.IsZero() != n.DeletionTimestamp.IsZero() || o.Status.Phase != n.Status.Phase {
+		return true
+	}
+	if !equality.Semantic.DeepEqual(o.Spec.ClaimRef, n.Spec.ClaimRef) {
+		return true
+	}
+	return !equality.Semantic.DeepEqual(o.Spec.CSI, n.Spec.CSI)
 }
 
 // podChanged passes backend Pod events that change status or activity.

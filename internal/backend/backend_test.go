@@ -329,6 +329,11 @@ func TestReady(t *testing.T) {
 	if addr, ok := Ready(ready()); !ok || addr != "10.0.0.1:5000" {
 		t.Errorf("Ready = %q %v", addr, ok)
 	}
+	v6 := ready()
+	v6.Status.PodIP = "fd00::1"
+	if addr, ok := Ready(v6); !ok || addr != "[fd00::1]:5000" {
+		t.Errorf("Ready IPv6 = %q %v", addr, ok)
+	}
 	for name, mut := range map[string]func(*corev1.Pod){
 		"nil-ip":      func(p *corev1.Pod) { p.Status.PodIP = "" },
 		"pending":     func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending },
@@ -557,6 +562,30 @@ networkPolicy:
 			gotPod := &corev1.Pod{}
 			if err := c2.Get(context.Background(), PodKey(rt.Key), gotPod); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected pod rollback on %s failure, got err=%v", failKind, err)
+			}
+		})
+	}
+}
+
+func TestManagerEnsureReplacesTerminatedPod(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t)
+	rt := testRoute(cfg)
+	for _, phase := range []corev1.PodPhase{corev1.PodFailed, corev1.PodSucceeded} {
+		t.Run(string(phase), func(t *testing.T) {
+			pod, _ := PodFor(cfg, rt)
+			pod.Status.Phase = phase
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(pod).Build()
+			mgr := &Manager{Client: cl, Reader: cl, Seed: []byte("0123456789abcdef0123456789abcdef")}
+			if _, err := mgr.Ensure(context.Background(), cfg, rt); !IsReplacing(err) {
+				t.Fatalf("Ensure on %s pod: err = %v, want replacingError", phase, err)
+			}
+			got := &corev1.Pod{}
+			if err := cl.Get(context.Background(), PodKey(rt.Key), got); !apierrors.IsNotFound(err) {
+				t.Fatalf("terminated pod not deleted: err = %v", err)
 			}
 		})
 	}

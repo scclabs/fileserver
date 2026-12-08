@@ -32,11 +32,6 @@
 {{- printf "%s-metrics" (include "fileserver.fullname" . | trunc 55 | trimSuffix "-") }}
 {{- end }}
 
-{{/* Name of the leader-election Role and RoleBinding. */}}
-{{- define "fileserver.leaderElectionName" -}}
-{{- printf "%s-leader-election" (include "fileserver.fullname" . | trunc 47 | trimSuffix "-") }}
-{{- end }}
-
 {{- define "fileserver.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 app.kubernetes.io/name: {{ include "fileserver.name" . }}

@@ -8,7 +8,7 @@
 - **两种执行模式**：`spec.executionMode` 取 `Auto` / `Shared` / `IsolatedPod`。PV 位于 `config.dataPlane.sharedPools` 配置的 CSI 存储池且 `claimRef` 回指该 PVC 时，路由器通过 `os.Root` 在进程内直接服务（`Shared`）；否则首个请求或客户端心跳会拉起裸 Pod `fileserver-files-<name>`（`IsolatedPod`），使用 Pod 专属令牌访问，空闲、过期或不再需要时由控制器删除。
 - **零对象的按 PVC 虚拟实例**：命名空间带 `fileserver.scclabs.dev/enabled=true` 时，每个可服务的 `ReadWriteMany` PVC 自动成为虚拟实例 `pvc-<claim>`，不创建任何 CR；同名的显式 `FileServer` 优先。
 - **鉴权与隔离**：`Basic` 模式使用 `kubernetes.io/basic-auth` 凭据 Secret（读写 + 可选只读账号，常量时间比较，每个客户端 IP 每分钟失败 10 次后返回 429）；`External` 模式向平台 forward-auth 服务（`externalAuth.verifyURL`）校验每个请求，未配置时 fail-closed（503）。可选为每个后端 Pod 创建仅允许路由器访问的 `NetworkPolicy`。
-- **卷过滤与可观测性**：`fileserver.scclabs.dev/exclude=true` 及 `config.volumeFilter.denyLabels` 命中的 PVC 永不服务（显式列出也不行）；上报 `phase`、`executionMode`、`url`、`skippedVolumes` 等状态，提供 Kubernetes Events、Prometheus 指标与 `kubectl-ffs` CLI（含 0.x 迁移命令）。
+- **卷过滤与可观测性**：`fileserver.scclabs.dev/exclude=true` 及 `config.volumeFilter.denyLabels` 命中的 PVC 永不服务（显式列出也不行）；上报 `phase`、`executionMode`、`url`、`skippedVolumes` 等状态，提供 Kubernetes Events、Prometheus 指标与 `kubectl-ffs` CLI。
 
 ## CRD 概览
 
@@ -45,8 +45,6 @@ kubectl get ffs -A
 kubectl ffs -n my-project creds data --format curl
 ```
 
-从 0.x 升级见 [docs/development.md](docs/development.md#从-0x-升级到-10)。
-
 ## 文档索引
 
 | 文档 | 内容 |
@@ -54,7 +52,7 @@ kubectl ffs -n my-project creds data --format curl
 | [docs/architecture.md](docs/architecture.md) | 组件与请求流程、执行模式、后端 Pod 生命周期、鉴权、文件服务引擎与网络隔离 |
 | [docs/crd.md](docs/crd.md) | `FileServer` spec/status 字段、CEL 校验、标签注解约定、卷解析规则与虚拟实例 |
 | [docs/deployment.md](docs/deployment.md) | Helm 安装、算子 `config` 参数、Chart 参数、命令行参数、RBAC、指标与缓存 |
-| [docs/development.md](docs/development.md) | 运维命令、`kubectl-ffs` CLI、状态排障、0.x 升级、本地开发测试与发布流程 |
+| [docs/development.md](docs/development.md) | 运维命令、`kubectl-ffs` CLI、状态排障、本地开发测试与发布流程 |
 
 ## 许可证
 

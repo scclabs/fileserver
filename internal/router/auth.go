@@ -21,16 +21,21 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
+	"encoding/binary"
 	"fmt"
+	"hash"
+	"hash/maphash"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
@@ -53,9 +58,10 @@ const (
 
 // Credentials are the parsed Basic users of a Secret.
 type Credentials struct {
-	User, ROUser     string
-	PassHash, ROHash [32]byte
-	HasRO            bool
+	User, ROUser           string
+	userBytes, roUserBytes []byte
+	PassHash, ROHash       [32]byte
+	HasRO                  bool
 }
 
 // ParseCredentials validates a basic-auth credentials Secret.
@@ -74,6 +80,7 @@ func ParseCredentials(s *corev1.Secret) (*Credentials, error) {
 		}
 		c.User = string(u)
 	}
+	c.userBytes = []byte(c.User)
 	if ro := s.Data[v1.SecretReadOnlyPasswordKey]; len(ro) > 0 {
 		if !safeToken(ro, false) {
 			return nil, fmt.Errorf("secret %s/%s has an unsafe read-only password", s.Namespace, s.Name)
@@ -88,6 +95,7 @@ func ParseCredentials(s *corev1.Secret) (*Credentials, error) {
 		if c.ROUser == c.User {
 			return nil, fmt.Errorf("secret %s/%s uses the same username for both users", s.Namespace, s.Name)
 		}
+		c.roUserBytes = []byte(c.ROUser)
 	}
 	return c, nil
 }
@@ -107,11 +115,12 @@ func safeToken(b []byte, username bool) bool {
 // Check returns the access granted to user/pass, or "".
 func (c *Credentials) Check(user, pass string) string {
 	h := sha256.Sum256([]byte(pass))
-	if subtle.ConstantTimeCompare([]byte(user), []byte(c.User)) == 1 &&
+	ub := []byte(user)
+	if subtle.ConstantTimeCompare(ub, c.userBytes) == 1 &&
 		subtle.ConstantTimeCompare(h[:], c.PassHash[:]) == 1 {
 		return accessRW
 	}
-	if c.HasRO && subtle.ConstantTimeCompare([]byte(user), []byte(c.ROUser)) == 1 &&
+	if c.HasRO && subtle.ConstantTimeCompare(ub, c.roUserBytes) == 1 &&
 		subtle.ConstantTimeCompare(h[:], c.ROHash[:]) == 1 {
 		return accessRO
 	}
@@ -121,38 +130,67 @@ func (c *Credentials) Check(user, pass string) string {
 // CredentialStore holds the parsed credentials Secrets the cache delivers
 // (only Secrets labelled fileserver.scclabs.dev/allow-credentials=true).
 type CredentialStore struct {
-	m sync.Map // ns/name -> *Credentials (nil value: invalid)
+	mu sync.RWMutex
+	m  map[route.Key]*Credentials
 }
 
 // Set records a Secret (or removes it when s is nil).
 func (cs *CredentialStore) Set(key string, s *corev1.Secret) {
+	ns, name, ok := strings.Cut(key, "/")
+	if !ok {
+		return
+	}
+	k := route.Key{Namespace: ns, Name: name}
+	var c *Credentials
+	if s != nil {
+		var err error
+		c, err = ParseCredentials(s)
+		if err != nil {
+			c = nil
+		}
+	}
+	cs.mu.Lock()
 	if s == nil {
-		cs.m.Delete(key)
-		return
+		delete(cs.m, k)
+	} else {
+		if cs.m == nil {
+			cs.m = make(map[route.Key]*Credentials)
+		}
+		cs.m[k] = c
 	}
-	c, err := ParseCredentials(s)
-	if err != nil {
-		cs.m.Store(key, (*Credentials)(nil))
-		return
-	}
-	cs.m.Store(key, c)
+	cs.mu.Unlock()
 }
 
 // Get returns the credentials of ns/name.
 func (cs *CredentialStore) Get(ns, name string) *Credentials {
-	v, ok := cs.m.Load(ns + "/" + name)
-	if !ok {
-		return nil
-	}
-	return v.(*Credentials)
+	return cs.GetKey(route.Key{Namespace: ns, Name: name})
 }
 
+// GetKey returns the credentials of k with zero allocations.
+func (cs *CredentialStore) GetKey(k route.Key) *Credentials {
+	cs.mu.RLock()
+	c := cs.m[k]
+	cs.mu.RUnlock()
+	return c
+}
+
+const (
+	limiterShards   = 64
+	maxHitsPerShard = 1024
+)
+
 // failureLimiter throttles clients with repeated authentication failures.
+// It is sharded and hard-capped to prevent OOM and lock contention under attack.
 type failureLimiter struct {
-	mu    sync.Mutex
-	limit int
-	win   time.Duration
-	hits  map[string]*window
+	limit  int
+	win    time.Duration
+	active atomic.Int64
+	shards [limiterShards]limiterShard
+}
+
+type limiterShard struct {
+	mu   sync.Mutex
+	hits map[string]*window
 }
 
 type window struct {
@@ -161,36 +199,74 @@ type window struct {
 }
 
 func newFailureLimiter(limit int, win time.Duration) *failureLimiter {
-	return &failureLimiter{limit: limit, win: win, hits: map[string]*window{}}
+	l := &failureLimiter{limit: limit, win: win}
+	for i := range l.shards {
+		l.shards[i].hits = make(map[string]*window)
+	}
+	return l
+}
+
+func (l *failureLimiter) shard(ip string) *limiterShard {
+	return &l.shards[maphash.String(seed, ip)%limiterShards]
 }
 
 func (l *failureLimiter) blocked(ip string, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	w := l.hits[ip]
-	return w != nil && now.Sub(w.start) < l.win && w.n >= l.limit
+	if l.active.Load() == 0 {
+		return false
+	}
+	s := l.shard(ip)
+	s.mu.Lock()
+	w := s.hits[ip]
+	if w == nil {
+		s.mu.Unlock()
+		return false
+	}
+	if now.Sub(w.start) >= l.win {
+		delete(s.hits, ip)
+		l.active.Add(-1)
+		s.mu.Unlock()
+		return false
+	}
+	blocked := w.n >= l.limit
+	s.mu.Unlock()
+	return blocked
 }
 
 func (l *failureLimiter) fail(ip string, now time.Time) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	w := l.hits[ip]
-	if w == nil || now.Sub(w.start) >= l.win {
-		if len(l.hits) > 100000 {
-			for k, v := range l.hits {
-				if now.Sub(v.start) >= l.win {
-					delete(l.hits, k)
-				}
-			}
+	s := l.shard(ip)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if w := s.hits[ip]; w != nil {
+		if now.Sub(w.start) < l.win {
+			w.n++
+			return
 		}
-		l.hits[ip] = &window{start: now, n: 1}
+		w.start = now
+		w.n = 1
 		return
 	}
-	w.n++
+	if len(s.hits) >= maxHitsPerShard {
+		for k, v := range s.hits {
+			if now.Sub(v.start) >= l.win {
+				delete(s.hits, k)
+				l.active.Add(-1)
+			}
+		}
+		// Hard cap: evict an entry if all are still within the window.
+		for len(s.hits) >= maxHitsPerShard {
+			for k := range s.hits {
+				delete(s.hits, k)
+				l.active.Add(-1)
+				break
+			}
+		}
+	}
+	s.hits[ip] = &window{start: now, n: 1}
+	l.active.Add(1)
 }
 
-// clientIP returns the address the gateway saw: the last X-Forwarded-For
-// hop it appended, or the peer address.
+// clientIP returns the address the gateway saw: the last valid X-Forwarded-For
+// IP it appended, or the peer address.
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
 		last := xff[len(xff)-1]
@@ -198,7 +274,9 @@ func clientIP(r *http.Request) string {
 			last = last[i+1:]
 		}
 		if ip := strings.TrimSpace(last); ip != "" {
-			return ip
+			if addr, err := netip.ParseAddr(ip); err == nil {
+				return addr.String()
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -208,11 +286,23 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+const (
+	authCacheShards   = 64
+	maxAuthPerShard   = 512
+	maxAuthBodyDrain  = 64 << 10
+	maxAuthBodySample = 4096
+)
+
 // forwardAuth verifies requests against the platform auth service.
 type forwardAuth struct {
 	client *http.Client
-	mu     sync.Mutex
-	cache  map[string]cachedVerdict
+	sf     singleflight.Group
+	shards [authCacheShards]authCacheShard
+}
+
+type authCacheShard struct {
+	mu    sync.RWMutex
+	cache map[[32]byte]cachedVerdict
 }
 
 type cachedVerdict struct {
@@ -220,15 +310,78 @@ type cachedVerdict struct {
 	headers http.Header
 }
 
+type verifyResult struct {
+	headers http.Header
+	status  int
+	body    []byte
+}
+
 func newForwardAuth() *forwardAuth {
-	return &forwardAuth{
+	f := &forwardAuth{
 		client: &http.Client{
-			Transport: &http.Transport{MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second},
+			Transport: &http.Transport{
+				DialContext:         (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				MaxIdleConns:        256,
+				MaxIdleConnsPerHost: 64,
+				IdleConnTimeout:     90 * time.Second,
+				TLSHandshakeTimeout: 5 * time.Second,
+			},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
-		cache: map[string]cachedVerdict{},
+	}
+	for i := range f.shards {
+		f.shards[i].cache = make(map[[32]byte]cachedVerdict)
+	}
+	return f
+}
+
+func (f *forwardAuth) cacheShard(key [32]byte) *authCacheShard {
+	return &f.shards[key[0]%authCacheShards]
+}
+
+func (f *forwardAuth) getCache(key [32]byte, now time.Time) (http.Header, bool) {
+	s := f.cacheShard(key)
+	s.mu.RLock()
+	v, ok := s.cache[key]
+	s.mu.RUnlock()
+	if ok && now.Before(v.until) {
+		return v.headers, true
+	}
+	return nil, false
+}
+
+func (f *forwardAuth) putCache(key [32]byte, v cachedVerdict, now time.Time) {
+	s := f.cacheShard(key)
+	s.mu.Lock()
+	if len(s.cache) >= maxAuthPerShard {
+		for k, existing := range s.cache {
+			if !now.Before(existing.until) {
+				delete(s.cache, k)
+			}
+		}
+		for len(s.cache) >= maxAuthPerShard {
+			for k := range s.cache {
+				delete(s.cache, k)
+				break
+			}
+		}
+	}
+	s.cache[key] = v
+	s.mu.Unlock()
+}
+
+func (f *forwardAuth) expireAll() {
+	past := time.Now().Add(-time.Second)
+	for i := range f.shards {
+		s := &f.shards[i]
+		s.mu.Lock()
+		for k, v := range s.cache {
+			v.until = past
+			s.cache[k] = v
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -242,28 +395,69 @@ func expand(tpl string, rt *route.Route, access string) string {
 	).Replace(tpl)
 }
 
+func writeHashField(h hash.Hash, s string) {
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(s)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = io.WriteString(h, s)
+}
+
+func (f *forwardAuth) cacheKey(cfgVer uint64, ea *config.ExternalAuth, rt *route.Route, r *http.Request, access string) [32]byte {
+	h := sha256.New()
+	var verBuf [8]byte
+	binary.LittleEndian.PutUint64(verBuf[:], cfgVer)
+	_, _ = h.Write(verBuf[:])
+	writeHashField(h, ea.VerifyURL)
+	writeHashField(h, ea.VerifyPath)
+	writeHashField(h, rt.Namespace)
+	writeHashField(h, rt.Name)
+	writeHashField(h, rt.Host)
+	writeHashField(h, access)
+	writeHashField(h, r.Method)
+	writeHashField(h, r.URL.RequestURI())
+	for _, name := range ea.ForwardHeaders {
+		for _, v := range r.Header.Values(name) {
+			writeHashField(h, name)
+			writeHashField(h, v)
+		}
+	}
+	var key [32]byte
+	h.Sum(key[:0])
+	return key
+}
+
 // verify returns the response headers to pass on (status 0 = allowed), or
 // the status to send to the client and a body.
 func (f *forwardAuth) verify(ctx context.Context, cfgVer uint64, ea *config.ExternalAuth, rt *route.Route, r *http.Request, access string) (http.Header, int, []byte) {
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%d\x00%s\x00%s\x00%s\x00%s\x00%s", cfgVer, ea.VerifyURL, ea.VerifyPath, rt.Key, rt.Host, access)
-	for _, name := range ea.ForwardHeaders {
-		for _, v := range r.Header.Values(name) {
-			_, _ = fmt.Fprintf(h, "\x00%s=%s", name, v)
-		}
+	if !ea.Configured() {
+		return nil, http.StatusServiceUnavailable, []byte("auth service unconfigured\n")
 	}
-	key := hex.EncodeToString(h.Sum(nil))
 	ttl := ea.CacheTTL.Duration
 	now := time.Now()
+	var key [32]byte
 	if ttl > 0 {
-		f.mu.Lock()
-		v, ok := f.cache[key]
-		f.mu.Unlock()
-		if ok && now.Before(v.until) {
-			return v.headers, 0, nil
+		key = f.cacheKey(cfgVer, ea, rt, r, access)
+		if hdrs, ok := f.getCache(key, now); ok {
+			return hdrs, 0, nil
 		}
+		v, _, _ := f.sf.Do(string(key[:]), func() (any, error) {
+			if hdrs, ok := f.getCache(key, time.Now()); ok {
+				return verifyResult{headers: hdrs}, nil
+			}
+			hdrs, status, body := f.doVerify(context.WithoutCancel(ctx), ea, rt, r, access)
+			if status == 0 {
+				t := time.Now()
+				f.putCache(key, cachedVerdict{until: t.Add(ttl), headers: hdrs}, t)
+			}
+			return verifyResult{headers: hdrs, status: status, body: body}, nil
+		})
+		res := v.(verifyResult)
+		return res.headers, res.status, res.body
 	}
+	return f.doVerify(ctx, ea, rt, r, access)
+}
 
+func (f *forwardAuth) doVerify(ctx context.Context, ea *config.ExternalAuth, rt *route.Route, r *http.Request, access string) (http.Header, int, []byte) {
 	u, err := url.Parse(strings.TrimSuffix(ea.VerifyURL, "/") + ea.VerifyPath)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, []byte("auth service misconfigured\n")
@@ -290,8 +484,11 @@ func (f *forwardAuth) verify(ctx context.Context, cfgVer uint64, ea *config.Exte
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, []byte("auth service unavailable\n")
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAuthBodyDrain))
+		_ = resp.Body.Close()
+	}()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxAuthBodySample))
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		pass := http.Header{}
@@ -299,18 +496,6 @@ func (f *forwardAuth) verify(ctx context.Context, cfgVer uint64, ea *config.Exte
 			for _, v := range resp.Header.Values(name) {
 				pass.Add(name, v)
 			}
-		}
-		if ttl > 0 {
-			f.mu.Lock()
-			if len(f.cache) > 50000 {
-				for k, v := range f.cache {
-					if now.After(v.until) {
-						delete(f.cache, k)
-					}
-				}
-			}
-			f.cache[key] = cachedVerdict{until: now.Add(ttl), headers: pass}
-			f.mu.Unlock()
 		}
 		return pass, 0, nil
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:

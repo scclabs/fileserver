@@ -71,18 +71,8 @@ func PodVolumeName(claim string) string { return BoundedDNSLabel("v-" + claim) }
 
 // SecretName returns the credentials Secret name of a file server.
 func SecretName(fsName string) string {
-	if fsName == legacyDefaultName {
-		// v0.x named the Secret of its "default" FileServer without a suffix;
-		// keep it so upgrades keep the password.
-		return legacySecretName
-	}
 	return BoundedName(v1.SecretNamePrefix+fsName, 253)
 }
-
-const (
-	legacyDefaultName = "default"
-	legacySecretName  = "fileserver-credentials"
-)
 
 var hostHash = base32.HexEncoding.WithPadding(base32.NoPadding)
 
@@ -117,10 +107,12 @@ func HostLabel(prefix, fsName, namespace string) string {
 // RouteHost returns the host a file server is served on, or "" when the
 // config names no domain. A custom hostname wins when allowed.
 func RouteHost(cfg *Config, fs *v1.FileServer) string {
-	return routeHost(cfg, fs.Namespace, fs.Name, fs.Spec.Hostname)
+	return HostFor(cfg, fs.Namespace, fs.Name, fs.Spec.Hostname)
 }
 
-func routeHost(cfg *Config, ns, name, custom string) string {
+// HostFor returns the host ns/name is served on, or "" when the config names
+// no domain. A custom hostname wins when allowed.
+func HostFor(cfg *Config, ns, name, custom string) string {
 	if !cfg.Gateway.Published() {
 		return ""
 	}
@@ -141,10 +133,11 @@ func (g Gateway) PathBase() string { return strings.TrimSuffix(g.PathPrefix, "/"
 // trailing slash): /<pathPrefix>/<namespace>/<name> in Path mode, "" otherwise
 // and for custom hostnames.
 func RoutePathPrefix(cfg *Config, fs *v1.FileServer) string {
-	return routePathPrefix(cfg, fs.Namespace, fs.Name, fs.Spec.Hostname)
+	return PathPrefixFor(cfg, fs.Namespace, fs.Name, fs.Spec.Hostname)
 }
 
-func routePathPrefix(cfg *Config, ns, name, custom string) string {
+// PathPrefixFor returns the URL path prefix of ns/name (without trailing slash).
+func PathPrefixFor(cfg *Config, ns, name, custom string) string {
 	if cfg.Gateway.RoutingMode != RoutingModePath || (custom != "" && cfg.Gateway.AllowCustomHostname) {
 		return ""
 	}
@@ -159,7 +152,7 @@ func ExternalURL(cfg *Config, fs *v1.FileServer) string {
 
 // URLFor returns the URL of the file server ns/name with an optional custom hostname.
 func URLFor(cfg *Config, ns, name, custom string) string {
-	host := routeHost(cfg, ns, name, custom)
+	host := HostFor(cfg, ns, name, custom)
 	if host == "" {
 		return ""
 	}
@@ -167,5 +160,5 @@ func URLFor(cfg *Config, ns, name, custom string) string {
 	if cfg.Gateway.Port != 0 && cfg.Gateway.Port != 443 {
 		u += fmt.Sprintf(":%d", cfg.Gateway.Port)
 	}
-	return u + routePathPrefix(cfg, ns, name, custom) + "/"
+	return u + PathPrefixFor(cfg, ns, name, custom) + "/"
 }

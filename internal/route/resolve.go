@@ -106,63 +106,19 @@ func resolveCapabilities(cfg *config.Config, spec *v1.FileServerCapabilities) (C
 
 // resolvePod merges the platform defaults and the spec of the backend Pod.
 func resolvePod(cfg *config.Config, spec *v1.FileServerPodSpec) (v1.FileServerPodSpec, error) {
-	out := *cfg.FileServer.Pod.DeepCopy()
 	if spec == nil {
-		return out, nil
+		return cfg.FileServer.Pod, nil
 	}
-	platformNonRoot := cfg.FileServer.Pod.SecurityContext == nil ||
-		cfg.FileServer.Pod.SecurityContext.RunAsNonRoot == nil || *cfg.FileServer.Pod.SecurityContext.RunAsNonRoot
+	out := *cfg.FileServer.Pod.DeepCopy()
 	if strings.HasPrefix(spec.PriorityClassName, "system-") {
 		return out, fmt.Errorf("spec.pod.priorityClassName %q is reserved for system workloads", spec.PriorityClassName)
 	}
-	if sc := spec.SecurityContext; sc != nil && platformNonRoot {
-		if sc.RunAsNonRoot != nil && !*sc.RunAsNonRoot {
-			return out, fmt.Errorf("spec.pod.securityContext.runAsNonRoot=false is not allowed by the platform")
-		}
-		if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
-			return out, fmt.Errorf("spec.pod.securityContext.runAsUser=0 is not allowed by the platform")
-		}
+	if err := validatePodSecurityContext(cfg.FileServer.Pod.SecurityContext, spec.SecurityContext); err != nil {
+		return out, err
 	}
 	s := spec.DeepCopy()
-	if s.Resources != nil {
-		if out.Resources == nil {
-			out.Resources = s.Resources.DeepCopy()
-		} else {
-			if len(s.Resources.Requests) > 0 {
-				if out.Resources.Requests == nil {
-					out.Resources.Requests = make(corev1.ResourceList, len(s.Resources.Requests))
-				}
-				maps.Copy(out.Resources.Requests, s.Resources.Requests)
-			}
-			if len(s.Resources.Limits) > 0 {
-				if out.Resources.Limits == nil {
-					out.Resources.Limits = make(corev1.ResourceList, len(s.Resources.Limits))
-				}
-				maps.Copy(out.Resources.Limits, s.Resources.Limits)
-			}
-		}
-	}
-	if s.SecurityContext != nil {
-		if out.SecurityContext == nil {
-			out.SecurityContext = &v1.FileServerSecurityContext{}
-		}
-		sc := out.SecurityContext
-		if s.SecurityContext.RunAsUser != nil {
-			sc.RunAsUser = s.SecurityContext.RunAsUser
-		}
-		if s.SecurityContext.RunAsGroup != nil {
-			sc.RunAsGroup = s.SecurityContext.RunAsGroup
-		}
-		if s.SecurityContext.FSGroup != nil {
-			sc.FSGroup = s.SecurityContext.FSGroup
-		}
-		if s.SecurityContext.FSGroupChangePolicy != nil {
-			sc.FSGroupChangePolicy = s.SecurityContext.FSGroupChangePolicy
-		}
-		if s.SecurityContext.RunAsNonRoot != nil {
-			sc.RunAsNonRoot = s.SecurityContext.RunAsNonRoot
-		}
-	}
+	mergePodResources(&out, s.Resources)
+	mergePodSecurityContext(&out, s.SecurityContext)
 	if len(s.NodeSelector) > 0 {
 		out.NodeSelector = s.NodeSelector
 	}
@@ -184,7 +140,77 @@ func resolvePod(cfg *config.Config, spec *v1.FileServerPodSpec) (v1.FileServerPo
 	return out, nil
 }
 
-// PVCToVirtualKey returns the virtual route key of a claim.
-func PVCToVirtualKey(pvc *corev1.PersistentVolumeClaim) Key {
-	return Key{pvc.Namespace, VirtualName(pvc.Name)}
+func validatePodSecurityContext(platform, sc *v1.FileServerSecurityContext) error {
+	if sc == nil {
+		return nil
+	}
+	if (sc.RunAsUser != nil && *sc.RunAsUser < 0) ||
+		(sc.RunAsGroup != nil && *sc.RunAsGroup < 0) ||
+		(sc.FSGroup != nil && *sc.FSGroup < 0) {
+		return fmt.Errorf("spec.pod.securityContext IDs must be non-negative")
+	}
+	platformNonRoot := platform == nil || platform.RunAsNonRoot == nil || *platform.RunAsNonRoot
+	if !platformNonRoot {
+		return nil
+	}
+	if sc.RunAsNonRoot != nil && !*sc.RunAsNonRoot {
+		return fmt.Errorf("spec.pod.securityContext.runAsNonRoot=false is not allowed by the platform")
+	}
+	if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
+		return fmt.Errorf("spec.pod.securityContext.runAsUser=0 is not allowed by the platform")
+	}
+	if sc.RunAsGroup != nil && *sc.RunAsGroup == 0 {
+		return fmt.Errorf("spec.pod.securityContext.runAsGroup=0 is not allowed by the platform")
+	}
+	if sc.FSGroup != nil && *sc.FSGroup == 0 {
+		return fmt.Errorf("spec.pod.securityContext.fsGroup=0 is not allowed by the platform")
+	}
+	return nil
+}
+
+func mergePodResources(out *v1.FileServerPodSpec, res *corev1.ResourceRequirements) {
+	if res == nil {
+		return
+	}
+	if out.Resources == nil {
+		out.Resources = res.DeepCopy()
+		return
+	}
+	if len(res.Requests) > 0 {
+		if out.Resources.Requests == nil {
+			out.Resources.Requests = make(corev1.ResourceList, len(res.Requests))
+		}
+		maps.Copy(out.Resources.Requests, res.Requests)
+	}
+	if len(res.Limits) > 0 {
+		if out.Resources.Limits == nil {
+			out.Resources.Limits = make(corev1.ResourceList, len(res.Limits))
+		}
+		maps.Copy(out.Resources.Limits, res.Limits)
+	}
+}
+
+func mergePodSecurityContext(out *v1.FileServerPodSpec, sc *v1.FileServerSecurityContext) {
+	if sc == nil {
+		return
+	}
+	if out.SecurityContext == nil {
+		out.SecurityContext = &v1.FileServerSecurityContext{}
+	}
+	dst := out.SecurityContext
+	if sc.RunAsUser != nil {
+		dst.RunAsUser = sc.RunAsUser
+	}
+	if sc.RunAsGroup != nil {
+		dst.RunAsGroup = sc.RunAsGroup
+	}
+	if sc.FSGroup != nil {
+		dst.FSGroup = sc.FSGroup
+	}
+	if sc.FSGroupChangePolicy != nil {
+		dst.FSGroupChangePolicy = sc.FSGroupChangePolicy
+	}
+	if sc.RunAsNonRoot != nil {
+		dst.RunAsNonRoot = sc.RunAsNonRoot
+	}
 }

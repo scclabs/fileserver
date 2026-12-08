@@ -51,8 +51,8 @@ const testConfig = `
 gateway: {domain: example.com, port: 7443}
 fileServer: {idleTimeout: 3s, image: example.com/fileserver:test}
 volumeFilter:
-  denyLabels: {voltrash.scclabs.dev/trash: "true"}
-  autoExcludeLabels: {kubeport.scclabs.dev/expose-fileserver: "false"}
+  denyLabels: {example.com/trash: "true"}
+  autoExcludeLabels: {example.com/auto-expose: "false"}
 networkPolicy:
   enabled: true
   routerNamespace: fileserver-system
@@ -112,7 +112,7 @@ var _ = BeforeSuite(func() {
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
-	loader = &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
+	loader = &config.Loader{Reader: mgr.GetClient(), Namespace: configNamespace}
 	seed, err := backend.LoadSeed(ctx, k8sClient, k8sClient, configNamespace)
 	Expect(err).NotTo(HaveOccurred())
 	backends = &backend.Manager{Client: mgr.GetClient(), Reader: mgr.GetClient(), Seed: seed}

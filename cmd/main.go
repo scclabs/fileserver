@@ -151,7 +151,7 @@ func main() {
 	}
 
 	ctx := ctrl.SetupSignalHandler()
-	loader := &config.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace, Name: configName}
+	loader := &config.Loader{Reader: mgr.GetClient(), Namespace: configNamespace, Name: configName}
 	collector := metrics.NewCollector(nil)
 	seed, err := backend.LoadSeed(ctx, mgr.GetClient(), mgr.GetAPIReader(), configNamespace)
 	if err != nil {
@@ -245,9 +245,21 @@ func setupRouter(ctx context.Context, mgr ctrl.Manager, o routerOptions) (health
 		return s.Namespace + "/" + s.Name, s
 	}
 	if _, err := inf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
-		AddFunc:    func(o any) { k, s := key(o); creds.Set(k, s) },
-		UpdateFunc: func(_, o any) { k, s := key(o); creds.Set(k, s) },
-		DeleteFunc: func(o any) { k, _ := key(o); creds.Set(k, nil) },
+		AddFunc: func(o any) {
+			if k, s := key(o); k != "" {
+				creds.Set(k, s)
+			}
+		},
+		UpdateFunc: func(_, o any) {
+			if k, s := key(o); k != "" {
+				creds.Set(k, s)
+			}
+		},
+		DeleteFunc: func(o any) {
+			if k, _ := key(o); k != "" {
+				creds.Set(k, nil)
+			}
+		},
 	}); err != nil {
 		return nil, fmt.Errorf("watch credentials secrets: %w", err)
 	}

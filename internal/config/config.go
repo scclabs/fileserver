@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -298,7 +299,7 @@ func ValidatePathPrefix(field, prefix string) error {
 	return nil
 }
 
-var hostPrefixRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,14})?$`)
+var hostPrefixRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,15})?$`)
 
 func validateFileServer(c *Config) error {
 	f := &c.FileServer
@@ -509,16 +510,23 @@ func validateHeaderSafe(field, val string) error {
 	return nil
 }
 
+type configSnapshot struct {
+	cfg             *Config
+	raw             string
+	resourceVersion string
+	loadedAt        time.Time
+}
+
 // Loader reads the configuration ConfigMap and caches it for a short time.
+// Hot-path reads are lock-free via an atomic snapshot pointer.
 type Loader struct {
 	Reader    client.Reader
 	Namespace string
 	// Name is the ConfigMap; empty means DefaultConfigMapName.
 	Name string
 
+	snap atomic.Pointer[configSnapshot]
 	mu   sync.Mutex
-	cfg  *Config
-	time time.Time
 	ver  uint64
 }
 
@@ -532,39 +540,54 @@ func (l *Loader) ConfigMapName() string {
 
 // Get returns the cached config, reloading it after reloadAfter.
 func (l *Loader) Get(ctx context.Context) (*Config, error) {
+	if s := l.snap.Load(); s != nil && time.Since(s.loadedAt) < reloadAfter {
+		return s.cfg, nil
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.cfg != nil && time.Since(l.time) < reloadAfter {
-		return l.cfg, nil
+	prev := l.snap.Load()
+	if prev != nil && time.Since(prev.loadedAt) < reloadAfter {
+		return prev.cfg, nil
 	}
 	cm := &corev1.ConfigMap{}
 	if err := l.Reader.Get(ctx, types.NamespacedName{Namespace: l.Namespace, Name: l.ConfigMapName()}, cm); err != nil {
 		return nil, fmt.Errorf("get config %s/%s: %w", l.Namespace, l.ConfigMapName(), err)
 	}
-	cfg, err := Parse([]byte(cm.Data[ConfigKey]))
+	raw := cm.Data[ConfigKey]
+	if prev != nil && ((cm.ResourceVersion != "" && cm.ResourceVersion == prev.resourceVersion) || raw == prev.raw) {
+		// Unchanged content keeps its version, so consumers keyed on it stay converged.
+		l.snap.Store(&configSnapshot{
+			cfg:             prev.cfg,
+			raw:             prev.raw,
+			resourceVersion: cm.ResourceVersion,
+			loadedAt:        time.Now(),
+		})
+		return prev.cfg, nil
+	}
+	cfg, err := Parse([]byte(raw))
 	if err != nil {
 		return nil, err
 	}
-	if l.cfg != nil && l.cfg.equal(cfg) {
-		// Unchanged content keeps its version, so consumers keyed on it stay converged.
-		l.time = time.Now()
-		return l.cfg, nil
-	}
 	l.ver++
 	cfg.Version = l.ver
-	l.cfg, l.time = cfg, time.Now()
+	l.snap.Store(&configSnapshot{
+		cfg:             cfg,
+		raw:             raw,
+		resourceVersion: cm.ResourceVersion,
+		loadedAt:        time.Now(),
+	})
 	return cfg, nil
-}
-
-func (c *Config) equal(o *Config) bool {
-	a, errA := yaml.Marshal(c)
-	b, errB := yaml.Marshal(o)
-	return errA == nil && errB == nil && string(a) == string(b)
 }
 
 // Invalidate makes the next Get read the ConfigMap again.
 func (l *Loader) Invalidate() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.time = time.Time{}
+	if prev := l.snap.Load(); prev != nil {
+		l.snap.Store(&configSnapshot{
+			cfg:             prev.cfg,
+			raw:             prev.raw,
+			resourceVersion: prev.resourceVersion,
+		})
+	}
 }

@@ -105,10 +105,7 @@ func newHarness(t testing.TB, cfgYAML string, objs ...client.Object) *harness {
 		if tr, ok := s.proxy.Transport.(*http.Transport); ok {
 			tr.CloseIdleConnections()
 		}
-		s.shared.Range(func(_, v any) bool {
-			_ = v.(*sharedHandler).h.Close()
-			return true
-		})
+		s.shared.closeAll()
 	})
 
 	dir := t.TempDir()
@@ -621,31 +618,143 @@ func TestOnRemoveClosesSharedHandler(t *testing.T) {
 	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
 		t.Fatalf("status=%d", w.Code)
 	}
-	if _, ok := h.s.shared.Load(rt.Key); !ok {
+	if !h.s.shared.has(rt.Key) {
 		t.Fatal("shared handler not cached")
 	}
 	// Same digest reuses the handler.
-	h1, _ := h.s.sharedHandler(rt)
-	h2, _ := h.s.sharedHandler(rt)
-	if h1 != h2 {
+	e1, err := h.s.acquireSharedHandler(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := h.s.acquireSharedHandler(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e1.h != e2.h {
 		t.Error("handler not reused for the same digest")
 	}
+	e1.release()
+	e2.release()
 	// A changed route drops the cached handler.
 	changed := h.sharedRoute("docs")
 	changed.Digest = "new"
 	h.s.Index.Replace(teamNS, []*route.Route{changed})
-	if _, ok := h.s.shared.Load(rt.Key); ok {
+	if h.s.shared.has(rt.Key) {
 		t.Error("handler of a changed route still cached")
 	}
 	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
 		t.Fatalf("status=%d", w.Code)
 	}
 	h.s.Index.Replace(teamNS, nil)
-	if _, ok := h.s.shared.Load(rt.Key); ok {
+	if h.s.shared.has(rt.Key) {
 		t.Error("handler of a removed route still cached")
 	}
-	// The old handler is closed later; close it now to avoid leaking roots.
-	_ = h1.Close()
+}
+
+func TestSharedCacheLRUEvictionAndRefCount(t *testing.T) {
+	h := newHarness(t, subdomainCfg)
+	h.s.shared = newSharedCache(2)
+	r1 := h.sharedRoute("a")
+	r2 := h.sharedRoute("b")
+	r3 := h.sharedRoute("c")
+	h.s.Index.Replace(teamNS, []*route.Route{r1, r2, r3})
+
+	// Hold a reference on r1 while evicting it via r2 and r3.
+	e1, err := h.s.acquireSharedHandler(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := h.do(http.MethodGet, r2.Host, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
+		t.Fatalf("r2 status=%d", w.Code)
+	}
+	if w := h.do(http.MethodGet, r3.Host, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
+		t.Fatalf("r3 status=%d", w.Code)
+	}
+	if h.s.shared.has(r1.Key) {
+		t.Error("r1 should have been evicted by LRU cap")
+	}
+	// Evicted handler remains usable while referenced, then closes on release.
+	req := httptest.NewRequest(http.MethodGet, "/data/hello.txt", nil)
+	rec := httptest.NewRecorder()
+	e1.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("in-flight evicted handler failed: status=%d", rec.Code)
+	}
+	e1.release()
+	if !e1.dead.Load() || e1.refs.Load() != 0 {
+		t.Errorf("unexpected refcount state: dead=%v refs=%d", e1.dead.Load(), e1.refs.Load())
+	}
+}
+
+func TestExternalAuthPassHeadersSurviveConnectionSmuggling(t *testing.T) {
+	svc := newFakeAuthService(t)
+	cfgYAML := subdomainCfg + "externalAuth:\n  verifyURL: " + svc.srv.URL + "\n  cacheTTL: 0s\n  passResponseHeaders: [X-User]\n"
+	podName := config.WorkloadName("ext")
+	h := newHarness(t, cfgYAML, readyPod(podName, "ext", "hash-1", "n"))
+	be := newBackendRecorder(t)
+	h.routeProxyTo(be.srv.Listener.Addr().String())
+	rt := isolatedRoute("ext", "ext."+testDomain, "")
+	rt.AuthMode = v1.AuthModeExternal
+	rt.CredentialsSecret = ""
+	h.s.Index.Replace(teamNS, []*route.Route{rt})
+
+	svc.hdr.Set("X-User", "alice")
+	w := h.do(http.MethodGet, rt.Host, "/data/x", "", header("Connection", "X-User"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	if got := be.last(t).Header.Get("X-User"); got != "alice" {
+		t.Errorf("X-User stripped by Connection smuggling: got %q", got)
+	}
+}
+
+func TestPathModeEncodedPrefixRawPath(t *testing.T) {
+	podName := config.WorkloadName("iso")
+	h := newHarness(t, pathCfg, readyPod(podName, "iso", "hash-1", "n"))
+	be := newBackendRecorder(t)
+	h.routeProxyTo(be.srv.Listener.Addr().String())
+	rt := isolatedRoute("iso", testDomain, "/files/team/iso")
+	h.s.Index.Replace(teamNS, []*route.Route{rt})
+
+	w := h.do(http.MethodGet, testDomain, "/%66iles/team/iso/data/hello.txt", "", auth(rwUser, rwPass))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	if got := be.last(t).URL.Path; got != "/data/hello.txt" {
+		t.Errorf("backend path = %q, want /data/hello.txt", got)
+	}
+}
+
+func TestCompilerPredicates(t *testing.T) {
+	pvOld := &corev1.PersistentVolume{
+		Spec:   corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{Namespace: "ns-a", Name: "pvc-1", UID: "u1"}},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
+	}
+	pvSame := pvOld.DeepCopy()
+	if pvChanged(pvOld, pvSame) {
+		t.Error("identical PV should not trigger update")
+	}
+	pvUnbound := pvOld.DeepCopy()
+	pvUnbound.Spec.ClaimRef = nil
+	if !pvChanged(pvOld, pvUnbound) {
+		t.Error("unbound PV must trigger update")
+	}
+
+	pvcOld := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.AnnotationLastActive: "t1"}},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-1"},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	pvcHeartbeat := pvcOld.DeepCopy()
+	pvcHeartbeat.Annotations[v1.AnnotationLastActive] = "t2"
+	if pvcChanged(pvcOld, pvcHeartbeat) {
+		t.Error("last-active-only PVC update should be ignored")
+	}
+	pvcSub := pvcOld.DeepCopy()
+	pvcSub.Annotations[v1.AnnotationSubPath] = "sub"
+	if !pvcChanged(pvcOld, pvcSub) {
+		t.Error("subpath annotation change must trigger update")
+	}
 }
 
 func TestSharedHandlerOpenError(t *testing.T) {
@@ -686,7 +795,25 @@ func TestNormalizeHost(t *testing.T) {
 			t.Errorf("normalizeHost(%q) = %q, want %q", in, got, want)
 		}
 	}
-	if TargetURL("1.2.3.4:5000").String() != "http://1.2.3.4:5000" {
-		t.Error("TargetURL")
+}
+
+func BenchmarkSharedServe(b *testing.B) {
+	h := newHarness(b, subdomainCfg)
+	rt := h.sharedRoute("docs")
+	h.s.Index.Replace(teamNS, []*route.Route{rt})
+	// Warm the shared handler cache.
+	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
+		b.Fatalf("warmup status=%d", w.Code)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/data/hello.txt", nil)
+	req.Host = sharedHost
+	req.SetBasicAuth(rwUser, rwPass)
+	b.ReportAllocs()
+	for b.Loop() {
+		w := httptest.NewRecorder()
+		h.s.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			b.Fatalf("status=%d", w.Code)
+		}
 	}
 }

@@ -291,3 +291,22 @@ func BenchmarkRouteLookup(b *testing.B) {
 		i++
 	}
 }
+
+func BenchmarkLookup(b *testing.B) {
+	ix, _ := buildTable(100_000)
+	hosts := make([]string, 100_000)
+	for i := range hosts {
+		hosts[i] = fmt.Sprintf("files-%d.example.com", i)
+	}
+	if a := testing.AllocsPerRun(100, func() { _ = ix.LookupHost(hosts[0]) }); a != 0 {
+		b.Fatalf("Table.LookupHost allocs = %v, want 0", a)
+	}
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		if ix.LookupHost(hosts[i%len(hosts)]) == nil {
+			b.Fatal("miss")
+		}
+		i++
+	}
+}

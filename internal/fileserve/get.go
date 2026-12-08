@@ -18,6 +18,8 @@ package fileserve
 
 import (
 	"archive/zip"
+	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -29,10 +31,15 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
 const maxSearchResults = 1000
+
+var bufioPool = sync.Pool{New: func() any {
+	return bufio.NewWriterSize(nil, 32<<10)
+}}
 
 // Entry is one item of a directory listing or search result.
 type Entry struct {
@@ -90,6 +97,8 @@ func (h *Handler) serveGet(w http.ResponseWriter, r *http.Request, m *mount, sub
 			httpStatus(w, http.StatusNotFound)
 			return
 		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("ETag", etagFor(fi))
 		http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 		return
@@ -118,7 +127,7 @@ func (h *Handler) serveGet(w http.ResponseWriter, r *http.Request, m *mount, sub
 			return
 		}
 		entries := make([]Entry, 0, 16)
-		m.search(rel, "", strings.ToLower(q.q), &entries)
+		m.search(r.Context(), rel, "", strings.ToLower(q.q), &entries)
 		h.renderListing(w, r, q.json, external, entries, false)
 		return
 	}
@@ -182,7 +191,10 @@ func (h *Handler) serveVirtualGet(w http.ResponseWriter, r *http.Request, base s
 		entries := make([]Entry, 0, 16)
 		lq := strings.ToLower(q.q)
 		for _, m := range h.mounts {
-			m.search(".", m.name+"/", lq, &entries)
+			if r.Context().Err() != nil {
+				break
+			}
+			m.search(r.Context(), ".", m.name+"/", lq, &entries)
 		}
 		h.renderListing(w, r, q.json, external, entries, false)
 		return
@@ -199,11 +211,14 @@ func (h *Handler) serveVirtualGet(w http.ResponseWriter, r *http.Request, base s
 }
 
 // search appends entries whose base name contains lq (lower-cased) below rel.
-func (m *mount) search(rel, prefix, lq string, out *[]Entry) {
-	if len(*out) >= maxSearchResults {
+func (m *mount) search(ctx context.Context, rel, prefix, lq string, out *[]Entry) {
+	if len(*out) >= maxSearchResults || ctx.Err() != nil {
 		return
 	}
 	_ = fs.WalkDir(m.root.FS(), rel, func(p string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if err != nil {
 			if d != nil && d.IsDir() {
 				return fs.SkipDir
@@ -222,6 +237,9 @@ func (m *mount) search(rel, prefix, lq string, out *[]Entry) {
 		var fi fs.FileInfo
 		if d.Type()&fs.ModeSymlink != 0 {
 			if !m.caps.AllowSymlink {
+				return nil
+			}
+			if err := m.check(p); err != nil {
 				return nil
 			}
 			if fi, err = m.root.Stat(p); err != nil {
@@ -261,7 +279,13 @@ func (h *Handler) serveZip(w http.ResponseWriter, r *http.Request, name string, 
 	if r.Method == http.MethodHead {
 		return
 	}
-	zw := zip.NewWriter(w)
+	bw := bufioPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	defer func() {
+		bw.Reset(nil)
+		bufioPool.Put(bw)
+	}()
+	zw := zip.NewWriter(bw)
 	bp := bufPool.Get().(*[]byte)
 	defer bufPool.Put(bp)
 	ctx := r.Context()
@@ -270,7 +294,9 @@ func (h *Handler) serveZip(w http.ResponseWriter, r *http.Request, name string, 
 			return // abort the stream; the client sees a truncated archive
 		}
 	}
-	_ = zw.Close()
+	if err := zw.Close(); err == nil {
+		_ = bw.Flush()
+	}
 }
 
 func (m *mount) writeZip(ctxErr func() error, zw *zip.Writer, rel, prefix string, buf []byte) error {
@@ -306,8 +332,13 @@ func (m *mount) writeZip(ctxErr func() error, zw *zip.Writer, rel, prefix string
 			_, err = zw.CreateHeader(&zip.FileHeader{Name: name + "/", Modified: fi.ModTime()})
 			return err
 		}
-		if d.Type()&fs.ModeSymlink != 0 && !m.caps.AllowSymlink {
-			return nil
+		if d.Type()&fs.ModeSymlink != 0 {
+			if !m.caps.AllowSymlink {
+				return nil
+			}
+			if err := m.check(p); err != nil {
+				return nil
+			}
 		}
 		if !d.Type().IsRegular() && d.Type()&fs.ModeSymlink == 0 {
 			return nil
@@ -371,7 +402,12 @@ func (h *Handler) renderListing(w http.ResponseWriter, r *http.Request, asJSON b
 		if r.Method == http.MethodHead {
 			return
 		}
-		_ = json.NewEncoder(w).Encode(listing{Entries: entries})
+		bw := bufioPool.Get().(*bufio.Writer)
+		bw.Reset(w)
+		_ = json.NewEncoder(bw).Encode(listing{Entries: entries})
+		_ = bw.Flush()
+		bw.Reset(nil)
+		bufioPool.Put(bw)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -403,5 +439,10 @@ func (h *Handler) renderListing(w http.ResponseWriter, r *http.Request, asJSON b
 			Mod:   e.ModTime.Format(time.RFC3339),
 		})
 	}
-	_ = listingTmpl.Execute(w, data)
+	bw := bufioPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	_ = listingTmpl.Execute(bw, data)
+	_ = bw.Flush()
+	bw.Reset(nil)
+	bufioPool.Put(bw)
 }

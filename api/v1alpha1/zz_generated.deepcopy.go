@@ -252,16 +252,6 @@ func (in *FileServerSpec) DeepCopyInto(out *FileServerSpec) {
 		*out = make([]FileServerMount, len(*in))
 		copy(*out, *in)
 	}
-	if in.Volumes != nil {
-		in, out := &in.Volumes, &out.Volumes
-		*out = make([]string, len(*in))
-		copy(*out, *in)
-	}
-	if in.VolumeMounts != nil {
-		in, out := &in.VolumeMounts, &out.VolumeMounts
-		*out = make([]FileServerMount, len(*in))
-		copy(*out, *in)
-	}
 	if in.VolumeSelector != nil {
 		in, out := &in.VolumeSelector, &out.VolumeSelector
 		*out = new(metav1.LabelSelector)

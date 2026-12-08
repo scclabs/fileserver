@@ -3,6 +3,7 @@
 {{- fail "httpRoute.parentRefs must name the Gateway when config.gateway.domain is set" }}
 {{- end }}
 {{- $path := eq (.Values.config.gateway.routingMode | default "Subdomain") "Path" }}
+{{- $splitCustom := and $path .Values.config.gateway.pathPrefix .Values.config.gateway.allowCustomHostname .Values.httpRoute.extraHostnames }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -27,21 +28,16 @@ spec:
     {{- else }}
     - {{ printf "*.%s" .Values.config.gateway.domain | quote }}
     {{- end }}
+    {{- if not $splitCustom }}
     {{- range .Values.httpRoute.extraHostnames }}
     - {{ . | quote }}
+    {{- end }}
     {{- end }}
   rules:
     - matches:
         - path:
             type: PathPrefix
             value: {{ if $path }}{{ .Values.config.gateway.pathPrefix | default "/" }}{{ else }}/{{ end }}
-      {{- if .Values.config.gateway.allowCustomHostname }}
-        {{- if and $path .Values.config.gateway.pathPrefix }}
-        - path:
-            type: PathPrefix
-            value: /
-        {{- end }}
-      {{- end }}
       backendRefs:
         - name: {{ include "fileserver.routerName" . }}
           port: {{ .Values.router.service.port }}
@@ -49,4 +45,41 @@ spec:
       timeouts:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- if $splitCustom }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ printf "%s-custom" (include "fileserver.routerName" . | trunc 56 | trimSuffix "-") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fileserver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+    {{- with .Values.httpRoute.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.httpRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    {{- toYaml .Values.httpRoute.parentRefs | nindent 4 }}
+  hostnames:
+    {{- range .Values.httpRoute.extraHostnames }}
+    - {{ . | quote }}
+    {{- end }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: {{ include "fileserver.routerName" . }}
+          port: {{ .Values.router.service.port }}
+      {{- with .Values.httpRoute.timeouts }}
+      timeouts:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
 {{- end }}

@@ -240,3 +240,59 @@ func TestLoaderCachingAndReload(t *testing.T) {
 		t.Fatalf("changed reload = (%+v, %v), want b.example.com Version=2", c3, err)
 	}
 }
+
+func TestParseV2ConfigOptions(t *testing.T) {
+	okCfg := `
+gateway:
+  domain: files.example.com
+  routingMode: Path
+  pathPrefix: /files
+  internalHosts:
+    - Fileserver-Router.fileserver-system.svc.
+cors:
+  allowedOrigins:
+    - https://console.example.com
+    - https://*.preview.example.com
+  allowCredentials: true
+  maxAge: 3600
+fileServer:
+  defaultAuthMode: Kubernetes
+kubernetesAuth:
+  cacheTTL: 30s
+dataPlane:
+  sharedPools:
+    - name: ceph
+      csiDriver: cephfs.csi.ceph.com
+      pathAttribute: subvolumePath
+      stripPathPrefix: /volumes/csi
+      mountPath: /pools/ceph
+`
+	cfg, err := Parse([]byte(okCfg))
+	if err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	if cfg.Gateway.InternalHosts[0] != "fileserver-router.fileserver-system.svc" {
+		t.Errorf("internalHost not normalized: %v", cfg.Gateway.InternalHosts)
+	}
+	if !cfg.CORS.AllowCredentials || cfg.CORS.MaxAge != 3600 {
+		t.Errorf("cors = %+v", cfg.CORS)
+	}
+	if cfg.KubernetesAuth.CacheTTL.Duration != 30*time.Second {
+		t.Errorf("kube auth ttl = %v", cfg.KubernetesAuth.CacheTTL)
+	}
+
+	for name, bad := range map[string]string{
+		"credentials without origins": "cors:\n  allowCredentials: true\n",
+		"credentials with wildcard":   "cors:\n  allowCredentials: true\n  allowedOrigins: ['*']\n",
+		"origin with path":            "cors:\n  allowedOrigins: ['https://a.com/x']\n",
+		"bad internal host":           "gateway:\n  internalHosts: ['not valid host']\n",
+		"bad strip prefix":            "dataPlane:\n  sharedPools:\n    - name: p\n      csiDriver: d\n      mountPath: /m\n      stripPathPrefix: rel\n",
+		"kube auth ttl too high":      "kubernetesAuth:\n  cacheTTL: 10m\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(bad)); err == nil {
+				t.Fatalf("expected error for %s", name)
+			}
+		})
+	}
+}

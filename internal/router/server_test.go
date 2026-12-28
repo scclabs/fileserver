@@ -193,10 +193,14 @@ func TestServerShared(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(h.dir, "ro.txt")); err == nil {
 			t.Error("read-only user wrote a file")
 		}
-		for _, m := range []string{http.MethodDelete, "MKCOL", "MOVE", "COPY", "PROPPATCH", "LOCK", http.MethodPost} {
+		for _, m := range []string{http.MethodDelete, http.MethodPatch, http.MethodPost} {
 			if w := h.do(m, sharedHost, "/data/hello.txt", "", auth(roUser, roPass)); w.Code != http.StatusForbidden {
 				t.Errorf("%s by ro user: status=%d", m, w.Code)
 			}
+		}
+		// Multi-select POST ?op=archive is read-only and allowed for ro users.
+		if w := h.do(http.MethodPost, sharedHost, "/data/?op=archive", `{"paths":["hello.txt"]}`, auth(roUser, roPass)); w.Code != http.StatusOK {
+			t.Errorf("POST ?op=archive by ro user: status=%d body=%s", w.Code, w.Body.String())
 		}
 	})
 	t.Run("ro GET", func(t *testing.T) {
@@ -782,21 +786,25 @@ func TestSharedHandlerOpenError(t *testing.T) {
 	}
 }
 
-func TestReadMethod(t *testing.T) {
-	for _, m := range []string{"GET", "HEAD", "OPTIONS", "PROPFIND"} {
-		if !readMethod(m) {
-			t.Errorf("%s must be a read method", m)
-		}
-	}
-	for _, m := range []string{"PUT", "POST", "DELETE", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "PROPPATCH", "get", "PATCH", "TRACE"} {
-		if readMethod(m) {
-			t.Errorf("%s must not be a read method", m)
-		}
-	}
-	// Every fileserve write method must be refused for read-only users.
-	for _, m := range []string{"PUT", "DELETE", "MKCOL", "COPY", "MOVE", "PROPPATCH", "LOCK", "UNLOCK"} {
-		if fileserve.IsWriteMethod(m) && readMethod(m) {
-			t.Errorf("%s is a write method but treated as read", m)
+func TestReadRequests(t *testing.T) {
+	for _, tc := range []struct {
+		method, target string
+		want           bool
+	}{
+		{"GET", "/data/", true},
+		{"HEAD", "/data/hello.txt", true},
+		{"OPTIONS", "/data/", true},
+		{"POST", "/data/?op=archive", true},
+		{"GET", "/data/a.txt?op=upload-status&id=abc", false},
+		{"PUT", "/data/a.txt", false},
+		{"POST", "/data/a?op=mkdir", false},
+		{"PATCH", "/data/a.txt?op=append", false},
+		{"DELETE", "/data/a.txt", false},
+		{"POST", "/?op=release", false},
+	} {
+		r := httptest.NewRequest(tc.method, "http://example.com"+tc.target, nil)
+		if got := fileserve.IsReadRequest(r); got != tc.want {
+			t.Errorf("IsReadRequest(%s %s) = %v, want %v", tc.method, tc.target, got, tc.want)
 		}
 	}
 }

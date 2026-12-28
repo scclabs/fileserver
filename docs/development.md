@@ -6,52 +6,64 @@
 # 查看全部文件服务（含 Mode 列）
 kubectl get ffs -A
 
-# 唤醒 IsolatedPod 实例（写心跳；直接发请求同样会唤醒）
-kubectl -n my-project annotate ffs data --overwrite \
-  fileserver.scclabs.dev/last-active="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# 列出命名空间下所有 FileServer 与虚拟 PVC 实例（JSON 输出）
+kubectl ffs -n my-project list --json
 
-# 唤醒虚拟实例 pvc-<claim>：心跳写在 PVC 上
-kubectl -n my-project annotate pvc shared --overwrite \
-  fileserver.scclabs.dev/last-active="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# 用 CLI 上传/下载单个文件或整个目录（自动识别显式 FileServer 或同名 PVC）
+kubectl ffs -n my-project cp ./local-repo shared:/app --sha256
+kubectl ffs -n my-project cp shared:/outputs ./local-outputs
 
-# 读取 Basic 凭据
-kubectl -n my-project get secret fileserver-credentials-data -o jsonpath='{.data.password}' | base64 -d
+# RWO PVC 传输完立即释放后端 Pod（避免等待 idleTimeout）
+kubectl ffs -n my-project cp ./input rwo-vol:/in --release
 
-# 轮换密码：删除托管 Secret，控制器生成新密码，路由器即时生效（无需重启任何 Pod）
+# 轮换 Basic 密码：删除托管 Secret，控制器生成新密码，路由器即时生效（无需重启任何 Pod）
 kubectl -n my-project delete secret fileserver-credentials-data
 
 # 查看状态、事件与后端 Pod
 kubectl -n my-project describe ffs data
 kubectl -n my-project get pods -l app.kubernetes.io/component=backend
 
-# 访问（URL 见 .status.url）
-curl -u fileserver:<password> "$(kubectl -n my-project get ffs data -o jsonpath='{.status.url}')"
+# 直接 HTTP 访问（URL 见 .status.url）
+curl -u fileserver:<password> "$(kubectl -n my-project get ffs data -o jsonpath='{.status.url}')?format=json"
 ```
 
 ## `kubectl-ffs` CLI 工具
 
-构建：`make build-cli`（生成 `bin/kubectl-ffs`，放入 `PATH` 后可用 `kubectl ffs` 调用）。全局参数：`-n/--namespace`、`-A/--all-namespaces`、`--kubeconfig`、`--context`、`--operator-namespace`（默认 `fileserver-system`）与 `--config-name`（默认 `fileserver-config`），后两者用于读取算子配置以计算虚拟实例的 URL。
+构建：`make build-cli`（生成 `bin/kubectl-ffs`，放入 `PATH` 后可用 `kubectl ffs` 调用）。
+
+全局参数：`-n/--namespace`、`-A/--all-namespaces`、`--kubeconfig`、`--context`、`--operator-namespace`（默认 `fileserver-system`）、`--config-name`（默认 `fileserver-config`）、`--router-service`（默认 `fileserver-router`）、`--transport`（`auto|gateway|service|apiserver-proxy`）、`--endpoint`、`--token`、`--api-key`、`--use-kube-token`、`--json`。
+
+目标 `<target>` 支持 `ffs/<name>`、`pvc/<claim>` 或裸名称 `<name>`（优先匹配显式 `FileServer`，否则匹配同名可服务 PVC）。
 
 ```bash
-# 列出 FileServer 与虚拟实例（MODE 为 Shared / IsolatedPod / virtual）
-kubectl ffs list -A
-kubectl ffs -n my-project list
-
-# 唤醒并等待就绪（虚拟实例写 PVC 心跳并按需创建凭据 Secret）
+# 实例管理
+kubectl ffs list -A [--json]
 kubectl ffs -n my-project wake data --wait --timeout 90s
-kubectl ffs -n my-project wake pvc-shared --wait
-
-# 读取凭据（table | env | curl | rclone | url）
-kubectl ffs -n my-project creds data --format curl
-kubectl ffs -n my-project creds pvc-shared --format rclone
-
-# 暂停与恢复（仅显式 FileServer；alwaysOn 实例需加 --clear-always-on）
+kubectl ffs -n my-project creds data --format curl    # table | env | curl | url | json
 kubectl ffs -n my-project suspend data --clear-always-on
 kubectl ffs -n my-project resume data
-
-# 唤醒并打印访问命令（加 --browser 打开浏览器）
 kubectl ffs -n my-project open data --browser
+kubectl ffs -n my-project release data [--force]
+
+# 文件浏览与检索
+kubectl ffs -n my-project ls shared /src --limit 100 --json
+kubectl ffs -n my-project stat shared /scripts/run.sh --checksum --json
+kubectl ffs -n my-project search shared "*.parquet" /data --json
+kubectl ffs -n my-project cat shared /logs/train.log --tail 16384
+
+# 文件与目录传输管理
+cat run.sh | kubectl ffs -n my-project put shared /scripts/run.sh --mkdirs --mode 0755
+echo "step 2 done" | kubectl ffs -n my-project append shared /logs/run.log
+kubectl ffs -n my-project chmod shared 0755 /scripts/run.sh
+kubectl ffs -n my-project cp ./weights.bin shared:/models/weights.bin --resume --chunk-size 32Mi --sha256
+kubectl ffs -n my-project cp ./local-dir shared:/repo
+kubectl ffs -n my-project cp shared:/repo ./downloaded-dir
+kubectl ffs -n my-project mkdir shared /datasets/v2
+kubectl ffs -n my-project mv shared /tmp/a.csv /datasets/v2/a.csv --overwrite
+kubectl ffs -n my-project rm shared /tmp/old -r
 ```
+
+退出码约定（面向 Agent 自动化）：`0` 成功、`1` 通用错误、`2` 参数错误、`3` 鉴权失败（401/403）、`4` 不存在（404）、`5` 冲突/占用（409/412）、`6` 空间不足（507）、`7` 服务不可用/冷启动超时（503/504）。
 
 ## 常见状态与处理
 
@@ -87,10 +99,11 @@ cmd/kubectl-ffs/             kubectl-ffs CLI
 api/v1alpha1/                FileServer 类型、标签/注解常量、CEL 校验、生成的 DeepCopy
 internal/config/             算子配置解析、默认值与缓存；主机名/URL/对象命名
 internal/route/              FileServer 与虚拟实例的路由编译、卷解析、共享存储池匹配
-internal/router/             路由表、路由编译控制器、HTTP 路由器、Basic/External 鉴权
+internal/router/             路由表、路由编译控制器、HTTP 路由器、Basic/External/Kubernetes 鉴权
 internal/backend/            隔离后端 Pod、令牌 Secret、NetworkPolicy 与 serve 运行时
-internal/fileserve/          基于 os.Root 的 HTTP + WebDAV 文件服务引擎
-internal/controller/         FileServer 状态与凭据、后端 Pod 回收、虚拟实例唤醒、缓存裁剪
+internal/fileserve/          基于 os.Root 的 HTTP + JSON 文件服务引擎（含流式归档与分片断点续传）
+internal/ffsclient/          面向 CLI 与自动化客户端的 Go HTTP SDK
+internal/controller/         FileServer 状态与凭据、后端 Pod 回收、缓存裁剪
 internal/metrics/            Prometheus 指标
 config/crd/bases/            生成的 CRD
 config/rbac/role.yaml        生成的 RBAC
@@ -129,9 +142,10 @@ go test ./internal/router -run '^$' -fuzz FuzzRouteResolution -fuzztime 30s
 go test ./internal/router -run '^$' -fuzz FuzzCredentialsExtract -fuzztime 30s
 go test ./internal/config -run '^$' -fuzz FuzzConfigParse -fuzztime 30s
 go test ./internal/fileserve -run '^$' -fuzz FuzzCleanRequestPath -fuzztime 30s
-go test ./internal/fileserve -run '^$' -fuzz FuzzWebDAVRequest -fuzztime 30s
+go test ./internal/fileserve -run '^$' -fuzz FuzzHTTPRequest -fuzztime 30s
+go test ./internal/fileserve -run '^$' -fuzz FuzzExtractArchive -fuzztime 30s
 ```
 
 ## 发布
 
-推送 `vX.Y.Z` 标签触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml)：用 ko 构建 `linux/amd64,linux/arm64` 镜像 `ghcr.io/scclabs/fileserver:X.Y.Z`，并发布 Chart `oci://ghcr.io/scclabs/charts/fileserver:X.Y.Z`（`version` 与 `appVersion` 均为标签版本）。发布前同步更新 [`charts/fileserver/Chart.yaml`](../charts/fileserver/Chart.yaml) 中的版本。
+推送 `vX.Y.Z` 标签触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml)：用 ko 构建 `linux/amd64,linux/arm64` 镜像 `ghcr.io/scclabs/fileserver:X.Y.Z`，发布 Chart `oci://ghcr.io/scclabs/charts/fileserver:X.Y.Z`（`version` 与 `appVersion` 均为标签版本），并构建上传多平台 `kubectl-ffs` 二进制压缩包与 `checksums.txt` 到 GitHub Release。发布前同步更新 [`charts/fileserver/Chart.yaml`](../charts/fileserver/Chart.yaml) 中的版本。

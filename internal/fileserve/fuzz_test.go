@@ -17,6 +17,7 @@ limitations under the License.
 package fileserve
 
 import (
+	"bytes"
 	"net/http/httptest"
 	"path"
 	"strings"
@@ -49,9 +50,9 @@ func FuzzCleanRequestPath(f *testing.F) {
 	})
 }
 
-var fuzzMethods = []string{"GET", "HEAD", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "OPTIONS", "POST"}
+var fuzzMethods = []string{"GET", "HEAD", "PUT", "POST", "PATCH", "DELETE", "OPTIONS"}
 
-func FuzzWebDAVRequest(f *testing.F) {
+func FuzzHTTPRequest(f *testing.F) {
 	seeds := []struct {
 		m       uint8
 		p, dst  string
@@ -62,17 +63,15 @@ func FuzzWebDAVRequest(f *testing.F) {
 		{0, "/data/link-out-rel", "", true},
 		{0, "/data/sub/link-dir-out/secret.txt", "", true},
 		{2, "/data/sub/link-dir-out/secret.txt", "", true},
-		{3, "/data/sub/link-dir-out", "", true},
-		{3, "/data/link-out-abs", "", false},
-		{5, "/data/link-out-rel", "/data/x", true},
-		{6, "/data/sub", "/data/sub/link-dir-out/y", true},
-		{6, "/data/sub/link-dir-out", "/data/z", true},
-		{5, "/data/hello.txt", "http://example.com/../outside/secret.txt", false},
-		{5, "/data/hello.txt", "/data/%2e%2e/%2e%2e/outside/secret.txt", false},
-		{7, "/data/", "", true},
-		{0, "/data/?zip", "", true},
-		{0, "/?q=secret&json", "", true},
-		{9, "/data/sub/link-dir-out/new", "", true},
+		{5, "/data/sub/link-dir-out?recursive=1", "", true},
+		{3, "/data/link-out-rel?op=copy", "/data/x", true},
+		{3, "/data/sub?op=move", "/data/sub/link-dir-out/y", true},
+		{3, "/data/hello.txt?op=copy", "http://example.com/../outside/secret.txt", false},
+		{3, "/data/hello.txt?op=copy", "/data/%2e%2e/%2e%2e/outside/secret.txt", false},
+		{0, "/data/?op=stat&checksum=sha256", "", true},
+		{0, "/data/?op=archive&archive=tar.gz", "", true},
+		{0, "/?q=secret&format=json", "", true},
+		{4, "/data/sub/link-dir-out/new?op=append", "", true},
 	}
 	for _, s := range seeds {
 		f.Add(s.m, s.p, s.dst, s.symlink)
@@ -95,9 +94,8 @@ func FuzzWebDAVRequest(f *testing.F) {
 		r.Method = method
 		r.URL.Path, r.URL.RawQuery, _ = strings.Cut(p, "?")
 		if dst != "" {
-			r.Header.Set("Destination", dst)
+			r.Header.Set("X-Destination", dst)
 		}
-		r.Header.Set("Overwrite", "T")
 		r = r.WithContext(WithAccess(r.Context(), AccessReadWrite))
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
@@ -106,6 +104,36 @@ func FuzzWebDAVRequest(f *testing.F) {
 		}
 		if strings.Contains(w.Body.String(), tr.base) {
 			t.Fatalf("%s %q leaked the host path", method, p)
+		}
+		assertOutsideIntact(t, tr)
+	})
+}
+
+func FuzzExtractArchive(f *testing.F) {
+	f.Add(uint8(0), []byte{})
+	f.Add(uint8(1), []byte("not-a-gzip"))
+	f.Add(uint8(2), []byte("PK\x03\x04corrupt"))
+	f.Fuzz(func(t *testing.T, kind uint8, payload []byte) {
+		tr := newTree(t)
+		h, err := New(Options{
+			Mounts:          []Mount{{Name: "data", Dir: tr.data}},
+			Caps:            allCaps(),
+			MaxExtractFiles: 128,
+			MaxExtractBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = h.Close() }()
+
+		formats := []string{"tar", "tar.gz", "zip"}
+		format := formats[int(kind)%len(formats)]
+		r := httptest.NewRequest("POST", "http://example.com/data/?op=extract&archive="+format, bytes.NewReader(payload))
+		r = r.WithContext(WithAccess(r.Context(), AccessReadWrite))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if strings.Contains(w.Body.String(), secret) || strings.Contains(w.Body.String(), tr.base) {
+			t.Fatalf("extract(%s) leaked secret or host path", format)
 		}
 		assertOutsideIntact(t, tr)
 	})

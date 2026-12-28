@@ -180,7 +180,8 @@ func pvcChanged(oldObj, newObj client.Object) bool {
 		o.DeletionTimestamp.IsZero() != n.DeletionTimestamp.IsZero() ||
 		!maps.Equal(o.Labels, n.Labels) ||
 		o.Annotations[v1.AnnotationSubPath] != n.Annotations[v1.AnnotationSubPath] ||
-		o.Annotations[v1.AnnotationReadOnly] != n.Annotations[v1.AnnotationReadOnly]
+		o.Annotations[v1.AnnotationReadOnly] != n.Annotations[v1.AnnotationReadOnly] ||
+		o.Annotations[v1.AnnotationAllowRWO] != n.Annotations[v1.AnnotationAllowRWO]
 }
 
 func claimRefEqual(a, b *corev1.ObjectReference) bool {

@@ -35,7 +35,7 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          FileServer serves the volumes of a namespace over HTTP and WebDAV through
+          FileServer serves the volumes of a namespace over HTTP + JSON through
           the shared fileserver router. It holds no running objects while idle.
         properties:
           apiVersion:
@@ -64,11 +64,13 @@ spec:
                 type: boolean
               authMode:
                 default: Basic
-                description: authMode selects Basic (credentials Secret) or External
-                  (platform forward-auth).
+                description: |-
+                  authMode selects Basic (credentials Secret), External (platform forward-auth),
+                  or Kubernetes (TokenReview + SubjectAccessReview on the mounted PVCs).
                 enum:
                 - Basic
                 - External
+                - Kubernetes
                 type: string
               capabilities:
                 description: capabilities configures file operations (upload, delete,

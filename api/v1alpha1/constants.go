@@ -28,9 +28,8 @@ const (
 	// SecretReadOnlyPasswordKey is the optional Secret data key for a read-only Basic password.
 	SecretReadOnlyPasswordKey = "readOnlyPassword"
 
-	// AnnotationLastActive is a client heartbeat (RFC3339). On a FileServer it
-	// wakes that file server; on a PersistentVolumeClaim it wakes the virtual
-	// per-claim file server pvc-<claim>; on a backend Pod it records traffic.
+	// AnnotationLastActive records recent traffic on a backend Pod (RFC3339) or
+	// an explicit client heartbeat on a FileServer.
 	AnnotationLastActive = "fileserver.scclabs.dev/last-active"
 	// AnnotationReadOnly marks a PersistentVolumeClaim (value "true") so file
 	// servers serve it read-only.
@@ -38,6 +37,9 @@ const (
 	// AnnotationSubPath restricts serving a PersistentVolumeClaim to a relative
 	// sub-directory inside the claim.
 	AnnotationSubPath = "fileserver.scclabs.dev/subpath"
+	// AnnotationAllowRWO opts a ReadWriteOnce/ReadWriteOncePod PVC (value "true")
+	// into automatic discovery and virtual per-claim file servers when unmounted.
+	AnnotationAllowRWO = "fileserver.scclabs.dev/allow-rwo"
 
 	// LabelExclude (value "true") on a PersistentVolumeClaim means it is never
 	// served, not even when listed explicitly.

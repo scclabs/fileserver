@@ -124,6 +124,16 @@ config:
     pathPrefix: ""
     # Honour FileServer spec.hostname. Add the hostnames to httpRoute.extraHostnames.
     allowCustomHostname: false
+    # Additional Host header values accepted in Path mode (e.g. in-cluster Service names).
+    # Automatically populated with the router Service DNS names in Path mode when empty.
+    internalHosts: []
+  cors:
+    # Exact origins ("https://console.example.com") or single-level wildcard
+    # subdomains ("https://*.example.com"). Empty with allowCredentials=false emits "*".
+    allowedOrigins: []
+    # Emit Access-Control-Allow-Credentials: true for matched origins (requires allowedOrigins).
+    allowCredentials: false
+    maxAge: 86400
   fileServer:
     # Image of isolated backend Pods. Empty means the operator image.
     image: ""
@@ -131,7 +141,7 @@ config:
     idleTimeout: 30m
     # Prefix of the file server host label in Subdomain routing mode.
     hostPrefix: files-
-    # authMode (Basic or External) of the virtual per-claim file servers
+    # authMode (Basic, External, or Kubernetes) of the virtual per-claim file servers
     # pvc-<claim> of namespaces labelled fileserver.scclabs.dev/enabled=true.
     defaultAuthMode: Basic
     # Serve a single volume directly at / instead of /<name>/.
@@ -176,6 +186,7 @@ config:
     #    csiDriver: nfs.csi.k8s.io
     #    volumeAttributes: {server: nfs.example.com, share: /exports}
     #    pathAttribute: subdir
+    #    stripPathPrefix: ""
     #    mountPath: /pools/nfs
   externalAuth:
     # Forward-auth service for authMode: External. Empty fails closed (503).
@@ -193,6 +204,9 @@ config:
     # Auth response headers passed to the backend.
     passResponseHeaders: []
     cacheTTL: 5s
+  kubernetesAuth:
+    # Cache TTL for TokenReview + SubjectAccessReview verdicts in Kubernetes authMode.
+    cacheTTL: 15s
   networkPolicy:
     # Create a NetworkPolicy per isolated backend Pod admitting only the router.
     enabled: false

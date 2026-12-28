@@ -63,6 +63,9 @@ const (
 	EgressPolicyDenyAll = "DenyAll"
 	// EgressPolicyAllowAll omits egress restrictions of isolated backend Pods.
 	EgressPolicyAllowAll = "AllowAll"
+
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
 )
 
 // Template variables usable in externalAuth.requestHeaders values.
@@ -75,13 +78,36 @@ const (
 
 // Config is the operator configuration.
 type Config struct {
-	Gateway       Gateway             `json:"gateway"`
-	FileServer    FileServer          `json:"fileServer"`
-	VolumeFilter  VolumeFilter        `json:"volumeFilter,omitzero"`
-	DataPlane     DataPlane           `json:"dataPlane,omitzero"`
-	ExternalAuth  ExternalAuth        `json:"externalAuth,omitzero"`
-	NetworkPolicy NetworkPolicyConfig `json:"networkPolicy,omitzero"`
-	Version       uint64              `json:"-"`
+	Gateway        Gateway             `json:"gateway"`
+	CORS           CORS                `json:"cors,omitzero"`
+	FileServer     FileServer          `json:"fileServer"`
+	VolumeFilter   VolumeFilter        `json:"volumeFilter,omitzero"`
+	DataPlane      DataPlane           `json:"dataPlane,omitzero"`
+	ExternalAuth   ExternalAuth        `json:"externalAuth,omitzero"`
+	KubernetesAuth KubernetesAuth      `json:"kubernetesAuth,omitzero"`
+	NetworkPolicy  NetworkPolicyConfig `json:"networkPolicy,omitzero"`
+	Version        uint64              `json:"-"`
+}
+
+// CORS configures Cross-Origin Resource Sharing headers for browser UIs.
+type CORS struct {
+	// AllowedOrigins lists exact origins (e.g. "https://console.example.com")
+	// or single-level wildcard subdomains ("https://*.example.com"). Empty with
+	// AllowCredentials=false defaults to "*".
+	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
+	// AllowCredentials emits Access-Control-Allow-Credentials: true for matched
+	// origins. Requires non-empty AllowedOrigins without "*".
+	AllowCredentials bool `json:"allowCredentials,omitempty"`
+	// MaxAge sets Access-Control-Max-Age in seconds (defaults to 86400).
+	MaxAge int `json:"maxAge,omitempty"`
+}
+
+// KubernetesAuth configures TokenReview + SubjectAccessReview authentication
+// for authMode: Kubernetes.
+type KubernetesAuth struct {
+	// CacheTTL caches successful verifications per token, route and access level
+	// (defaults to 15s; 0s disables caching, max 5m).
+	CacheTTL *metav1.Duration `json:"cacheTTL,omitempty"`
 }
 
 // Gateway describes how the platform exposes the router: the Helm chart
@@ -101,6 +127,10 @@ type Gateway struct {
 	// AllowCustomHostname honours spec.hostname. The hostnames must be routed
 	// to the router too (chart httpRoute.extraHostnames).
 	AllowCustomHostname bool `json:"allowCustomHostname,omitempty"`
+	// InternalHosts lists additional Host header values (such as the in-cluster
+	// router Service name) accepted for Path-mode routing, enabling in-cluster
+	// clients and Kubernetes API server Service proxy access.
+	InternalHosts []string `json:"internalHosts,omitempty"`
 }
 
 // Published reports whether the config names a domain.
@@ -192,8 +222,12 @@ type SharedPool struct {
 	// PersistentVolume, e.g. the NFS server and export.
 	VolumeAttributes map[string]string `json:"volumeAttributes,omitempty"`
 	// PathAttribute names the volumeAttribute holding the volume's directory
-	// relative to MountPath (e.g. "subdir"). Empty uses the PersistentVolume name.
+	// relative to MountPath (e.g. "subdir" or "subvolumePath"). Empty uses the
+	// PersistentVolume name.
 	PathAttribute string `json:"pathAttribute,omitempty"`
+	// StripPathPrefix optionally strips a leading absolute prefix from the
+	// PathAttribute value (e.g. "/volumes/csi" for CephFS subvolumes).
+	StripPathPrefix string `json:"stripPathPrefix,omitempty"`
 	// MountPath is where the router Pods mount the root of the pool.
 	MountPath string `json:"mountPath"`
 }
@@ -248,8 +282,8 @@ func Parse(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	for _, fn := range []func(*Config) error{
-		validateGateway, validateFileServer, validateVolumeFilter,
-		validateDataPlane, validateExternalAuth, validateNetworkPolicy,
+		validateGateway, validateCORS, validateFileServer, validateVolumeFilter,
+		validateDataPlane, validateExternalAuth, validateKubernetesAuth, validateNetworkPolicy,
 	} {
 		if err := fn(c); err != nil {
 			return nil, err
@@ -283,6 +317,63 @@ func validateGateway(c *Config) error {
 			return err
 		}
 	}
+	for i, h := range g.InternalHosts {
+		nh := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		if nh == "" {
+			return fmt.Errorf("parse config: gateway.internalHosts[%d] must not be empty", i)
+		}
+		if errs := validation.IsDNS1123Subdomain(nh); len(errs) > 0 {
+			return fmt.Errorf("parse config: gateway.internalHosts[%d] %q: %s", i, h, strings.Join(errs, "; "))
+		}
+		g.InternalHosts[i] = nh
+	}
+	return nil
+}
+
+func validateCORS(c *Config) error {
+	cors := &c.CORS
+	if cors.MaxAge < 0 {
+		return fmt.Errorf("parse config: cors.maxAge %d must not be negative", cors.MaxAge)
+	}
+	if cors.MaxAge == 0 {
+		cors.MaxAge = 86400
+	}
+	if cors.AllowCredentials && len(cors.AllowedOrigins) == 0 {
+		return fmt.Errorf("parse config: cors.allowCredentials requires non-empty cors.allowedOrigins")
+	}
+	for i, raw := range cors.AllowedOrigins {
+		o := strings.TrimSpace(raw)
+		if o == "*" {
+			if cors.AllowCredentials {
+				return fmt.Errorf("parse config: cors.allowedOrigins[%d] may not be '*' when cors.allowCredentials is true", i)
+			}
+			cors.AllowedOrigins[i] = "*"
+			continue
+		}
+		check := o
+		if scheme, rest, ok := strings.Cut(strings.ToLower(o), "://*."); ok {
+			if (scheme != schemeHTTP && scheme != schemeHTTPS) || rest == "" {
+				return fmt.Errorf("parse config: cors.allowedOrigins[%d] %q is invalid", i, raw)
+			}
+			check = scheme + "://x." + rest
+		}
+		u, err := url.Parse(check)
+		if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) ||
+			u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("parse config: cors.allowedOrigins[%d] %q must be an http(s) origin without path or query", i, raw)
+		}
+		cors.AllowedOrigins[i] = o
+	}
+	return nil
+}
+
+func validateKubernetesAuth(c *Config) error {
+	k := &c.KubernetesAuth
+	if k.CacheTTL == nil {
+		k.CacheTTL = &metav1.Duration{Duration: 15 * time.Second}
+	} else if k.CacheTTL.Duration < 0 || k.CacheTTL.Duration > 5*time.Minute {
+		return fmt.Errorf("parse config: kubernetesAuth.cacheTTL must be between 0s and 5m")
+	}
 	return nil
 }
 
@@ -306,9 +397,9 @@ func validateFileServer(c *Config) error {
 	switch f.DefaultAuthMode {
 	case "":
 		f.DefaultAuthMode = string(v1.AuthModeBasic)
-	case string(v1.AuthModeBasic), string(v1.AuthModeExternal):
+	case string(v1.AuthModeBasic), string(v1.AuthModeExternal), string(v1.AuthModeKubernetes):
 	default:
-		return fmt.Errorf("parse config: fileServer.defaultAuthMode %q must be Basic or External", f.DefaultAuthMode)
+		return fmt.Errorf("parse config: fileServer.defaultAuthMode %q must be Basic, External, or Kubernetes", f.DefaultAuthMode)
 	}
 	if f.HostPrefix == "" {
 		f.HostPrefix = "files-"
@@ -401,6 +492,11 @@ func validateDataPlane(c *Config) error {
 		if !path.IsAbs(p.MountPath) || path.Clean(p.MountPath) != p.MountPath || p.MountPath == "/" {
 			return fmt.Errorf("parse config: %s.mountPath %q must be a clean absolute path other than /", field, p.MountPath)
 		}
+		if p.StripPathPrefix != "" && p.StripPathPrefix != "/" {
+			if err := ValidatePathPrefix(field+".stripPathPrefix", p.StripPathPrefix); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -412,7 +508,8 @@ func validateExternalAuth(c *Config) error {
 	e := &c.ExternalAuth
 	if e.VerifyURL != "" {
 		u, err := url.Parse(e.VerifyURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) ||
+			u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
 			return fmt.Errorf("parse config: externalAuth.verifyURL %q must be an http(s) URL with a host and no query", e.VerifyURL)
 		}
 	}

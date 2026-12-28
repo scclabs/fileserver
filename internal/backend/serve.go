@@ -27,17 +27,25 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scclabs/fileserver/internal/config"
 	"github.com/scclabs/fileserver/internal/fileserve"
 	"github.com/scclabs/fileserver/internal/route"
 )
 
 // FileserveOptions converts route mounts with local directories to engine options.
-func FileserveOptions(mounts []route.Mount, atRoot bool, caps route.Capabilities) fileserve.Options {
-	opts := fileserve.Options{Caps: fileserve.Capabilities{
-		AllowUpload: caps.AllowUpload, AllowDelete: caps.AllowDelete, AllowSearch: caps.AllowSearch,
-		AllowArchive: caps.AllowArchive, AllowSymlink: caps.AllowSymlink, EnableCORS: caps.EnableCORS,
-		Hidden: caps.Hidden,
-	}}
+func FileserveOptions(mounts []route.Mount, atRoot bool, caps route.Capabilities, cors config.CORS) fileserve.Options {
+	opts := fileserve.Options{
+		Caps: fileserve.Capabilities{
+			AllowUpload: caps.AllowUpload, AllowDelete: caps.AllowDelete, AllowSearch: caps.AllowSearch,
+			AllowArchive: caps.AllowArchive, AllowSymlink: caps.AllowSymlink, EnableCORS: caps.EnableCORS,
+			Hidden: caps.Hidden,
+		},
+		CORS: fileserve.CORSConfig{
+			AllowedOrigins:   cors.AllowedOrigins,
+			AllowCredentials: cors.AllowCredentials,
+			MaxAge:           cors.MaxAge,
+		},
+	}
 	for _, m := range mounts {
 		name := m.Name
 		if atRoot && len(mounts) == 1 {
@@ -114,7 +122,7 @@ func Serve(ctx context.Context) error {
 	if len(spec.Mounts) == 0 {
 		files = http.NotFoundHandler()
 	} else {
-		h, err := fileserve.New(FileserveOptions(spec.Mounts, spec.MountAtRoot, spec.Caps))
+		h, err := fileserve.New(FileserveOptions(spec.Mounts, spec.MountAtRoot, spec.Caps, spec.CORS))
 		if err != nil {
 			return err
 		}

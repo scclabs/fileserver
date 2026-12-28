@@ -124,9 +124,6 @@ var _ = BeforeSuite(func() {
 	Expect((&BackendReconciler{
 		Client: mgr.GetClient(), Config: loader, Backends: backends, Metrics: collector,
 	}).SetupWithManager(mgr)).To(Succeed())
-	Expect((&VirtualWakeReconciler{
-		Client: mgr.GetClient(), Config: loader, Backends: backends,
-	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {
 		defer GinkgoRecover()

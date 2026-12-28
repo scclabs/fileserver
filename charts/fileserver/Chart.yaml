@@ -1,16 +1,16 @@
 apiVersion: v2
 name: fileserver
-description: Kubernetes 文件服务算子：共享路由数据面以 HTTPS/WebDAV 暴露项目存储卷，按需启动隔离后端 Pod
+description: Kubernetes 文件服务算子：共享路由数据面以 HTTPS + JSON 文件 API 暴露项目存储卷，按需启动隔离后端 Pod
 home: https://github.com/scclabs/fileserver
 sources:
   - https://github.com/scclabs/fileserver
 type: application
-version: 1.0.0
-appVersion: "1.0.0"
+version: 0.8.0
+appVersion: "0.8.0"
 keywords:
   - kubernetes
   - operator
   - file-server
-  - webdav
+  - pvc
 annotations:
   org.opencontainers.image.source: https://github.com/scclabs/fileserver

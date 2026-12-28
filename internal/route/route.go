@@ -58,6 +58,8 @@ type Mount struct {
 	// SubPath is a clean relative directory inside the claim, or "".
 	SubPath  string `json:"subPath,omitempty"`
 	ReadOnly bool   `json:"readOnly,omitempty"`
+	// RWO is true when the claim does not declare ReadWriteMany access.
+	RWO bool `json:"rwo,omitempty"`
 	// Pool, PoolRoot, PVRel and Dir locate the mount inside a shared pool the
 	// router has mounted (Dir is absolute, including SubPath); empty when the
 	// claim is not on a shared pool.
@@ -112,6 +114,7 @@ type Route struct {
 	Mounts      []Mount
 	MountAtRoot bool
 	Caps        Capabilities
+	CORS        config.CORS
 
 	Suspended   bool
 	AlwaysOn    bool
@@ -138,6 +141,16 @@ func (r *Route) ReadOnly() bool {
 		}
 	}
 	return true
+}
+
+// HasRWO reports whether any mount uses a non-ReadWriteMany claim.
+func (r *Route) HasRWO() bool {
+	for i := range r.Mounts {
+		if r.Mounts[i].RWO {
+			return true
+		}
+	}
+	return false
 }
 
 // Serving reports whether the route serves requests at all.
@@ -191,9 +204,11 @@ func Compile(ctx context.Context, cfg *config.Config, rd Reader, fs *v1.FileServ
 		}
 	}
 	var err error
-	if r.Caps, err = resolveCapabilities(cfg, fs.Spec.Capabilities); err != nil {
+	r.Caps, err = resolveCapabilities(cfg, fs.Spec.Capabilities)
+	if err != nil {
 		r.fail("InvalidCapabilities", err.Error())
 	}
+	r.CORS = cfg.CORS
 	if r.Pod, err = resolvePod(cfg, fs.Spec.Pod); err != nil {
 		r.fail("InvalidPodSpec", err.Error())
 	}
@@ -256,6 +271,7 @@ func CompileVirtual(cfg *config.Config, pvc *corev1.PersistentVolumeClaim, pv *c
 		r.ManagedCredentials = true
 	}
 	r.Caps, _ = resolveCapabilities(cfg, nil)
+	r.CORS = cfg.CORS
 	r.Pod, _ = resolvePod(cfg, nil)
 	if r.AuthMode == v1.AuthModeExternal && !cfg.ExternalAuth.Configured() {
 		r.fail("ExternalAuthUnconfigured", "authMode is External but the platform config sets no externalAuth.verifyURL")
@@ -400,12 +416,19 @@ func BoundPV(ctx context.Context, rd Reader, pvc *corev1.PersistentVolumeClaim) 
 }
 
 // AutoServable reports whether automatic discovery and virtual file servers
-// may serve the claim: a live ReadWriteMany claim that is neither denied nor
-// auto-excluded.
+// may serve the claim: a live ReadWriteMany claim (or a ReadWriteOnce /
+// ReadWriteOncePod claim opted in via fileserver.scclabs.dev/allow-rwo=true)
+// that is neither denied nor auto-excluded.
 func AutoServable(cfg *config.Config, pvc *corev1.PersistentVolumeClaim) bool {
-	return pvc.DeletionTimestamp.IsZero() &&
-		slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany) &&
-		!cfg.VolumeFilter.Denied(pvc.Labels) && !cfg.VolumeFilter.AutoExcluded(pvc.Labels)
+	if !pvc.DeletionTimestamp.IsZero() || cfg.VolumeFilter.Denied(pvc.Labels) || cfg.VolumeFilter.AutoExcluded(pvc.Labels) {
+		return false
+	}
+	if slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany) {
+		return true
+	}
+	return pvc.Annotations[v1.AnnotationAllowRWO] == "true" &&
+		(slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteOnce) ||
+			slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteOncePod))
 }
 
 func mountFor(cfg *config.Config, name string, pvc *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume, subPath string, readOnly bool) (Mount, error) {
@@ -423,6 +446,7 @@ func mountFor(cfg *config.Config, name string, pvc *corev1.PersistentVolumeClaim
 	m := Mount{
 		Name: name, ClaimName: pvc.Name, SubPath: sp,
 		ReadOnly: readOnly || pvc.Annotations[v1.AnnotationReadOnly] == "true",
+		RWO:      !slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany),
 	}
 	if pv != nil {
 		if pool, poolRoot, pvRel, ok := poolDir(cfg, pv); ok {
@@ -460,6 +484,18 @@ func poolDir(cfg *config.Config, pv *corev1.PersistentVolume) (string, string, s
 		rel := pv.Name
 		if p.PathAttribute != "" {
 			rel = csi.VolumeAttributes[p.PathAttribute]
+		}
+		if p.StripPathPrefix == "/" {
+			if !strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "//") {
+				continue
+			}
+			rel = rel[1:]
+		} else if p.StripPathPrefix != "" {
+			rest, ok := strings.CutPrefix(rel, p.StripPathPrefix+"/")
+			if !ok {
+				continue
+			}
+			rel = rest
 		}
 		clean, err := CleanSubPath(rel)
 		if err != nil || clean == "" {
@@ -510,6 +546,7 @@ type BackendSpec struct {
 	Mounts      []Mount              `json:"mounts"`
 	MountAtRoot bool                 `json:"mountAtRoot,omitempty"`
 	Caps        Capabilities         `json:"caps"`
+	CORS        config.CORS          `json:"cors,omitzero"`
 	Pod         v1.FileServerPodSpec `json:"pod"`
 	Image       string               `json:"image"`
 }
@@ -521,7 +558,7 @@ func (r *Route) Backend(cfg *config.Config) BackendSpec {
 		m.Pool, m.PoolRoot, m.PVRel, m.Dir = "", "", "", ""
 		mounts[i] = m
 	}
-	return BackendSpec{Mounts: mounts, MountAtRoot: r.MountAtRoot, Caps: r.Caps, Pod: r.Pod, Image: cfg.FileServer.BackendImage()}
+	return BackendSpec{Mounts: mounts, MountAtRoot: r.MountAtRoot, Caps: r.Caps, CORS: r.CORS, Pod: r.Pod, Image: cfg.FileServer.BackendImage()}
 }
 
 // Hash returns a short stable hash of the backend specification.
@@ -538,13 +575,14 @@ func (r *Route) seal() {
 		Root, Suspended                           bool
 		Backend                                   string
 		Caps                                      Capabilities
+		CORS                                      config.CORS
 		Failure                                   *Failure
 		UID                                       types.UID
 		Created                                   time.Time
 	}
 	data, _ := json.Marshal(digest{
 		r.Host, r.PathPrefix, r.URL, string(r.AuthMode), r.CredentialsSecret, string(r.Mode),
-		r.Mounts, r.MountAtRoot, r.Suspended, r.BackendHash, r.Caps, r.Failure, r.UID, r.Created,
+		r.Mounts, r.MountAtRoot, r.Suspended, r.BackendHash, r.Caps, r.CORS, r.Failure, r.UID, r.Created,
 	})
 	sum := sha256.Sum256(data)
 	r.Digest = hex.EncodeToString(sum[:])[:16]

@@ -19,6 +19,7 @@ package router
 import (
 	"container/list"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -60,6 +61,7 @@ type Server struct {
 	Index       *Index
 	Config      *config.Loader
 	Reader      client.Reader
+	APIReader   client.Reader
 	Client      client.Client
 	Backends    *backend.Manager
 	Credentials *CredentialStore
@@ -80,6 +82,7 @@ type Server struct {
 	wake     singleflight.Group
 	limiter  *failureLimiter
 	auth     *forwardAuth
+	kauth    *kubeAuth
 	proxy    *httputil.ReverseProxy
 }
 
@@ -308,6 +311,7 @@ func (s *Server) Init() {
 	s.tokens = newTokenCache()
 	s.limiter = newFailureLimiter(10, time.Minute)
 	s.auth = newForwardAuth()
+	s.kauth = newKubeAuth()
 	if s.WakeTimeout == 0 {
 		s.WakeTimeout = 90 * time.Second
 	}
@@ -398,22 +402,28 @@ func normalizeHost(h string) string {
 // match finds the route of a request and the URL path prefix it is served under.
 func (s *Server) match(cfg *config.Config, r *http.Request) (*route.Route, string) {
 	host := normalizeHost(r.Host)
-	if cfg.Gateway.RoutingMode == config.RoutingModePath && host == cfg.Gateway.Domain {
-		base := cfg.Gateway.PathBase()
-		p := r.URL.Path
-		if !strings.HasPrefix(p, base+"/") {
-			return nil, ""
+	if cfg.Gateway.RoutingMode == config.RoutingModePath {
+		if rt := s.Index.LookupHost(host); rt != nil {
+			return rt, ""
 		}
-		ns, rest, _ := strings.Cut(p[len(base)+1:], "/")
-		name, _, _ := strings.Cut(rest, "/")
-		if ns == "" || name == "" {
-			return nil, ""
+		if host == cfg.Gateway.Domain || slices.Contains(cfg.Gateway.InternalHosts, host) {
+			base := cfg.Gateway.PathBase()
+			p := r.URL.Path
+			if !strings.HasPrefix(p, base+"/") {
+				return nil, ""
+			}
+			ns, rest, _ := strings.Cut(p[len(base)+1:], "/")
+			name, _, _ := strings.Cut(rest, "/")
+			if ns == "" || name == "" {
+				return nil, ""
+			}
+			rt := s.Index.LookupPath(ns, name)
+			if rt == nil {
+				return nil, ""
+			}
+			return rt, rt.PathPrefix
 		}
-		rt := s.Index.LookupPath(ns, name)
-		if rt == nil {
-			return nil, ""
-		}
-		return rt, rt.PathPrefix
+		return nil, ""
 	}
 	return s.Index.LookupHost(host), ""
 }
@@ -490,17 +500,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	if !s.ready.Load() {
-		http.Error(rec, "router starting", http.StatusServiceUnavailable)
+		fileserve.WriteError(rec, http.StatusServiceUnavailable, fileserve.CodeBackendStarting, "router starting")
 		return
 	}
 	cfg, err := s.Config.Get(r.Context())
 	if err != nil {
-		http.Error(rec, "router misconfigured", http.StatusServiceUnavailable)
+		fileserve.WriteError(rec, http.StatusServiceUnavailable, fileserve.CodeInternalError, "router misconfigured")
 		return
 	}
 	rt, prefix := s.match(cfg, r)
 	if rt == nil {
-		http.Error(rec, "file server not found", http.StatusNotFound)
+		fileserve.WriteError(rec, http.StatusNotFound, fileserve.CodeNotFound, "file server not found")
 		return
 	}
 	mode = string(rt.Mode)
@@ -513,27 +523,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case rt.Failure != nil:
-		http.Error(rec, "file server failed: "+rt.Failure.Message, http.StatusServiceUnavailable)
+		fileserve.WriteError(rec, http.StatusServiceUnavailable, fileserve.CodeAuthUnavailable, "file server failed: "+rt.Failure.Message)
 		return
 	case rt.Suspended:
-		http.Error(rec, "file server is suspended", http.StatusServiceUnavailable)
+		fileserve.WriteError(rec, http.StatusServiceUnavailable, fileserve.CodeSuspended, "file server is suspended")
 		return
 	}
 	if rt.Caps.EnableCORS && fileserve.IsCORSPreflight(r) {
-		fileserve.WriteCORSPreflight(rec)
+		fileserve.WriteCORSPreflight(rec, r, fileserveCORS(rt.CORS))
 		return
 	}
 	access, pass, ok := s.authenticate(rec, r, cfg, rt)
 	if !ok {
 		return
 	}
-	if access == accessRO && !readMethod(r.Method) {
+	if access == accessRO && !fileserve.IsReadRequest(r) {
 		s.authFailure(rt, "read-only")
-		http.Error(rec, "read-only access", http.StatusForbidden)
+		fileserve.WriteError(rec, http.StatusForbidden, fileserve.CodeForbidden, "read-only access")
 		return
 	}
 	if len(rt.Mounts) == 0 {
-		http.Error(rec, "no volumes are served", http.StatusNotFound)
+		fileserve.WriteError(rec, http.StatusNotFound, fileserve.CodeNotFound, "no volumes are served")
+		return
+	}
+	relURLPath := r.URL.Path
+	if prefix != "" {
+		relURLPath = strings.TrimPrefix(relURLPath, prefix)
+	}
+	if r.Method == http.MethodPost && r.URL.Query().Get("op") == "release" && (relURLPath == "" || relURLPath == "/") {
+		if rt.Caps.EnableCORS {
+			fileserve.ApplyCORS(rec, r, fileserveCORS(rt.CORS))
+		}
+		s.serveRelease(rec, r, rt)
 		return
 	}
 
@@ -544,12 +565,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serveIsolated(rec, r, cfg, rt, access, prefix, pass)
 }
 
-func readMethod(m string) bool {
-	switch m {
-	case http.MethodGet, http.MethodHead, http.MethodOptions, "PROPFIND":
-		return true
+func fileserveCORS(c config.CORS) fileserve.CORSConfig {
+	return fileserve.CORSConfig{
+		AllowedOrigins:   c.AllowedOrigins,
+		AllowCredentials: c.AllowCredentials,
+		MaxAge:           c.MaxAge,
 	}
-	return false
 }
 
 func (s *Server) authFailure(rt *route.Route, reason string) {
@@ -563,7 +584,7 @@ func (s *Server) authFailure(rt *route.Route, reason string) {
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, cfg *config.Config, rt *route.Route) (string, http.Header, bool) {
 	if rt.AuthMode == v1.AuthModeExternal {
 		access := accessRW
-		if readMethod(r.Method) || rt.ReadOnly() {
+		if fileserve.IsReadRequest(r) || rt.ReadOnly() {
 			access = accessRO
 		}
 		pass, status, body := s.auth.verify(r.Context(), cfg.Version, &cfg.ExternalAuth, rt, r, access)
@@ -579,12 +600,29 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, cfg *confi
 		}
 		return access, pass, true
 	}
+	if rt.AuthMode == v1.AuthModeKubernetes {
+		access := accessRW
+		if fileserve.IsReadRequest(r) || rt.ReadOnly() {
+			access = accessRO
+		}
+		tok := bearerToken(r)
+		status, code, msg := s.kauth.verify(r.Context(), s.Client, cfg.Version, &cfg.KubernetesAuth, rt, tok, access)
+		if status != 0 {
+			s.authFailure(rt, strconv.Itoa(status))
+			if status == http.StatusUnauthorized {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="fileserver"`)
+			}
+			fileserve.WriteError(w, status, code, msg)
+			return "", nil, false
+		}
+		return access, nil, true
+	}
 	ip := clientIP(r)
 	now := time.Now()
 	if s.limiter.blocked(ip, now) {
 		s.authFailure(rt, "throttled")
 		w.Header().Set("Retry-After", "60")
-		http.Error(w, "too many failed logins", http.StatusTooManyRequests)
+		fileserve.WriteError(w, http.StatusTooManyRequests, fileserve.CodeRateLimited, "too many failed logins")
 		return "", nil, false
 	}
 	user, pass, ok := r.BasicAuth()
@@ -599,7 +637,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, cfg *confi
 			s.authFailure(rt, "invalid")
 		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="fileserver", charset="UTF-8"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		fileserve.WriteError(w, http.StatusUnauthorized, fileserve.CodeUnauthorized, "unauthorized")
 		return "", nil, false
 	}
 	return access, nil, true
@@ -644,7 +682,7 @@ func (s *Server) acquireSharedHandler(rt *route.Route) (*sharedEntry, error) {
 				e.release()
 				return nil, nil
 			}
-			h, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps))
+			h, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps, rt.CORS))
 			if err != nil {
 				return nil, err
 			}
@@ -670,7 +708,7 @@ func (s *Server) acquireSharedHandler(rt *route.Route) (*sharedEntry, error) {
 	}
 	// Under extreme LRU churn where the freshly opened entry was evicted before
 	// we could acquire it, serve with a single-request uncached handler.
-	h, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps))
+	h, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps, rt.CORS))
 	if err != nil {
 		return nil, err
 	}
@@ -708,21 +746,109 @@ func (s *Server) deleteActivity(k route.Key) {
 	s.actMu.Unlock()
 }
 
+func (s *Server) serveRelease(w http.ResponseWriter, r *http.Request, rt *route.Route) {
+	writeRel := func(released bool, mode, reason string) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(struct {
+			Released bool   `json:"released"`
+			Mode     string `json:"mode,omitempty"`
+			Reason   string `json:"reason,omitempty"`
+		}{Released: released, Mode: mode, Reason: reason})
+	}
+	if rt.Mode != v1.ExecutionModeIsolatedPod {
+		writeRel(false, string(rt.Mode), "not_isolated")
+		return
+	}
+	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+	if !force {
+		s.actMu.Lock()
+		act := s.activity[rt.Key]
+		s.actMu.Unlock()
+		if act != nil && act.inflight.Load() > 0 {
+			fileserve.WriteError(w, http.StatusConflict, fileserve.CodeBusy, "active transfers in progress; retry or pass force=1")
+			return
+		}
+	}
+	pod := &corev1.Pod{}
+	if err := s.Reader.Get(r.Context(), backend.PodKey(rt.Key), pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			writeRel(false, string(rt.Mode), "not_running")
+			return
+		}
+		fileserve.WriteError(w, http.StatusInternalServerError, fileserve.CodeInternalError, "cannot look up backend pod")
+		return
+	}
+	if err := s.Backends.Delete(r.Context(), pod); err != nil {
+		fileserve.WriteError(w, http.StatusInternalServerError, fileserve.CodeInternalError, "cannot delete backend pod")
+		return
+	}
+	if s.Metrics != nil {
+		s.Metrics.BackendPodsDeleted.WithLabelValues("released").Inc()
+	}
+	writeRel(true, string(rt.Mode), "")
+}
+
+type volumeInUseError struct {
+	claim string
+	pod   string
+}
+
+func (e *volumeInUseError) Error() string {
+	return fmt.Sprintf("RWO claim %s is currently mounted by pod %s", e.claim, e.pod)
+}
+
+func (s *Server) checkRWOConflict(ctx context.Context, rt *route.Route) error {
+	if !rt.HasRWO() || s.APIReader == nil {
+		return nil
+	}
+	rwoClaims := map[string]bool{}
+	for _, m := range rt.Mounts {
+		if m.RWO {
+			rwoClaims[m.ClaimName] = true
+		}
+	}
+	ownPod := backend.PodKey(rt.Key).Name
+	pods := &corev1.PodList{}
+	if err := s.APIReader.List(ctx, pods, client.InNamespace(rt.Namespace)); err != nil {
+		return nil
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Name == ownPod || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		for _, v := range p.Spec.Volumes {
+			if v.PersistentVolumeClaim != nil && rwoClaims[v.PersistentVolumeClaim.ClaimName] {
+				return &volumeInUseError{claim: v.PersistentVolumeClaim.ClaimName, pod: p.Name}
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) serveIsolated(w http.ResponseWriter, r *http.Request, cfg *config.Config, rt *route.Route, access, prefix string, pass http.Header) {
 	act := s.beginActivity(rt.Key)
 	defer s.endActivity(act)
 
 	pod, addr, err := s.readyPod(r.Context(), cfg, rt)
 	if err != nil {
+		if viu, ok := errors.AsType[*volumeInUseError](err); ok {
+			fileserve.WriteError(w, http.StatusConflict, fileserve.CodeVolumeInUse, viu.Error())
+			return
+		}
 		status := http.StatusServiceUnavailable
+		code := fileserve.CodeBackendStarting
 		if errors.Is(err, context.DeadlineExceeded) {
 			status = http.StatusGatewayTimeout
+			code = fileserve.CodeWakeTimeout
 		}
 		if r.Context().Err() == nil {
 			s.Log.Info("Backend not available", "fileserver", rt.String(), "error", err.Error())
 		}
 		w.Header().Set("Retry-After", "5")
-		http.Error(w, "file server is starting, retry shortly", status)
+		fileserve.WriteError(w, status, code, "file server is starting, retry shortly")
 		return
 	}
 	t := &target{
@@ -769,6 +895,9 @@ func (s *Server) readyPod(ctx context.Context, cfg *config.Config, rt *route.Rou
 				latest := s.Index.Get(rt.Key)
 				if latest == nil || !latest.Serving() || latest.Mode != v1.ExecutionModeIsolatedPod || len(latest.Mounts) == 0 {
 					return nil, errors.New("file server no longer served")
+				}
+				if err := s.checkRWOConflict(ctx, latest); err != nil {
+					return nil, err
 				}
 				return s.Backends.Ensure(context.WithoutCancel(ctx), cfg, latest)
 			})

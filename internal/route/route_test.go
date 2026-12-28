@@ -885,6 +885,42 @@ func TestCompileVirtualSharedPoolEdgeCases(t *testing.T) {
 	if r.Mounts[0].Dir != poolMount+"/pvc-1234" {
 		t.Errorf("dir = %q", r.Mounts[0].Dir)
 	}
+
+	// CephFS-style stripPathPrefix matches /volumes/csi/<subvol> and rejects paths outside prefix.
+	cephCfg := mustConfigRaw(t, `
+gateway:
+  domain: files.example.com
+dataPlane:
+  sharedPools:
+  - name: cephfs
+    csiDriver: cephfs.csi.ceph.com
+    volumeAttributes:
+      fsName: cephfs
+    pathAttribute: subvolumePath
+    stripPathPrefix: /volumes/csi
+    mountPath: /pools/cephfs
+`)
+	cephPV := pv("p-ceph", testNS, "vol", "cephfs.csi.ceph.com", map[string]string{
+		"fsName": "cephfs", "subvolumePath": "/volumes/csi/csi-vol-1/uuid",
+	})
+	if r := CompileVirtual(cephCfg, pvc("vol"), cephPV); r.Mounts[0].Dir != "/pools/cephfs/csi-vol-1/uuid" || r.Mode != v1.ExecutionModeShared {
+		t.Errorf("cephfs stripPathPrefix: mode=%s dir=%q", r.Mode, r.Mounts[0].Dir)
+	}
+	outsidePV := pv("p-out", testNS, "vol", "cephfs.csi.ceph.com", map[string]string{
+		"fsName": "cephfs", "subvolumePath": "/etc/passwd",
+	})
+	if r := CompileVirtual(cephCfg, pvc("vol"), outsidePV); r.Mounts[0].Dir != "" {
+		t.Errorf("cephfs outside prefix matched: dir=%q", r.Mounts[0].Dir)
+	}
+
+	// RWO claims are skipped by virtual compilation unless opted in via allow-rwo=true.
+	if r := CompileVirtual(cfg, pvc("rwo-no", rwo()), nil); r != nil {
+		t.Errorf("unannotated RWO should not compile virtually, got %+v", r)
+	}
+	rwoYes := CompileVirtual(cfg, pvc("rwo-yes", rwo(), withAnnotations(v1.AnnotationAllowRWO, "true")), nil)
+	if rwoYes == nil || !rwoYes.HasRWO() {
+		t.Fatalf("opted-in RWO should compile virtually with HasRWO=true, got %+v", rwoYes)
+	}
 }
 
 func TestCleanSubPath(t *testing.T) {

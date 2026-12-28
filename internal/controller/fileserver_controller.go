@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
@@ -146,6 +147,11 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if !fs.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
+	ns := &corev1.Namespace{}
+	if err := r.Get(ctx, types.NamespacedName{Name: fs.Namespace}, ns); err == nil &&
+		(!ns.DeletionTimestamp.IsZero() || ns.Status.Phase == corev1.NamespaceTerminating) {
+		return ctrl.Result{}, nil
+	}
 	cfg, err := r.Config.Get(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -165,6 +171,9 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	secret := ""
 	if rt.Failure == nil && rt.AuthMode == v1.AuthModeBasic {
 		if secret, err = r.reconcileCredentials(ctx, fs, rt); err != nil {
+			if isNamespaceTerminating(err) {
+				return ctrl.Result{}, nil
+			}
 			if f, ok := err.(*failure); ok {
 				rt.Failure = &route.Failure{Reason: f.reason, Message: f.msg}
 			} else {
@@ -185,6 +194,9 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	result, err := r.wakeBackend(ctx, cfg, fs, rt, pod, &hasPod, now)
 	if err != nil {
+		if isNamespaceTerminating(err) {
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -240,6 +252,20 @@ func wantsBackend(rt *route.Route, now time.Time) bool {
 type failure struct{ reason, msg string }
 
 func (f *failure) Error() string { return f.msg }
+
+func isNamespaceTerminating(err error) bool {
+	if !apierrors.IsForbidden(err) {
+		return false
+	}
+	if se, ok := errors.AsType[*apierrors.StatusError](err); ok && se.ErrStatus.Details != nil {
+		for _, c := range se.ErrStatus.Details.Causes {
+			if c.Type == corev1.NamespaceTerminatingCause {
+				return true
+			}
+		}
+	}
+	return strings.Contains(err.Error(), "because it is being terminated")
+}
 
 // hostnameWinner returns the earlier file server owning fs's custom hostname, or "".
 func (r *FileServerReconciler) hostnameWinner(ctx context.Context, fs *v1.FileServer) (string, error) {

@@ -390,6 +390,35 @@ var _ = Describe("Virtual per-claim file servers", func() {
 		Expect(getFS(ns, "guard").Status.LastActiveTime.Time.Unix()).To(Equal(t2.Unix()))
 	})
 
+	It("ignores terminating namespaces without recreating deleted credentials Secrets", func() {
+		ns := newNamespace(nil)
+		newPVC(ns, "data", nil)
+		fs := &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "dying-fs", Namespace: ns}}
+		Expect(k8sClient.Create(ctx, fs)).To(Succeed())
+		Eventually(func() v1.FileServerPhase { return getFS(ns, "dying-fs").Status.Phase }).Should(Equal(v1.FileServerIdle))
+
+		// Deleting the namespace sets its DeletionTimestamp/Terminating phase (envtest
+		// has no namespace controller, so objects stay until manually deleted).
+		Expect(k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})).To(Succeed())
+		Eventually(func() corev1.NamespacePhase {
+			cur := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: ns}, cur)).To(Succeed())
+			return cur.Status.Phase
+		}).Should(Equal(corev1.NamespaceTerminating))
+
+		// Compiler must drop all routes for the terminating namespace.
+		rts, err := router.CompileNamespace(ctx, mustConfig(), k8sClient, ns)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rts).To(BeEmpty())
+
+		// Deleting the credentials Secret must not cause reconciler errors or recreate it.
+		Expect(k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "fileserver-credentials-dying-fs", Namespace: ns}})).To(Succeed())
+		Consistently(func() bool {
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "fileserver-credentials-dying-fs"}, &corev1.Secret{})
+			return apierrors.IsNotFound(err)
+		}, 2*time.Second).Should(BeTrue())
+	})
+
 	It("does not serve claims of unlabelled namespaces", func() {
 		ns := newNamespace(nil)
 		pvc := newPVC(ns, "data", nil)

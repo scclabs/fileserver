@@ -90,7 +90,8 @@ func Resolve(ctx context.Context, c client.Reader, cfg *config.Config, k route.K
 	if err := c.Get(ctx, types.NamespacedName{Name: k.Namespace}, ns); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	if ns.Labels[v1.LabelAutoFileServer] != labelTrue || !ns.DeletionTimestamp.IsZero() || len(k.Name) <= len(v1.AutoFileServerPrefix) {
+	if ns.Labels[v1.LabelAutoFileServer] != labelTrue || !ns.DeletionTimestamp.IsZero() ||
+		ns.Status.Phase == corev1.NamespaceTerminating || len(k.Name) <= len(v1.AutoFileServerPrefix) {
 		return nil, nil
 	}
 	claim := k.Name[len(v1.AutoFileServerPrefix):]
@@ -338,6 +339,9 @@ func (r *VirtualWakeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if _, err := r.Backends.Ensure(ctx, cfg, rt); err != nil {
 		if backend.IsReplacing(err) {
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		if isNamespaceTerminating(err) {
+			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}

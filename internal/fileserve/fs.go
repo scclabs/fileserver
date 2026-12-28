@@ -309,16 +309,36 @@ var (
 
 type writerOnly struct{ io.Writer }
 
+// freshStat returns up-to-date metadata for rel. Opening before fstat triggers
+// NFS close-to-open attribute revalidation across multi-replica router Pods; if
+// Open fails with ErrPermission on an unreadable entry, it falls back to Stat.
+func (m *mount) freshStat(rel string) (fs.FileInfo, error) {
+	f, err := m.root.Open(rel)
+	if err == nil {
+		fi, serr := f.Stat()
+		_ = f.Close()
+		if serr == nil {
+			return fi, nil
+		}
+		return nil, mapErr(serr)
+	}
+	if errors.Is(mapErr(err), fs.ErrPermission) {
+		fi, serr := m.root.Stat(rel)
+		return fi, mapErr(serr)
+	}
+	return nil, mapErr(err)
+}
+
 // checkPreconditions enforces HTTP If-Match and If-None-Match against the
 // current state of rel.
 func (m *mount) checkPreconditions(rel, ifMatch, ifNoneMatch string) error {
 	if ifMatch == "" && ifNoneMatch == "" {
 		return nil
 	}
-	fi, err := m.root.Stat(rel)
+	fi, err := m.freshStat(rel)
 	exists := err == nil
-	if err != nil && !errors.Is(mapErr(err), fs.ErrNotExist) {
-		return mapErr(err)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	var currentETag string
 	if exists {

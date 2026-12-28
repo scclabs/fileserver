@@ -96,7 +96,12 @@ func (m *mount) readUploadMeta(id string) (*uploadMeta, error) {
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	defer func() { _ = f.Close() }()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 	var meta uploadMeta
 	if err := json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&meta); err != nil {
 		return nil, err
@@ -331,7 +336,12 @@ func (h *Handler) serveUploadPart(w http.ResponseWriter, r *http.Request, m *mou
 		httpError(w, err)
 		return
 	}
-	defer func() { _ = f.Close() }()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 
 	fi, err := f.Stat()
 	if err != nil {
@@ -376,6 +386,14 @@ func (h *Handler) serveUploadPart(w http.ResponseWriter, r *http.Request, m *mou
 		WriteError(w, http.StatusUnprocessableEntity, CodeChecksumMismatch, "chunk sha256 mismatch")
 		return
 	}
+	// Close before writing the HTTP response so network filesystems (e.g. NFSv3
+	// close-to-open) flush all chunk bytes and surface writeback errors before
+	// another replica handles the next chunk or upload-complete.
+	closed = true
+	if err := f.Close(); err != nil {
+		httpError(w, err)
+		return
+	}
 
 	resp := UploadSessionResponse{
 		ID:        id,
@@ -396,7 +414,7 @@ func (h *Handler) serveUploadStatus(w http.ResponseWriter, r *http.Request, m *m
 		return
 	}
 	dataPath := path.Join(uploadSessionDir(id), uploadDataFilename)
-	fi, err := m.root.Stat(dataPath)
+	fi, err := m.freshStat(dataPath)
 	if err != nil {
 		httpError(w, err)
 		return
@@ -429,7 +447,7 @@ func (h *Handler) serveUploadComplete(w http.ResponseWriter, r *http.Request, m 
 
 	sessDir := uploadSessionDir(id)
 	dataPath := path.Join(sessDir, uploadDataFilename)
-	fi, err := m.root.Stat(dataPath)
+	fi, err := m.freshStat(dataPath)
 	if err != nil {
 		httpError(w, err)
 		return

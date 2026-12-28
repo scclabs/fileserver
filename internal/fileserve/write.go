@@ -634,7 +634,7 @@ func (h *Handler) serveAppend(w http.ResponseWriter, r *http.Request, m *mount, 
 	}
 
 	var origSize int64
-	fi, err := m.root.Stat(rel)
+	fi, err := m.freshStat(rel)
 	if err == nil {
 		if !fi.Mode().IsRegular() {
 			WriteError(w, http.StatusConflict, CodeAlreadyExists, "target is not a regular file")
@@ -645,7 +645,7 @@ func (h *Handler) serveAppend(w http.ResponseWriter, r *http.Request, m *mount, 
 			writeOffsetError(w, origSize, "expected offset does not match current file size")
 			return
 		}
-	} else if errors.Is(mapErr(err), fs.ErrNotExist) {
+	} else if errors.Is(err, fs.ErrNotExist) {
 		if hasExpectedOffset && expectedOffset != 0 {
 			writeOffsetError(w, 0, "expected offset does not match current file size")
 			return

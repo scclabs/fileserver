@@ -48,7 +48,7 @@ type StatResponse struct {
 
 func (h *Handler) serveStat(w http.ResponseWriter, r *http.Request, m *mount, sub string) {
 	rel := relPath(sub)
-	fi, err := m.root.Stat(rel)
+	fi, err := m.freshStat(rel)
 	if err != nil {
 		httpError(w, err)
 		return

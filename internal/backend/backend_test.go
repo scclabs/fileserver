@@ -565,6 +565,32 @@ networkPolicy:
 			}
 		})
 	}
+
+	t.Run("rollback_succeeds_when_caller_ctx_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		c3 := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(cctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					cancel()
+					return context.Canceled
+				}
+				return c.Create(cctx, obj, opts...)
+			},
+			Delete: func(cctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if err := cctx.Err(); err != nil {
+					return err
+				}
+				return c.Delete(cctx, obj, opts...)
+			},
+		}).Build()
+		m3 := &Manager{Client: c3, Reader: c3, Seed: seed}
+		if _, err := m3.Ensure(ctx, cfg, rt); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if err := c3.Get(context.Background(), PodKey(rt.Key), &corev1.Pod{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected pod rollback with uncanceled context, got err=%v", err)
+		}
+	})
 }
 
 func TestManagerEnsureReplacesTerminatedPod(t *testing.T) {

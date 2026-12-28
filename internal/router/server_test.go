@@ -468,7 +468,10 @@ func TestServerIsolatedProxy(t *testing.T) {
 	if a := be.last(t).Header.Get(backend.HeaderAccess); a != "ro" {
 		t.Errorf("ro access header = %q", a)
 	}
-	if v, ok := h.s.activity.Load(rt.Key); !ok || v.(*activity).inflight.Load() != 0 || v.(*activity).last.Load() == 0 {
+	h.s.actMu.Lock()
+	act, ok := h.s.activity[rt.Key]
+	h.s.actMu.Unlock()
+	if !ok || act.inflight.Load() != 0 || act.last.Load() == 0 {
 		t.Error("activity not recorded")
 	}
 }
@@ -755,6 +758,18 @@ func TestCompilerPredicates(t *testing.T) {
 	if !pvcChanged(pvcOld, pvcSub) {
 		t.Error("subpath annotation change must trigger update")
 	}
+
+	nsOld := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "t", Labels: map[string]string{v1.LabelAutoFileServer: "true"}}}
+	nsSame := nsOld.DeepCopy()
+	if namespaceChanged(nsOld, nsSame) {
+		t.Error("identical namespace should not trigger update")
+	}
+	nsTerm := nsOld.DeepCopy()
+	now := metav1.Now()
+	nsTerm.DeletionTimestamp = &now
+	if !namespaceChanged(nsOld, nsTerm) {
+		t.Error("terminating namespace must trigger route recompilation")
+	}
 }
 
 func TestSharedHandlerOpenError(t *testing.T) {
@@ -794,6 +809,117 @@ func TestNormalizeHost(t *testing.T) {
 		if got := normalizeHost(in); got != want {
 			t.Errorf("normalizeHost(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestReadyPodFailsFastOnRouteChange(t *testing.T) {
+	h := newHarness(t, subdomainCfg)
+	h.s.WakeTimeout = 5 * time.Second
+	rt := isolatedRoute("iso", "iso."+testDomain, "")
+	rt.BackendHash = rt.Backend(h.cfg).Hash()
+	h.s.Index.Replace(teamNS, []*route.Route{rt})
+
+	// Switch the route to Shared shortly after the wakeup begins; readyPod must
+	// return 503 promptly instead of spinning for the full 5s WakeTimeout.
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		shared := h.sharedRoute("iso")
+		shared.Digest = "d-iso-shared"
+		h.s.Index.Replace(teamNS, []*route.Route{shared})
+	}()
+	start := time.Now()
+	w := h.do(http.MethodGet, rt.Host, "/", "", auth(rwUser, rwPass))
+	elapsed := time.Since(start)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d, want 503 on route change", w.Code)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("readyPod waited %v instead of failing fast on route change", elapsed)
+	}
+}
+
+func TestActivityFlushRaceSafe(t *testing.T) {
+	podName := config.WorkloadName("iso")
+	h := newHarness(t, subdomainCfg, readyPod(podName, "iso", "hash-1", "n"))
+	h.s.FlushInterval = 5 * time.Millisecond
+	key := route.Key{Namespace: teamNS, Name: "iso"}
+
+	// Seed a stale flushed activity, then race beginActivity against flushOnce.
+	act := h.s.beginActivity(key)
+	h.s.endActivity(act)
+	stale := time.Now().Add(-time.Hour).UnixNano()
+	act.last.Store(stale)
+	act.flushed.Store(stale)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				h.s.flushOnce(context.Background())
+			}
+		}
+	})
+	for range 50 {
+		a := h.s.beginActivity(key)
+		// While inflight > 0, the activity must remain tracked in s.activity.
+		h.s.actMu.Lock()
+		cur := h.s.activity[key]
+		h.s.actMu.Unlock()
+		if cur != a {
+			t.Errorf("in-flight activity evicted from map")
+		}
+		h.s.endActivity(a)
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestAcquireSharedHandlerUnderLRUChurn(t *testing.T) {
+	h := newHarness(t, subdomainCfg)
+	h.s.shared = newSharedCache(1)
+	routes := []*route.Route{h.sharedRoute("a"), h.sharedRoute("b"), h.sharedRoute("c"), h.sharedRoute("d")}
+	h.s.Index.Replace(teamNS, routes)
+
+	var wg sync.WaitGroup
+	for _, rt := range routes {
+		wg.Go(func() {
+			for range 25 {
+				e, err := h.s.acquireSharedHandler(rt)
+				if err != nil {
+					t.Errorf("acquireSharedHandler(%s) failed under LRU churn: %v", rt.Name, err)
+					return
+				}
+				e.release()
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestServerRunClosesSharedHandlersOnShutdown(t *testing.T) {
+	h := newHarness(t, subdomainCfg)
+	rt := h.sharedRoute("docs")
+	h.s.Index.Replace(teamNS, []*route.Route{rt})
+	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	if !h.s.shared.has(rt.Key) {
+		t.Fatal("expected cached shared handler")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- h.s.Run(ctx, "127.0.0.1:0") }()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if h.s.shared.has(rt.Key) {
+		t.Error("shared handler not closed on Run shutdown")
 	}
 }
 

@@ -269,3 +269,66 @@ func TestCLIVirtualFileServers(t *testing.T) {
 		t.Fatalf("expected waitPod timeout error, code=%d stderr=%q", code, errBuf.String())
 	}
 }
+
+func TestCLIExternalVirtualAndFailFast(t *testing.T) {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{v1.LabelAutoFileServer: "true"}}}
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "team-a", UID: "pvc-uid"},
+		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}},
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "fileserver-config", Namespace: "fileserver-system"},
+		Data: map[string]string{"config.yaml": `
+gateway:
+  domain: example.com
+fileServer:
+  defaultAuthMode: External
+`},
+	}
+	emptyFS := &v1.FileServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "empty", Namespace: "team-a"},
+		Status: v1.FileServerStatus{
+			Phase:          v1.FileServerIdle,
+			LastActiveTime: &metav1.Time{Time: time.Date(2026, 12, 7, 12, 1, 0, 0, time.UTC)},
+			Conditions:     []metav1.Condition{{Type: v1.ConditionReady, Status: metav1.ConditionFalse, Reason: "NoVolumes"}},
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(ns, pvc, cm, emptyFS).WithStatusSubresource(emptyFS).Build()
+
+	// creds on an External virtual instance explains External authMode instead of Secret NotFound.
+	a, _, errBuf := testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"creds", "pvc-data"}); code == 0 || !strings.Contains(errBuf.String(), "External authMode") {
+		t.Fatalf("expected External authMode error, code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// wake --wait on a virtual instance with ExternalAuthUnconfigured fails fast instead of waiting.
+	a, _, errBuf = testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"wake", "pvc-data", "--wait", "--timeout", "10s"}); code == 0 || !strings.Contains(errBuf.String(), "failed") {
+		t.Fatalf("expected fast failure for unconfigured external virtual instance, code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// wake --wait on an explicit FileServer with NoVolumes fails fast instead of waiting.
+	a, _, errBuf = testCLIApp(cl)
+	if code := a.run(context.Background(), []string{"wake", "empty", "--wait", "--timeout", "10s"}); code == 0 || !strings.Contains(errBuf.String(), "no servable volumes") {
+		t.Fatalf("expected fast NoVolumes failure, code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// Terminating namespace is excluded from list and resolve.
+	termNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "dying", Labels: map[string]string{v1.LabelAutoFileServer: "true"},
+			DeletionTimestamp: &metav1.Time{Time: time.Now()},
+			Finalizers:        []string{"kubernetes"},
+		},
+	}
+	termPVC := pvc.DeepCopy()
+	termPVC.Namespace = "dying"
+	cl2 := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(termNS, termPVC, cm).Build()
+	a, out, errBuf := testCLIApp(cl2)
+	if code := a.run(context.Background(), []string{"-n", "dying", "list"}); code != 0 {
+		t.Fatalf("list code=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "pvc-data") {
+		t.Fatalf("terminating namespace virtual route listed:\n%s", out.String())
+	}
+}

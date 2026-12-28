@@ -206,6 +206,11 @@ func pvChanged(oldObj, newObj client.Object) bool {
 	return false
 }
 
+func namespaceChanged(oldObj, newObj client.Object) bool {
+	return oldObj.GetLabels()[v1.LabelAutoFileServer] != newObj.GetLabels()[v1.LabelAutoFileServer] ||
+		oldObj.GetDeletionTimestamp().IsZero() != newObj.GetDeletionTimestamp().IsZero()
+}
+
 func enqueuePVNamespace(q workqueue.TypedRateLimitingInterface[reconcile.Request], obj client.Object) {
 	pv, ok := obj.(*corev1.PersistentVolume)
 	if !ok || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace == "" {
@@ -245,7 +250,9 @@ func (c *Compiler) SetupWithManager(mgr ctrl.Manager) error {
 		})).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(
 			func(_ context.Context, o client.Object) []reconcile.Request { return nsRequest(o.GetName()) }),
-			builder.WithPredicates(predicate.LabelChangedPredicate{})).
+			builder.WithPredicates(predicate.Funcs{
+				UpdateFunc: func(e event.UpdateEvent) bool { return namespaceChanged(e.ObjectOld, e.ObjectNew) },
+			})).
 		Watches(&corev1.PersistentVolume{}, pvHandler, builder.WithPredicates(predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool { return pvChanged(e.ObjectOld, e.ObjectNew) },
 		})).

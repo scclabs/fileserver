@@ -314,6 +314,82 @@ var _ = Describe("Virtual per-claim file servers", func() {
 		}, 15*time.Second).Should(Succeed())
 	})
 
+	It("adopts a virtual instance's PVC-owned credentials Secret when an explicit FileServer takes over", func() {
+		ns := newNamespace(map[string]string{v1.LabelAutoFileServer: "true"})
+		pvc := newPVC(ns, "shared", nil)
+
+		// Simulate kubectl-ffs lazily creating the PVC-owned credentials Secret.
+		owner := &metav1.OwnerReference{APIVersion: "v1", Kind: "PersistentVolumeClaim", Name: pvc.Name, UID: pvc.UID}
+		created, err := CreateCredentials(ctx, k8sClient, k8sClient, ns, "fileserver-credentials-pvc-shared", owner)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(created).To(BeTrue())
+
+		// Creating an explicit FileServer/pvc-shared must reuse the Secret instead of failing.
+		Expect(k8sClient.Create(ctx, &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-shared", Namespace: ns}})).To(Succeed())
+		Eventually(func(g Gomega) {
+			fs := getFS(ns, "pvc-shared")
+			g.Expect(fs.Status.Phase).To(Equal(v1.FileServerIdle))
+			g.Expect(fs.Status.Secret).To(Equal("fileserver-credentials-pvc-shared"))
+		}).Should(Succeed())
+
+		// A Secret owned by an unrelated object must still be rejected.
+		otherPVC := newPVC(ns, "other", nil)
+		foreignOwner := &metav1.OwnerReference{APIVersion: "v1", Kind: "PersistentVolumeClaim", Name: otherPVC.Name, UID: otherPVC.UID}
+		_, err = CreateCredentials(ctx, k8sClient, k8sClient, ns, "fileserver-credentials-pvc-mismatch", foreignOwner)
+		Expect(err).NotTo(HaveOccurred())
+		newPVC(ns, "mismatch", nil)
+		Expect(k8sClient.Create(ctx, &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "pvc-mismatch", Namespace: ns}})).To(Succeed())
+		Eventually(func(g Gomega) {
+			fs := getFS(ns, "pvc-mismatch")
+			g.Expect(fs.Status.Phase).To(Equal(v1.FileServerFailed))
+			c := meta.FindStatusCondition(fs.Status.Conditions, v1.ConditionReady)
+			g.Expect(c).NotTo(BeNil())
+			g.Expect(c.Reason).To(Equal(reasonInvalidCredentials))
+		}).Should(Succeed())
+	})
+
+	It("reclaims alwaysOn backend pod when credentials become invalid and never moves lastActiveTime backwards", func() {
+		ns := newNamespace(nil)
+		newPVC(ns, "data", nil)
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "user-creds", Namespace: ns, Labels: map[string]string{v1.LabelAllowCredentials: "true"}},
+			Type:       corev1.SecretTypeBasicAuth,
+			StringData: map[string]string{"username": "u", "password": "p"},
+		}
+		Expect(k8sClient.Create(ctx, sec)).To(Succeed())
+		t1 := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+		t2 := time.Now().UTC().Add(2 * time.Minute).Truncate(time.Second)
+		fs := &v1.FileServer{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "guard", Namespace: ns,
+				Annotations: map[string]string{v1.AnnotationLastActive: t1.Format(time.RFC3339)},
+			},
+			Spec: v1.FileServerSpec{
+				AlwaysOn:             true,
+				CredentialsSecretRef: &corev1.LocalObjectReference{Name: "user-creds"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, fs)).To(Succeed())
+		var pod *corev1.Pod
+		Eventually(func() error { var err error; pod, err = backendPod(ns, "guard"); return err }).Should(Succeed())
+		markReady(pod)
+		// Record newer Pod activity (t2 > t1).
+		patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:%q}}}`, v1.AnnotationLastActive, t2.Format(time.RFC3339))
+		Expect(k8sClient.Patch(ctx, pod, client.RawPatch(types.MergePatchType, patch))).To(Succeed())
+		Eventually(func(g Gomega) {
+			cur := getFS(ns, "guard")
+			g.Expect(cur.Status.LastActiveTime).NotTo(BeNil())
+			g.Expect(cur.Status.LastActiveTime.Time.Unix()).To(Equal(t2.Unix()))
+		}).Should(Succeed())
+
+		// Deleting the referenced credentials Secret makes FileServer Failed; BackendReconciler
+		// must delete the alwaysOn Pod, and lastActiveTime must not regress from t2 back to t1.
+		Expect(k8sClient.Delete(ctx, sec)).To(Succeed())
+		Eventually(func() v1.FileServerPhase { return getFS(ns, "guard").Status.Phase }).Should(Equal(v1.FileServerFailed))
+		Eventually(func() bool { _, err := backendPod(ns, "guard"); return apierrors.IsNotFound(err) }, 15*time.Second).Should(BeTrue())
+		Expect(getFS(ns, "guard").Status.LastActiveTime.Time.Unix()).To(Equal(t2.Unix()))
+	})
+
 	It("does not serve claims of unlabelled namespaces", func() {
 		ns := newNamespace(nil)
 		pvc := newPVC(ns, "data", nil)

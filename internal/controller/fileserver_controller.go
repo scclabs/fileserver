@@ -104,6 +104,7 @@ func (s Shard) predicate() predicate.Predicate {
 const (
 	labelTrue                = "true"
 	reasonInvalidCredentials = "InvalidCredentialsSecret"
+	reasonHostnameConflict   = "HostnameConflict"
 )
 
 // FileServerReconciler maintains FileServer status, the managed credentials
@@ -157,7 +158,7 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if winner, err := r.hostnameWinner(ctx, fs); err != nil {
 			return ctrl.Result{}, err
 		} else if winner != "" {
-			rt.Failure = &route.Failure{Reason: "HostnameConflict",
+			rt.Failure = &route.Failure{Reason: reasonHostnameConflict,
 				Message: fmt.Sprintf("hostname %s is already served by %s", fs.Spec.Hostname, winner)}
 		}
 	}
@@ -211,7 +212,9 @@ func (r *FileServerReconciler) wakeBackend(ctx context.Context, cfg *config.Conf
 	if !wantsBackend(rt, now) {
 		return ctrl.Result{}, nil
 	}
-	if *hasPod && pod.Annotations[backend.AnnotationConfigHash] == rt.BackendHash {
+	if *hasPod && pod.DeletionTimestamp.IsZero() &&
+		pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded &&
+		pod.Annotations[backend.AnnotationConfigHash] == rt.BackendHash {
 		return ctrl.Result{}, nil
 	}
 	created, err := r.Backends.Ensure(ctx, cfg, rt)
@@ -263,7 +266,8 @@ func (r *FileServerReconciler) reconcileCredentials(ctx context.Context, fs *v1.
 	s := &corev1.Secret{}
 	err := r.Get(ctx, key, s)
 	if err == nil {
-		if !rt.ManagedCredentials || metav1.IsControlledBy(s, fs) || len(s.OwnerReferences) == 0 {
+		if !rt.ManagedCredentials || metav1.IsControlledBy(s, fs) || len(s.OwnerReferences) == 0 ||
+			isVirtualCredentialsSecret(ctx, r.Client, fs.Namespace, fs.Name, s) {
 			if _, perr := router.ParseCredentials(s); perr != nil {
 				return "", &failure{reasonInvalidCredentials, perr.Error()}
 			}
@@ -290,6 +294,33 @@ func (r *FileServerReconciler) reconcileCredentials(ctx context.Context, fs *v1.
 		r.event(fs, corev1.EventTypeNormal, "SecretCreated", "Created credentials Secret %s", key.Name)
 	}
 	return key.Name, nil
+}
+
+// isVirtualCredentialsSecret reports whether s is the managed Basic credentials
+// Secret lazily created for the virtual file server pvc-<claim> that fsName
+// takes over.
+func isVirtualCredentialsSecret(ctx context.Context, rd client.Reader, ns, fsName string, s *corev1.Secret) bool {
+	claim, ok := strings.CutPrefix(fsName, v1.AutoFileServerPrefix)
+	if !ok || claim == "" {
+		return false
+	}
+	if s.Labels[backend.LabelManagedBy] != backend.ManagedBy ||
+		s.Labels[v1.LabelAllowCredentials] != labelTrue ||
+		metav1.GetControllerOf(s) != nil ||
+		len(s.OwnerReferences) != 1 {
+		return false
+	}
+	ref := s.OwnerReferences[0]
+	if ref.Kind != "PersistentVolumeClaim" || ref.Name != claim {
+		return false
+	}
+	if rd != nil {
+		pvc := &corev1.PersistentVolumeClaim{}
+		if err := rd.Get(ctx, types.NamespacedName{Namespace: ns, Name: claim}, pvc); err == nil && pvc.UID != "" {
+			return ref.UID == pvc.UID
+		}
+	}
+	return true
 }
 
 func ownerOf(fs *v1.FileServer) *metav1.OwnerReference {
@@ -351,9 +382,15 @@ func CreateCredentials(ctx context.Context, c client.Client, apiReader client.Re
 				break
 			}
 		}
+		if !owned && owner.Kind == "FileServer" && isVirtualCredentialsSecret(ctx, rd, ns, owner.Name, cur) {
+			owned = true
+		}
 		if !owned {
 			return false, &failure{reasonInvalidCredentials, fmt.Sprintf("secret %s is owned by another object", name)}
 		}
+	}
+	if _, perr := router.ParseCredentials(cur); perr != nil {
+		return false, &failure{reasonInvalidCredentials, perr.Error()}
 	}
 	return false, nil
 }
@@ -373,10 +410,12 @@ func (r *FileServerReconciler) computeStatus(fs *v1.FileServer, rt *route.Route,
 		st.URL = rt.URL
 	}
 
-	last := rt.Heartbeat
+	last := rt.Heartbeat.Truncate(time.Second)
+	fromHeartbeat := !last.IsZero()
 	if hasPod {
-		if t := route.ParseTime(pod.Annotations[v1.AnnotationLastActive]); t.After(last) {
+		if t := route.ParseTime(pod.Annotations[v1.AnnotationLastActive]).Truncate(time.Second); t.After(last) {
 			last = t
+			fromHeartbeat = false
 		}
 	}
 	if !last.IsZero() {
@@ -385,8 +424,9 @@ func (r *FileServerReconciler) computeStatus(fs *v1.FileServer, rt *route.Route,
 			prev = st.LastActiveTime.Time
 		}
 		// Heartbeats are exact; Pod activity only moves status once a minute.
-		if last.Equal(rt.Heartbeat) && !last.Equal(prev) || last.Sub(prev) >= lastActiveGranularity {
-			st.LastActiveTime = &metav1.Time{Time: last.Truncate(time.Second)}
+		// Never move LastActiveTime backwards when a Pod is deleted.
+		if (fromHeartbeat && last.After(prev)) || last.Sub(prev) >= lastActiveGranularity {
+			st.LastActiveTime = &metav1.Time{Time: last}
 		}
 	}
 

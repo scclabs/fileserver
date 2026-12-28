@@ -22,7 +22,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,7 +69,18 @@ func Resolve(ctx context.Context, c client.Reader, cfg *config.Config, k route.K
 		if virtual || !fs.DeletionTimestamp.IsZero() {
 			return nil, nil // an explicit FileServer replaced the virtual one
 		}
-		return route.Compile(ctx, cfg, c, fs)
+		rt, err := route.Compile(ctx, cfg, c, fs)
+		if err != nil {
+			return nil, err
+		}
+		if rt.Failure == nil && fs.Status.ObservedGeneration == fs.Generation && fs.Status.Phase == v1.FileServerFailed {
+			if cond := meta.FindStatusCondition(fs.Status.Conditions, v1.ConditionReady); cond != nil &&
+				cond.ObservedGeneration == fs.Generation &&
+				(cond.Reason == reasonInvalidCredentials || cond.Reason == reasonHostnameConflict) {
+				rt.Failure = &route.Failure{Reason: cond.Reason, Message: cond.Message}
+			}
+		}
+		return rt, nil
 	case !apierrors.IsNotFound(err):
 		return nil, err
 	case !virtual:
@@ -216,26 +229,74 @@ func (r *BackendReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("backend").
-		For(&corev1.Pod{}, builder.WithPredicates(shard, predicate.Funcs{
-			UpdateFunc: func(e event.UpdateEvent) bool {
-				oldPod, ok1 := e.ObjectOld.(*corev1.Pod)
-				newPod, ok2 := e.ObjectNew.(*corev1.Pod)
-				if !ok1 || !ok2 {
-					return true
-				}
-				return oldPod.DeletionTimestamp.IsZero() != newPod.DeletionTimestamp.IsZero() ||
-					oldPod.Annotations[backend.AnnotationConfigHash] != newPod.Annotations[backend.AnnotationConfigHash] ||
-					(oldPod.Status.Phase != newPod.Status.Phase &&
-						(newPod.Status.Phase == corev1.PodFailed || newPod.Status.Phase == corev1.PodSucceeded))
-			},
-		})).
-		Watches(&v1.FileServer{}, byFS, builder.WithPredicates(shard, predicate.Or(
-			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
+		For(&corev1.Pod{}, builder.WithPredicates(shard, backendPodChanged())).
+		Watches(&v1.FileServer{}, byFS, builder.WithPredicates(shard, backendFSChanged())).
 		Watches(&corev1.PersistentVolumeClaim{}, byNS, builder.WithPredicates(shard, pvcSpecChanged())).
+		Watches(&corev1.PersistentVolume{}, r.backendPVHandler(podsInNS)).
 		Watches(&corev1.Namespace{}, byNS, builder.WithPredicates(nsAutoChanged)).
 		Watches(&corev1.ConfigMap{}, byConfig).
 		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Complete(r)
+}
+
+func backendPodChanged() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPod, ok1 := e.ObjectOld.(*corev1.Pod)
+			newPod, ok2 := e.ObjectNew.(*corev1.Pod)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return oldPod.DeletionTimestamp.IsZero() != newPod.DeletionTimestamp.IsZero() ||
+				oldPod.Annotations[backend.AnnotationConfigHash] != newPod.Annotations[backend.AnnotationConfigHash] ||
+				(oldPod.Status.Phase != newPod.Status.Phase &&
+					(newPod.Status.Phase == corev1.PodFailed || newPod.Status.Phase == corev1.PodSucceeded))
+		},
+	}
+}
+
+func backendFSChanged() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*v1.FileServer)
+			n, ok2 := e.ObjectNew.(*v1.FileServer)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return o.Generation != n.Generation ||
+				o.Annotations[v1.AnnotationLastActive] != n.Annotations[v1.AnnotationLastActive] ||
+				o.DeletionTimestamp.IsZero() != n.DeletionTimestamp.IsZero() ||
+				(n.Status.Phase == v1.FileServerFailed && o.Status.Phase != v1.FileServerFailed)
+		},
+	}
+}
+
+func (r *BackendReconciler) backendPVHandler(podsInNS func(context.Context, string) []reconcile.Request) handler.EventHandler {
+	enqueue := func(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], ref *corev1.ObjectReference) {
+		if ref == nil || ref.Namespace == "" || !r.Shard.Owns(ref.Namespace) {
+			return
+		}
+		for _, req := range podsInNS(ctx, ref.Namespace) {
+			q.Add(req)
+		}
+	}
+	return handler.TypedFuncs[client.Object, reconcile.Request]{
+		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(ctx, q, e.Object.(*corev1.PersistentVolume).Spec.ClaimRef)
+		},
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			o, ok1 := e.ObjectOld.(*corev1.PersistentVolume)
+			n, ok2 := e.ObjectNew.(*corev1.PersistentVolume)
+			if !ok1 || !ok2 || !pvChanged(o, n) {
+				return
+			}
+			enqueue(ctx, q, o.Spec.ClaimRef)
+			enqueue(ctx, q, n.Spec.ClaimRef)
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(ctx, q, e.Object.(*corev1.PersistentVolume).Spec.ClaimRef)
+		},
+	}
 }
 
 // VirtualWakeReconciler starts the backend Pod of a virtual per-claim file
@@ -267,7 +328,11 @@ func (r *VirtualWakeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 	pod := &corev1.Pod{}
-	if err := r.Get(ctx, backend.PodKey(k), pod); err == nil && pod.Annotations[backend.AnnotationConfigHash] == rt.BackendHash {
+	if err := r.Get(ctx, backend.PodKey(k), pod); err == nil &&
+		pod.DeletionTimestamp.IsZero() &&
+		pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded &&
+		pod.Annotations[backend.AnnotationConfigHash] == rt.BackendHash &&
+		pod.Annotations[backend.AnnotationOwner] == rt.Name {
 		return ctrl.Result{}, nil
 	}
 	if _, err := r.Backends.Ensure(ctx, cfg, rt); err != nil {

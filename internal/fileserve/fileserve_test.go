@@ -17,9 +17,13 @@ limitations under the License.
 package fileserve
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -31,8 +35,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"golang.org/x/net/webdav"
 )
 
 const secret = "TOPSECRET-must-never-leak"
@@ -107,13 +109,18 @@ func newHandler(t testing.TB, tr tree, caps Capabilities) *Handler {
 
 type req struct {
 	method, path, body string
+	bodyReader         io.Reader
 	access             Access
 	base               string
 	hdr                map[string]string
 }
 
 func do(h http.Handler, q req) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(q.method, "http://example.com/", strings.NewReader(q.body))
+	var body io.Reader = strings.NewReader(q.body)
+	if q.bodyReader != nil {
+		body = q.bodyReader
+	}
+	r := httptest.NewRequest(q.method, "http://example.com/", body)
 	r.URL.Path = q.path
 	r.URL.RawQuery = ""
 	if i := strings.IndexByte(q.path, '?'); i >= 0 {
@@ -129,6 +136,46 @@ func do(h http.Handler, q req) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r.WithContext(ctx))
 	return w
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func assertOutsideIntact(t testing.TB, tr tree) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(tr.outside, "secret.txt"))
+	if err != nil || string(b) != secret {
+		t.Fatalf("secret modified: %q %v", b, err)
+	}
+	ents, err := os.ReadDir(tr.outside)
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("outside dir modified: %v", ents)
+	}
+	if _, err := os.Stat(filepath.Join(tr.base, "pwn")); err == nil {
+		t.Fatal("file created outside mount")
+	}
+}
+
+func listJSON(t *testing.T, w *httptest.ResponseRecorder) []string {
+	t.Helper()
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	var l ListingResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &l); err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(l.Entries))
+	for _, e := range l.Entries {
+		n := e.Name
+		if e.IsDir {
+			n += "/"
+		}
+		names = append(names, n)
+	}
+	return names
 }
 
 func TestNewValidation(t *testing.T) {
@@ -203,24 +250,27 @@ func TestReadMethods(t *testing.T) {
 		hdr    map[string]string
 	}{
 		{"file", req{method: "GET", path: "/data/hello.txt"}, 200, "hello world", nil},
+		{"file download", req{method: "GET", path: "/data/hello.txt?download=1"}, 200, "hello world", map[string]string{"Content-Disposition": `attachment; filename=hello.txt`}},
 		{"head", req{method: "HEAD", path: "/data/hello.txt"}, 200, "", map[string]string{"Content-Length": "11"}},
 		{"nested", req{method: "GET", path: "/data/sub/nested.txt"}, 200, "nested", nil},
 		{"ro mount", req{method: "GET", path: "/ro/a.txt"}, 200, "read only", nil},
-		{"missing", req{method: "GET", path: "/data/nope"}, 404, "", nil},
-		{"unknown mount", req{method: "GET", path: "/nope/x"}, 404, "", nil},
-		{"hidden", req{method: "GET", path: "/data/private.key"}, 404, "", nil},
-		{"temp name", req{method: "GET", path: "/data/" + tmpPrefix + "x"}, 404, "", nil},
-		{"file as dir", req{method: "GET", path: "/data/hello.txt/x"}, 404, "", nil},
-		{"dotdot", req{method: "GET", path: "/data/../outside/secret.txt"}, 400, "", nil},
-		{"backslash", req{method: "GET", path: "/data/a\\b"}, 400, "", nil},
+		{"missing", req{method: "GET", path: "/data/nope"}, 404, CodeNotFound, nil},
+		{"unknown mount", req{method: "GET", path: "/nope/x"}, 404, CodeNotFound, nil},
+		{"hidden", req{method: "GET", path: "/data/private.key"}, 404, CodeNotFound, nil},
+		{"temp name", req{method: "GET", path: "/data/" + tmpPrefix + "x"}, 404, CodeNotFound, nil},
+		{"upload dir hidden", req{method: "GET", path: "/data/" + uploadDirName + "/x"}, 404, CodeNotFound, nil},
+		{"file as dir", req{method: "GET", path: "/data/hello.txt/x"}, 404, CodeNotFound, nil},
+		{"dotdot", req{method: "GET", path: "/data/../outside/secret.txt"}, 400, CodeInvalidArgument, nil},
+		{"backslash", req{method: "GET", path: "/data/a\\b"}, 400, CodeInvalidArgument, nil},
 		{"redirect", req{method: "GET", path: "/data/sub"}, 301, "", map[string]string{"Location": "/data/sub/"}},
-		{"redirect base", req{method: "GET", path: "/data/sub?json", base: "/files/ns/x/"}, 200, `"nested.txt"`, nil},
+		{"redirect base json", req{method: "GET", path: "/data/sub?json", base: "/files/ns/x/"}, 200, `"nested.txt"`, nil},
 		{"redirect base html", req{method: "GET", path: "/data", base: "/files/ns/x"}, 301, "", map[string]string{"Location": "/files/ns/x/data/"}},
 		{"listing", req{method: "GET", path: "/data/"}, 200, "hello.txt", nil},
-		{"post", req{method: "POST", path: "/data/hello.txt"}, 405, "", nil},
-		{"weird method", req{method: "BREW", path: "/data/hello.txt"}, 405, "", nil},
-		{"options", req{method: "OPTIONS", path: "/data/hello.txt"}, 200, "", map[string]string{"DAV": "1, 2"}},
-		{"virtual options", req{method: "OPTIONS", path: "/"}, 200, "", map[string]string{"DAV": "1, 2"}},
+		{"accept json", req{method: "GET", path: "/data/", hdr: map[string]string{"Accept": "application/json"}}, 200, `"entries"`, nil},
+		{"post without op", req{method: "POST", path: "/data/hello.txt", access: AccessReadWrite}, 400, CodeInvalidArgument, nil},
+		{"weird method", req{method: "PROPFIND", path: "/data/hello.txt", access: AccessReadWrite}, 405, CodeMethodNotAllowed, nil},
+		{"options", req{method: "OPTIONS", path: "/data/hello.txt"}, 204, "", map[string]string{"Allow": corsMethods}},
+		{"virtual options", req{method: "OPTIONS", path: "/"}, 204, "", nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -264,311 +314,703 @@ func TestHTMLListingEscapes(t *testing.T) {
 	}
 }
 
-func listJSON(t *testing.T, w *httptest.ResponseRecorder) []string {
-	t.Helper()
-	if w.Code != 200 {
-		t.Fatalf("status %d: %s", w.Code, w.Body.String())
-	}
-	var l listing
-	if err := json.Unmarshal(w.Body.Bytes(), &l); err != nil {
-		t.Fatal(err)
-	}
-	names := make([]string, 0, len(l.Entries))
-	for _, e := range l.Entries {
-		n := e.Name
-		if e.IsDir {
-			n += "/"
-		}
-		names = append(names, n)
-	}
-	slices.Sort(names)
-	return names
-}
-
-func TestJSONListing(t *testing.T) {
+func TestJSONListingAndPagination(t *testing.T) {
 	tr := newTree(t)
 	h := newHandler(t, tr, allCaps())
-	got := strings.Join(listJSON(t, do(h, req{method: "GET", path: "/data/?json"})), ",")
-	if got != "hello.txt,name with #?&<b>.txt,sub/" {
-		t.Fatalf("got %s", got)
-	}
-	got = strings.Join(listJSON(t, do(h, req{method: "GET", path: "/?json"})), ",")
-	if got != "data/,ro/" {
-		t.Fatalf("virtual root got %s", got)
+	got := listJSON(t, do(h, req{method: "GET", path: "/data/?format=json"}))
+	if want := []string{"sub/", "hello.txt", "name with #?&<b>.txt"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v want %v", got, want)
 	}
 
-	caps := allCaps()
-	caps.AllowSymlink = true
-	hs := newHandler(t, tr, caps)
-	got = strings.Join(listJSON(t, do(hs, req{method: "GET", path: "/data?json"})), ",")
-	if got != "hello.txt,link-dir-in/,link-in,name with #?&<b>.txt,sub/" {
-		t.Fatalf("symlink listing got %s", got)
+	// Paginate limit=1 with cursor.
+	var collected []string
+	cursor := ""
+	for range 10 {
+		p := "/data/?format=json&limit=1"
+		if cursor != "" {
+			p += "&cursor=" + cursor
+		}
+		w := do(h, req{method: "GET", path: p})
+		if w.Code != 200 {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		var resp ListingResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range resp.Entries {
+			n := e.Name
+			if e.IsDir {
+				n += "/"
+			}
+			collected = append(collected, n)
+		}
+		if !resp.Truncated {
+			break
+		}
+		cursor = resp.NextCursor
+	}
+	if want := []string{"sub/", "hello.txt", "name with #?&<b>.txt"}; !slices.Equal(collected, want) {
+		t.Fatalf("paginated got %v want %v", collected, want)
+	}
+
+	// Invalid limit and cursor return 400.
+	if w := do(h, req{method: "GET", path: "/data/?format=json&limit=0"}); w.Code != 400 {
+		t.Fatalf("limit=0 status=%d", w.Code)
+	}
+	if w := do(h, req{method: "GET", path: "/data/?format=json&cursor=!!!"}); w.Code != 400 {
+		t.Fatalf("bad cursor status=%d", w.Code)
 	}
 }
 
-func TestMountAtRoot(t *testing.T) {
+func TestStatAndChecksum(t *testing.T) {
 	tr := newTree(t)
-	h, err := New(Options{Mounts: []Mount{{Dir: tr.data}}, Caps: allCaps()})
+	h := newHandler(t, tr, allCaps())
+
+	w := do(h, req{method: "GET", path: "/data/hello.txt?op=stat&checksum=sha256"})
+	if w.Code != 200 {
+		t.Fatalf("stat status=%d body=%s", w.Code, w.Body.String())
+	}
+	var st StatResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Name != "hello.txt" || st.Path != "/data/hello.txt" || st.IsDir || st.Size != 11 || st.ETag == "" {
+		t.Fatalf("unexpected stat: %+v", st)
+	}
+	if st.SHA256 != sha256Hex("hello world") {
+		t.Fatalf("sha256=%q want %q", st.SHA256, sha256Hex("hello world"))
+	}
+	if st.FS == nil || st.FS.TotalBytes == 0 {
+		t.Fatalf("expected FS stats, got %+v", st.FS)
+	}
+
+	// Stat on directory.
+	w = do(h, req{method: "GET", path: "/data/?op=stat"})
+	if w.Code != 200 {
+		t.Fatalf("dir stat=%d", w.Code)
+	}
+	// Checksum on directory rejected.
+	if w := do(h, req{method: "GET", path: "/data/?op=stat&checksum=sha256"}); w.Code != 400 {
+		t.Fatalf("dir checksum status=%d", w.Code)
+	}
+	// Virtual root stat.
+	if w := do(h, req{method: "GET", path: "/?op=stat"}); w.Code != 200 {
+		t.Fatalf("virtual stat=%d", w.Code)
+	}
+	// Checksum size cap.
+	hSmall, err := New(Options{Mounts: []Mount{{Dir: tr.data}}, Caps: allCaps(), MaxChecksumBytes: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hSmall.Close() }()
+	if w := do(hSmall, req{method: "GET", path: "/hello.txt?op=stat&checksum=sha256"}); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize checksum status=%d", w.Code)
+	}
+}
+
+func TestCORSAllowlistAndCredentials(t *testing.T) {
+	tr := newTree(t)
+	h, err := New(Options{
+		Mounts: []Mount{{Name: "data", Dir: tr.data}},
+		Caps:   allCaps(),
+		CORS: CORSConfig{
+			AllowedOrigins:   []string{"https://console.example.com", "https://*.preview.example.com"},
+			AllowCredentials: true,
+			MaxAge:           3600,
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = h.Close() }()
-	if w := do(h, req{method: "GET", path: "/hello.txt"}); w.Code != 200 || w.Body.String() != "hello world" {
-		t.Fatal(w.Code, w.Body.String())
+
+	// Allowed exact origin.
+	pre := req{method: "OPTIONS", path: "/data/", hdr: map[string]string{
+		"Origin": "https://console.example.com", "Access-Control-Request-Method": "PUT",
+	}}
+	w := do(h, pre)
+	if w.Code != 204 || w.Header().Get("Access-Control-Allow-Origin") != "https://console.example.com" ||
+		w.Header().Get("Access-Control-Allow-Credentials") != "true" ||
+		!strings.Contains(w.Header().Get("Access-Control-Allow-Headers"), "X-Api-Key") ||
+		w.Header().Get("Access-Control-Max-Age") != "3600" {
+		t.Fatalf("exact origin preflight failed: %d %v", w.Code, w.Header())
 	}
-	if got := strings.Join(listJSON(t, do(h, req{method: "GET", path: "/?json"})), ","); !strings.Contains(got, "sub/") {
-		t.Fatal(got)
+	// Wildcard subdomain allowed (single label only).
+	pre.hdr["Origin"] = "https://pr-42.preview.example.com"
+	if w := do(h, pre); w.Code != 204 || w.Header().Get("Access-Control-Allow-Origin") != "https://pr-42.preview.example.com" {
+		t.Fatalf("subdomain preflight failed: %d %v", w.Code, w.Header())
 	}
-	if w := do(h, req{method: "PUT", path: "/new.txt", body: "x", access: AccessReadWrite}); w.Code != 201 {
-		t.Fatal(w.Code)
+	// Multi-level subdomain rejected.
+	pre.hdr["Origin"] = "https://a.b.preview.example.com"
+	if w := do(h, pre); w.Code != 403 {
+		t.Fatalf("multi-level origin should be 403, got %d", w.Code)
 	}
-	if w := do(h, req{method: "DELETE", path: "/", access: AccessReadWrite}); w.Code != 405 {
-		t.Fatal(w.Code)
-	}
-	w := do(h, req{method: "PROPFIND", path: "/", base: "/files/ns/x", hdr: map[string]string{"Depth": "1"}})
-	if w.Code != 207 || !strings.Contains(w.Body.String(), "<D:href>/files/ns/x/sub/</D:href>") {
-		t.Fatalf("%d %s", w.Code, w.Body.String())
+	// Unknown origin rejected.
+	pre.hdr["Origin"] = "https://evil.example"
+	if w := do(h, pre); w.Code != 403 {
+		t.Fatalf("evil origin should be 403, got %d", w.Code)
 	}
 }
 
-func TestRange(t *testing.T) {
+func TestPutMkdirsModeChecksumAndPreconditions(t *testing.T) {
 	tr := newTree(t)
 	h := newHandler(t, tr, allCaps())
-	w := do(h, req{method: "GET", path: "/data/hello.txt", hdr: map[string]string{"Range": "bytes=6-"}})
-	if w.Code != 206 || w.Body.String() != "world" || w.Header().Get("Content-Range") != "bytes 6-10/11" {
-		t.Fatalf("%d %q %q", w.Code, w.Body.String(), w.Header().Get("Content-Range"))
-	}
-	etag := w.Header().Get("ETag")
-	if etag == "" {
-		t.Fatal("no etag")
-	}
-	if w := do(h, req{method: "GET", path: "/data/hello.txt", hdr: map[string]string{"If-None-Match": etag}}); w.Code != 304 {
-		t.Fatal(w.Code)
-	}
-}
+	rw := AccessReadWrite
 
-func TestZip(t *testing.T) {
-	tr := newTree(t)
-	h := newHandler(t, tr, allCaps())
-	w := do(h, req{method: "GET", path: "/data/?zip"})
-	if w.Code != 200 || w.Header().Get("Content-Type") != "application/zip" {
-		t.Fatal(w.Code)
+	// PUT without mkdirs fails 404 when parent missing.
+	if w := do(h, req{method: "PUT", path: "/data/deep/dir/script.sh", body: "#!/bin/sh\n", access: rw}); w.Code != 404 {
+		t.Fatalf("missing parent status=%d", w.Code)
 	}
-	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
-	if err != nil {
+	// PUT with mkdirs=1, X-File-Mode=0755, X-Checksum-SHA256, If-None-Match=*.
+	body := "#!/bin/sh\necho hi\n"
+	w := do(h, req{
+		method: "PUT", path: "/data/deep/dir/script.sh?mkdirs=1", body: body, access: rw,
+		hdr: map[string]string{
+			"X-File-Mode":       "0755",
+			"X-Checksum-SHA256": sha256Hex(body),
+			"If-None-Match":     "*",
+		},
+	})
+	if w.Code != 201 {
+		t.Fatalf("put status=%d body=%s", w.Code, w.Body.String())
+	}
+	var wr WriteResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &wr); err != nil {
 		t.Fatal(err)
 	}
-	names := make([]string, 0, len(zr.File))
-	for _, f := range zr.File {
-		names = append(names, f.Name)
-		rc, err := f.Open()
+	if wr.Mode != "0755" || wr.SHA256 != sha256Hex(body) || wr.ETag == "" {
+		t.Fatalf("unexpected write response: %+v", wr)
+	}
+	fi, err := os.Stat(filepath.Join(tr.data, "deep", "dir", "script.sh"))
+	if err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("mode=%v err=%v", fi, err)
+	}
+
+	// If-None-Match: * now fails 412.
+	if w := do(h, req{method: "PUT", path: "/data/deep/dir/script.sh", body: "x", access: rw, hdr: map[string]string{"If-None-Match": "*"}}); w.Code != 412 {
+		t.Fatalf("If-None-Match=* on existing status=%d", w.Code)
+	}
+	// Wrong If-Match fails 412.
+	if w := do(h, req{method: "PUT", path: "/data/deep/dir/script.sh", body: "x", access: rw, hdr: map[string]string{"If-Match": `"wrong"`}}); w.Code != 412 {
+		t.Fatalf("wrong If-Match status=%d", w.Code)
+	}
+	// Matching If-Match succeeds 200.
+	if w := do(h, req{method: "PUT", path: "/data/deep/dir/script.sh", body: "updated", access: rw, hdr: map[string]string{"If-Match": wr.ETag}}); w.Code != 200 {
+		t.Fatalf("matching If-Match status=%d body=%s", w.Code, w.Body.String())
+	}
+	// Wrong checksum fails 422 without clobbering file.
+	if w := do(h, req{method: "PUT", path: "/data/deep/dir/script.sh", body: "corrupt", access: rw, hdr: map[string]string{"X-Checksum-SHA256": sha256Hex("other")}}); w.Code != 422 {
+		t.Fatalf("bad checksum status=%d", w.Code)
+	}
+	if got, _ := os.ReadFile(filepath.Join(tr.data, "deep", "dir", "script.sh")); string(got) != "updated" {
+		t.Fatalf("file clobbered on bad checksum: %q", got)
+	}
+	// Unsafe setuid mode rejected.
+	if w := do(h, req{method: "PUT", path: "/data/badmode", body: "x", access: rw, hdr: map[string]string{"X-File-Mode": "4755"}}); w.Code != 400 {
+		t.Fatalf("setuid mode status=%d", w.Code)
+	}
+}
+
+func TestMkdirMoveCopyChmodAppendDelete(t *testing.T) {
+	tr := newTree(t)
+	h := newHandler(t, tr, allCaps())
+	rw := AccessReadWrite
+
+	// mkdir -p
+	if w := do(h, req{method: "POST", path: "/data/a/b/c?op=mkdir", access: rw}); w.Code != 201 {
+		t.Fatalf("mkdir -p status=%d body=%s", w.Code, w.Body.String())
+	}
+	// idempotent mkdir -p
+	if w := do(h, req{method: "POST", path: "/data/a/b/c?op=mkdir", access: rw}); w.Code != 200 {
+		t.Fatalf("mkdir idempotent status=%d", w.Code)
+	}
+	// parents=0 conflict when exists
+	if w := do(h, req{method: "POST", path: "/data/a/b/c?op=mkdir&parents=0", access: rw}); w.Code != 409 {
+		t.Fatalf("mkdir parents=0 exists status=%d", w.Code)
+	}
+
+	// chmod
+	if w := do(h, req{method: "PATCH", path: "/data/hello.txt?op=chmod", body: `{"mode":"0755"}`, access: rw}); w.Code != 200 {
+		t.Fatalf("chmod status=%d body=%s", w.Code, w.Body.String())
+	}
+	if fi, err := os.Stat(filepath.Join(tr.data, "hello.txt")); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("chmod did not apply: %v %v", fi, err)
+	}
+
+	// append with X-Expected-Offset
+	if w := do(h, req{method: "PATCH", path: "/data/log.txt?op=append", body: "line1\n", access: rw, hdr: map[string]string{"X-Expected-Offset": "0"}}); w.Code != 200 {
+		t.Fatalf("append 1 status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := do(h, req{method: "PATCH", path: "/data/log.txt?op=append", body: "line2\n", access: rw, hdr: map[string]string{"X-Expected-Offset": "999"}}); w.Code != 409 {
+		t.Fatalf("append bad offset status=%d", w.Code)
+	}
+	if w := do(h, req{method: "PATCH", path: "/data/log.txt?op=append", body: "line2\n", access: rw, hdr: map[string]string{"X-Expected-Offset": "6"}}); w.Code != 200 {
+		t.Fatalf("append 2 status=%d", w.Code)
+	}
+	if got, _ := os.ReadFile(filepath.Join(tr.data, "log.txt")); string(got) != "line1\nline2\n" {
+		t.Fatalf("log=%q", got)
+	}
+
+	// copy dir + move + delete guard
+	if w := do(h, req{method: "POST", path: "/data/sub?op=copy", access: rw, hdr: map[string]string{"X-Destination": "/data/sub-copy"}}); w.Code != 200 {
+		t.Fatalf("copy dir status=%d body=%s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(tr.data, "sub-copy", "Deep", "HelloAgain.md")); err != nil {
+		t.Fatalf("copied file missing: %v", err)
+	}
+	// cross-mount copy rejected
+	if w := do(h, req{method: "POST", path: "/data/hello.txt?op=copy", access: rw, hdr: map[string]string{"X-Destination": "/ro/hello.txt"}}); w.Code != 400 {
+		t.Fatalf("cross mount status=%d", w.Code)
+	}
+	// move
+	if w := do(h, req{method: "POST", path: "/data/sub-copy?op=move", access: rw, hdr: map[string]string{"X-Destination": "/data/sub-moved"}}); w.Code != 200 {
+		t.Fatalf("move status=%d body=%s", w.Code, w.Body.String())
+	}
+	// delete non-empty dir without recursive=1 fails 409
+	if w := do(h, req{method: "DELETE", path: "/data/sub-moved", access: rw}); w.Code != 409 {
+		t.Fatalf("delete non-empty dir status=%d", w.Code)
+	}
+	// delete with recursive=1 succeeds
+	if w := do(h, req{method: "DELETE", path: "/data/sub-moved?recursive=1", access: rw}); w.Code != 200 {
+		t.Fatalf("delete recursive status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestCopyOverwriteRequiresAllowDelete(t *testing.T) {
+	tr := newTree(t)
+	caps := allCaps()
+	caps.AllowDelete = false
+	h := newHandler(t, tr, caps)
+
+	if w := do(h, req{
+		method: "POST", path: "/data/hello.txt?op=copy", access: AccessReadWrite,
+		hdr: map[string]string{"X-Destination": "/data/brand-new.txt"},
+	}); w.Code != 200 {
+		t.Fatalf("copy new status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := do(h, req{
+		method: "POST", path: "/data/hello.txt?op=copy&overwrite=1", access: AccessReadWrite,
+		hdr: map[string]string{"X-Destination": "/data/sub"},
+	}); w.Code != 403 {
+		t.Fatalf("copy overwrite without AllowDelete status=%d want 403", w.Code)
+	}
+	if _, err := os.Stat(filepath.Join(tr.data, "sub", "nested.txt")); err != nil {
+		t.Fatal("existing dir deleted despite AllowDelete=false")
+	}
+}
+
+func buildTarGz(t *testing.T, entries []struct {
+	name string
+	body string
+	mode int64
+	typ  byte
+	link string
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for _, e := range entries {
+		typ := e.typ
+		if typ == 0 {
+			typ = tar.TypeReg
+		}
+		mode := e.mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Mode:     mode,
+			Typeflag: typ,
+			Size:     int64(len(e.body)),
+			Linkname: e.link,
+		}
+		if typ != tar.TypeReg {
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if typ == tar.TypeReg {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func buildZip(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		zf, err := zw.Create(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, _ := io.ReadAll(rc)
-		_ = rc.Close()
-		if bytes.Contains(b, []byte(secret)) {
-			t.Fatal("zip leaks secret")
-		}
-		if f.Name == "hello.txt" && string(b) != "hello world" {
-			t.Fatal("bad content")
+		if _, err := zf.Write([]byte(body)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	slices.Sort(names)
-	want := "hello.txt,name with #?&<b>.txt,sub/,sub/Deep/,sub/Deep/HelloAgain.md,sub/nested.txt"
-	if got := strings.Join(names, ","); got != want {
-		t.Fatalf("zip names %s", got)
-	}
-
-	// Virtual root zip prefixes mount names; symlinks followed in-root only.
-	caps := allCaps()
-	caps.AllowSymlink = true
-	hs := newHandler(t, tr, caps)
-	w = do(hs, req{method: "GET", path: "/?zip"})
-	if bytes.Contains(w.Body.Bytes(), []byte(secret)) {
-		t.Fatal("zip leaks secret")
-	}
-	zr, err = zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
-	if err != nil {
+	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	found := map[string]bool{}
-	for _, f := range zr.File {
-		found[f.Name] = true
-	}
-	if !found["data/link-in"] || !found["ro/a.txt"] || found["data/link-out-abs"] || found["data/link-out-rel"] {
-		t.Fatalf("unexpected zip entries %v", found)
-	}
-
-	caps.AllowArchive = false
-	if w := do(newHandler(t, tr, caps), req{method: "GET", path: "/data/?zip"}); w.Code != 403 {
-		t.Fatal(w.Code)
-	}
+	return buf.Bytes()
 }
 
-func TestSearch(t *testing.T) {
+func TestArchiveDownloadAndExtract(t *testing.T) {
 	tr := newTree(t)
 	h := newHandler(t, tr, allCaps())
-	got := strings.Join(listJSON(t, do(h, req{method: "GET", path: "/data/?q=HELLO&json"})), ",")
-	if got != "hello.txt,sub/Deep/HelloAgain.md" {
-		t.Fatalf("got %s", got)
-	}
-	got = strings.Join(listJSON(t, do(h, req{method: "GET", path: "/data/sub/?q=again&json"})), ",")
-	if got != "Deep/HelloAgain.md" {
-		t.Fatalf("got %s", got)
-	}
-	got = strings.Join(listJSON(t, do(h, req{method: "GET", path: "/?q=.txt&json"})), ",")
-	if got != "data/hello.txt,data/name with #?&<b>.txt,data/sub/nested.txt,ro/a.txt" {
-		t.Fatalf("got %s", got)
-	}
-	if got := listJSON(t, do(h, req{method: "GET", path: "/data/?q=secret&json"})); len(got) != 0 {
-		t.Fatalf("search escaped: %v", got)
-	}
-	if got := listJSON(t, do(h, req{method: "GET", path: "/data/?q=key&json"})); len(got) != 0 {
-		t.Fatalf("search found hidden: %v", got)
-	}
-	if w := do(h, req{method: "GET", path: "/data/?q=hello"}); w.Code != 200 || !strings.Contains(w.Body.String(), "HelloAgain.md") {
-		t.Fatal(w.Code)
-	}
-	caps := allCaps()
-	caps.AllowSearch = false
-	if w := do(newHandler(t, tr, caps), req{method: "GET", path: "/data/?q=x"}); w.Code != 403 {
-		t.Fatal(w.Code)
-	}
-}
-
-func TestSearchLimit(t *testing.T) {
-	dir := t.TempDir()
-	for i := range maxSearchResults + 50 {
-		mustWrite(t, filepath.Join(dir, "d", "x-"+strconv.Itoa(i)), "")
-	}
-	h, err := New(Options{Mounts: []Mount{{Dir: dir}}, Caps: Capabilities{AllowSearch: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = h.Close() }()
-	if got := listJSON(t, do(h, req{method: "GET", path: "/?q=x&json"})); len(got) != maxSearchResults {
-		t.Fatalf("got %d results", len(got))
-	}
-}
-
-func TestCORS(t *testing.T) {
-	tr := newTree(t)
-	h := newHandler(t, tr, allCaps())
-	pre := req{method: "OPTIONS", path: "/data/../../x", hdr: map[string]string{"Origin": "https://a", "Access-Control-Request-Method": "PUT"}}
-	w := do(h, pre)
-	if w.Code != 204 || w.Header().Get("Access-Control-Allow-Origin") != "*" ||
-		!strings.Contains(w.Header().Get("Access-Control-Allow-Headers"), "Destination") ||
-		!strings.Contains(w.Header().Get("Access-Control-Allow-Methods"), "PROPFIND") {
-		t.Fatalf("%d %v", w.Code, w.Header())
-	}
-	if w := do(h, req{method: "GET", path: "/data/hello.txt", hdr: map[string]string{"Origin": "https://a"}}); !strings.Contains(w.Header().Get("Access-Control-Expose-Headers"), "Content-Range") {
-		t.Fatal("missing expose headers")
-	}
-	caps := allCaps()
-	caps.EnableCORS = false
-	w = do(newHandler(t, tr, caps), pre)
-	if w.Header().Get("Access-Control-Allow-Origin") != "" || w.Code == 204 {
-		t.Fatalf("CORS disabled but got %d %v", w.Code, w.Header())
-	}
-	r := httptest.NewRequest("OPTIONS", "/", nil)
-	if IsCORSPreflight(r) {
-		t.Fatal("plain OPTIONS is not preflight")
-	}
-}
-
-func TestWritePermissions(t *testing.T) {
-	type tc struct {
-		name   string
-		mut    func(*Capabilities)
-		q      req
-		status int
-	}
 	rw := AccessReadWrite
-	cases := []tc{
-		{"put ok", nil, req{method: "PUT", path: "/data/new.txt", body: "n", access: rw}, 201},
-		{"put no access", nil, req{method: "PUT", path: "/data/new.txt", body: "n"}, 403},
-		{"put ro mount", nil, req{method: "PUT", path: "/ro/new.txt", body: "n", access: rw}, 403},
-		{"put no upload", func(c *Capabilities) { c.AllowUpload = false }, req{method: "PUT", path: "/data/new.txt", access: rw}, 403},
-		{"put virtual root", nil, req{method: "PUT", path: "/", access: rw}, 405},
-		{"put hidden", nil, req{method: "PUT", path: "/data/x.key", body: "n", access: rw}, 404},
-		{"put temp name", nil, req{method: "PUT", path: "/data/" + tmpPrefix + "1", access: rw}, 404},
-		{"put no parent", nil, req{method: "PUT", path: "/data/nope/new.txt", access: rw}, 409},
-		{"put over dir", nil, req{method: "PUT", path: "/data/sub", access: rw}, 404}, // x/net/webdav maps non-ENOENT open errors to 404
-		{"put mount root", nil, req{method: "PUT", path: "/data/", access: rw}, 405},
-		{"mkcol ok", nil, req{method: "MKCOL", path: "/data/newdir", access: rw}, 201},
-		{"mkcol exists", nil, req{method: "MKCOL", path: "/data/sub", access: rw}, 405},
-		{"mkcol no parent", nil, req{method: "MKCOL", path: "/data/a/b", access: rw}, 409},
-		{"mkcol no access", nil, req{method: "MKCOL", path: "/data/newdir"}, 403},
-		{"mkcol no upload", func(c *Capabilities) { c.AllowUpload = false }, req{method: "MKCOL", path: "/data/newdir", access: rw}, 403},
-		{"mkcol virtual", nil, req{method: "MKCOL", path: "/x", access: rw}, 404},
-		{"delete ok", nil, req{method: "DELETE", path: "/data/hello.txt", access: rw}, 204},
-		{"delete dir", nil, req{method: "DELETE", path: "/data/sub", access: rw}, 204},
-		{"delete missing", nil, req{method: "DELETE", path: "/data/nope", access: rw}, 404},
-		{"delete no access", nil, req{method: "DELETE", path: "/data/hello.txt"}, 403},
-		{"delete no cap", func(c *Capabilities) { c.AllowDelete = false }, req{method: "DELETE", path: "/data/hello.txt", access: rw}, 403},
-		{"delete ro", nil, req{method: "DELETE", path: "/ro/a.txt", access: rw}, 403},
-		{"delete mount root", nil, req{method: "DELETE", path: "/data", access: rw}, 405},
-		{"delete virtual", nil, req{method: "DELETE", path: "/", access: rw}, 405},
-		{"delete hidden", nil, req{method: "DELETE", path: "/data/private.key", access: rw}, 404},
-		{"proppatch no access", nil, req{method: "PROPPATCH", path: "/data/hello.txt"}, 403},
-		{"lock no access", nil, req{method: "LOCK", path: "/data/hello.txt"}, 403},
-		{"unlock no access", nil, req{method: "UNLOCK", path: "/data/hello.txt"}, 403},
-		{"lock no upload", func(c *Capabilities) { c.AllowUpload = false }, req{method: "LOCK", path: "/data/hello.txt", access: rw}, 403},
-		{"lock ok", nil, req{method: "LOCK", path: "/data/hello.txt", access: rw, body: `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`}, 200},
-		{"lock creates", nil, req{method: "LOCK", path: "/data/locked-new.txt", access: rw, body: `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`}, 201},
-		{"propfind ro access ok", nil, req{method: "PROPFIND", path: "/ro/", hdr: map[string]string{"Depth": "0"}}, 207},
-		{"propfind infinity", nil, req{method: "PROPFIND", path: "/data/", hdr: map[string]string{"Depth": "infinity"}}, 403},
-		{"propfind hidden", nil, req{method: "PROPFIND", path: "/data/private.key", hdr: map[string]string{"Depth": "0"}}, 404},
-		{"virtual proppatch", nil, req{method: "PROPPATCH", path: "/", access: rw}, 405},
+
+	// Multi-select POST ?op=archive works even with AccessReadOnly!
+	w := do(h, req{
+		method: "POST", path: "/data/?op=archive&archive=tar.gz",
+		body:   `{"paths":["hello.txt","sub/nested.txt"]}`,
+		access: AccessReadOnly,
+	})
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/gzip" {
+		t.Fatalf("post archive status=%d ct=%s body=%s", w.Code, w.Header().Get("Content-Type"), w.Body.String())
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			tr := newTree(t)
-			caps := allCaps()
-			if c.mut != nil {
-				c.mut(&caps)
+	gz, err := gzip.NewReader(bytes.NewReader(w.Body.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trdr := tar.NewReader(gz)
+	gotFiles := map[string]string{}
+	for {
+		hdr, err := trdr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(trdr)
+		gotFiles[hdr.Name] = string(b)
+	}
+	_ = gz.Close()
+	if gotFiles["hello.txt"] != "hello world" || gotFiles["sub/nested.txt"] != "nested" || len(gotFiles) != 2 {
+		t.Fatalf("unexpected tar contents: %v", gotFiles)
+	}
+
+	// Stream extract tar.gz with executable bit and strip=1.
+	tgz := buildTarGz(t, []struct {
+		name string
+		body string
+		mode int64
+		typ  byte
+		link string
+	}{
+		{name: "pkg/bin/run.sh", body: "#!/bin/sh\necho ok\n", mode: 0o755},
+		{name: "pkg/README.md", body: "hello", mode: 0o644},
+	})
+	w = do(h, req{
+		method: "POST", path: "/data/imported/?op=extract&archive=tar.gz&strip=1",
+		bodyReader: bytes.NewReader(tgz), access: rw,
+	})
+	if w.Code != 200 {
+		t.Fatalf("extract tar.gz status=%d body=%s", w.Code, w.Body.String())
+	}
+	var er ExtractResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &er); err != nil {
+		t.Fatal(err)
+	}
+	if er.ExtractedFiles != 2 {
+		t.Fatalf("extract response: %+v", er)
+	}
+	fi, err := os.Stat(filepath.Join(tr.data, "imported", "bin", "run.sh"))
+	if err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("extracted mode=%v err=%v", fi, err)
+	}
+
+	// Zip extract.
+	zb := buildZip(t, map[string]string{"z/a.txt": "zip-a"})
+	w = do(h, req{
+		method: "POST", path: "/data/zout/?op=extract&archive=zip",
+		bodyReader: bytes.NewReader(zb), access: rw,
+	})
+	if w.Code != 200 {
+		t.Fatalf("extract zip status=%d body=%s", w.Code, w.Body.String())
+	}
+	if b, _ := os.ReadFile(filepath.Join(tr.data, "zout", "z", "a.txt")); string(b) != "zip-a" {
+		t.Fatalf("zip extract content=%q", b)
+	}
+
+	// Malicious tar entries rejected.
+	for _, tc := range []struct {
+		name  string
+		entry struct {
+			name string
+			body string
+			mode int64
+			typ  byte
+			link string
+		}
+	}{
+		{"traversal", struct {
+			name, body string
+			mode       int64
+			typ        byte
+			link       string
+		}{name: "../outside/evil.txt", body: "x"}},
+		{"absolute", struct {
+			name, body string
+			mode       int64
+			typ        byte
+			link       string
+		}{name: "/etc/passwd", body: "x"}},
+		{"hidden", struct {
+			name, body string
+			mode       int64
+			typ        byte
+			link       string
+		}{name: "leak.key", body: "x"}},
+		{"symlink disabled", struct {
+			name, body string
+			mode       int64
+			typ        byte
+			link       string
+		}{name: "sym", typ: tar.TypeSymlink, link: "hello.txt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := buildTarGz(t, []struct {
+				name string
+				body string
+				mode int64
+				typ  byte
+				link string
+			}{tc.entry})
+			w := do(h, req{
+				method: "POST", path: "/data/?op=extract&archive=tar.gz",
+				bodyReader: bytes.NewReader(bad), access: rw,
+			})
+			if w.Code != 400 {
+				t.Fatalf("%s: status=%d want 400 body=%s", tc.name, w.Code, w.Body.String())
 			}
-			h := newHandler(t, tr, caps)
+			assertOutsideIntact(t, tr)
+		})
+	}
+}
+
+func TestResumableUploadAcrossReplicas(t *testing.T) {
+	tr := newTree(t)
+	// Two separate Handler instances over the same directory simulate two router replicas.
+	h1 := newHandler(t, tr, allCaps())
+	h2 := newHandler(t, tr, allCaps())
+	rw := AccessReadWrite
+
+	full := strings.Repeat("chunk-data-0123456789-", 500)
+	part1, part2 := full[:4000], full[4000:]
+	sz := int64(len(full))
+
+	// 1. Init on replica 1.
+	initBody, _ := json.Marshal(UploadInitRequest{
+		Size:   &sz,
+		SHA256: sha256Hex(full),
+		Mode:   "0755",
+		Mkdirs: true,
+	})
+	w := do(h1, req{method: "POST", path: "/data/models/weights.bin?op=upload-init", body: string(initBody), access: rw})
+	if w.Code != 201 {
+		t.Fatalf("init status=%d body=%s", w.Code, w.Body.String())
+	}
+	var sess UploadSessionResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Part 1 on replica 1.
+	w = do(h1, req{
+		method: "PUT", path: "/data/models/weights.bin?op=upload-part&id=" + sess.ID + "&offset=0",
+		body: part1, access: rw, hdr: map[string]string{"X-Checksum-SHA256": sha256Hex(part1)},
+	})
+	if w.Code != 200 {
+		t.Fatalf("part1 status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 3. Status query on replica 2 (read-only caller must be denied!).
+	if w := do(h2, req{method: "GET", path: "/data/models/weights.bin?op=upload-status&id=" + sess.ID, access: AccessReadOnly}); w.Code != 403 {
+		t.Fatalf("ro upload-status=%d want 403", w.Code)
+	}
+	w = do(h2, req{method: "GET", path: "/data/models/weights.bin?op=upload-status&id=" + sess.ID, access: rw})
+	if w.Code != 200 {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &sess); err != nil || sess.Offset != int64(len(part1)) {
+		t.Fatalf("offset=%d want %d", sess.Offset, len(part1))
+	}
+
+	// 4. Bad chunk checksum rolls back cleanly so retry at same offset works!
+	w = do(h2, req{
+		method: "PUT", path: "/data/models/weights.bin?op=upload-part&id=" + sess.ID + "&offset=" + strconv.Itoa(len(part1)),
+		body: part2, access: rw, hdr: map[string]string{"X-Checksum-SHA256": sha256Hex("wrong")},
+	})
+	if w.Code != 422 {
+		t.Fatalf("bad part checksum status=%d", w.Code)
+	}
+
+	// 5. Retry Part 2 on replica 2.
+	w = do(h2, req{
+		method: "PUT", path: "/data/models/weights.bin?op=upload-part&id=" + sess.ID + "&offset=" + strconv.Itoa(len(part1)),
+		body: part2, access: rw,
+	})
+	if w.Code != 200 {
+		t.Fatalf("part2 retry status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 6. Complete on replica 1.
+	w = do(h1, req{method: "POST", path: "/data/models/weights.bin?op=upload-complete&id=" + sess.ID, access: rw})
+	if w.Code != 200 {
+		t.Fatalf("complete status=%d body=%s", w.Code, w.Body.String())
+	}
+	got, err := os.ReadFile(filepath.Join(tr.data, "models", "weights.bin"))
+	if err != nil || string(got) != full {
+		t.Fatalf("final file mismatch err=%v len=%d", err, len(got))
+	}
+	fi, _ := os.Stat(filepath.Join(tr.data, "models", "weights.bin"))
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("mode=%v want 0755", fi.Mode().Perm())
+	}
+	// Hidden upload dir must never appear in listing.
+	listed := strings.Join(listJSON(t, do(h1, req{method: "GET", path: "/data/?format=json"})), ",")
+	if strings.Contains(listed, uploadDirName) {
+		t.Fatalf("listing exposed %s: %s", uploadDirName, listed)
+	}
+}
+
+func TestSymlinksAndDotDotHiddenBlocked(t *testing.T) {
+	tr := newTree(t)
+	mustWrite(t, filepath.Join(tr.data, "secret.key", "sub", "dummy.txt"), "x")
+	mustWrite(t, filepath.Join(tr.data, "secret.key", "leak.txt"), secret)
+	mustSymlink(t, "secret.key/sub", filepath.Join(tr.data, "a"))
+	mustSymlink(t, "a/../leak.txt", filepath.Join(tr.data, "b"))
+
+	for _, allow := range []bool{false, true} {
+		caps := allCaps()
+		caps.AllowSymlink = allow
+		h := newHandler(t, tr, caps)
+		inStatus := 404
+		if allow {
+			inStatus = 200
+		}
+		for _, c := range []struct {
+			q      req
+			status int
+		}{
+			{req{method: "GET", path: "/data/link-out-abs"}, 404},
+			{req{method: "GET", path: "/data/link-out-rel"}, 404},
+			{req{method: "GET", path: "/data/sub/link-dir-out/secret.txt"}, 404},
+			{req{method: "GET", path: "/data/b"}, 404},
+			{req{method: "GET", path: "/data/link-in"}, inStatus},
+			{req{method: "GET", path: "/data/link-dir-in/nested.txt"}, inStatus},
+		} {
 			w := do(h, c.q)
 			if w.Code != c.status {
-				t.Fatalf("status %d want %d body=%q", w.Code, c.status, w.Body.String())
+				t.Errorf("allow=%v %s %s: status=%d want %d", allow, c.q.method, c.q.path, w.Code, c.status)
 			}
-			if bytes.Contains(w.Body.Bytes(), []byte(tr.base)) {
-				t.Fatal("host path leaked")
+			if strings.Contains(w.Body.String(), secret) {
+				t.Fatalf("leaked secret")
 			}
-			ents, _ := os.ReadDir(tr.data)
-			for _, e := range ents {
-				if strings.HasPrefix(e.Name(), tmpPrefix) {
-					t.Fatal("temp file left behind")
-				}
+		}
+		assertOutsideIntact(t, tr)
+	}
+}
+
+func TestHierarchicalPoolRootBlocksSubPathEscape(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := filepath.Join(base, "pool")
+	pvA := filepath.Join(pool, "pv-a")
+	pvB := filepath.Join(pool, "pv-b")
+	outside := filepath.Join(base, "outside")
+	mustWrite(t, filepath.Join(pvA, "sub", "ok.txt"), "tenant-a")
+	mustWrite(t, filepath.Join(pvB, "secret.txt"), secret)
+	mustWrite(t, filepath.Join(outside, "host.txt"), secret)
+	mustSymlink(t, "../pv-b", filepath.Join(pvA, "escape-pv"))
+	mustSymlink(t, outside, filepath.Join(pvA, "escape-abs"))
+	mustSymlink(t, "../outside", filepath.Join(pool, "escape-pool"))
+
+	h, err := New(Options{
+		Mounts: []Mount{{Name: "data", PoolRoot: pool, PVRel: "pv-a", SubPath: "sub"}},
+		Caps:   allCaps(),
+	})
+	if err != nil {
+		t.Fatalf("valid hierarchical mount failed: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if w := do(h, req{method: "GET", path: "/data/ok.txt"}); w.Code != 200 || w.Body.String() != "tenant-a" {
+		t.Fatalf("GET ok.txt: %d %q", w.Code, w.Body.String())
+	}
+
+	for _, tc := range []struct {
+		name, pvRel, subPath string
+	}{
+		{"subpath symlink to sibling pv", "pv-a", "escape-pv"},
+		{"subpath absolute symlink", "pv-a", "escape-abs"},
+		{"pvRel symlink outside pool", "escape-pool", ""},
+		{"pvRel traversal", "../outside", ""},
+		{"subpath traversal", "pv-a", "../pv-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := New(Options{Mounts: []Mount{{Name: "data", PoolRoot: pool, PVRel: tc.pvRel, SubPath: tc.subPath}}})
+			if err == nil {
+				_ = h.Close()
+				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
 	}
 }
 
-func TestPutAtomicReplace(t *testing.T) {
+func TestSearchGlobAndCancel(t *testing.T) {
 	tr := newTree(t)
 	h := newHandler(t, tr, allCaps())
-	if err := os.Chmod(filepath.Join(tr.data, "hello.txt"), 0o600); err != nil {
-		t.Fatal(err)
+	got := listJSON(t, do(h, req{method: "GET", path: "/data/?q=*.md&format=json"}))
+	if !slices.Equal(got, []string{"sub/Deep/HelloAgain.md"}) {
+		t.Fatalf("glob search got %v", got)
 	}
-	big := strings.Repeat("0123456789", 50_000)
-	w := do(h, req{method: "PUT", path: "/data/hello.txt", body: big, access: AccessReadWrite})
-	if w.Code != 201 || w.Header().Get("ETag") == "" {
-		t.Fatal(w.Code)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest("GET", "http://example.com/data/?q=hello&json", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if got := listJSON(t, w); len(got) != 0 {
+		t.Errorf("canceled search returned %v", got)
 	}
-	b, _ := os.ReadFile(filepath.Join(tr.data, "hello.txt"))
-	if string(b) != big {
-		t.Fatal("content mismatch")
+}
+
+func TestIsReadRequest(t *testing.T) {
+	cases := []struct {
+		method, url string
+		want        bool
+	}{
+		{"GET", "/data/", true},
+		{"HEAD", "/data/a.txt", true},
+		{"OPTIONS", "/data/", true},
+		{"POST", "/data/?op=archive", true},
+		{"GET", "/data/a.txt?op=upload-status&id=abc", false},
+		{"PUT", "/data/a.txt", false},
+		{"POST", "/data/?op=extract", false},
+		{"POST", "/data/d?op=mkdir", false},
+		{"PATCH", "/data/a.txt?op=append", false},
+		{"DELETE", "/data/a.txt", false},
 	}
-	fi, _ := os.Stat(filepath.Join(tr.data, "hello.txt"))
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("mode not preserved: %v", fi.Mode())
-	}
-	// GET returns the same ETag as PUT.
-	if g := do(h, req{method: "HEAD", path: "/data/hello.txt"}); g.Header().Get("ETag") != w.Header().Get("ETag") {
-		t.Fatalf("etag mismatch %s vs %s", g.Header().Get("ETag"), w.Header().Get("ETag"))
+	for _, c := range cases {
+		r := httptest.NewRequest(c.method, "http://example.com"+c.url, nil)
+		if got := IsReadRequest(r); got != c.want {
+			t.Errorf("IsReadRequest(%s %s) = %v want %v", c.method, c.url, got, c.want)
+		}
 	}
 }
 
@@ -603,485 +1045,40 @@ func TestPutAbortedKeepsOriginal(t *testing.T) {
 	}
 }
 
-func TestCopyMove(t *testing.T) {
+func TestUploadAbortAndExpiryCleanup(t *testing.T) {
+	tr := newTree(t)
+	h, err := New(Options{
+		Mounts:    []Mount{{Name: "data", Dir: tr.data}},
+		Caps:      allCaps(),
+		UploadTTL: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
 	rw := AccessReadWrite
-	type tc struct {
-		name   string
-		mut    func(*Capabilities)
-		q      req
-		status int
-		check  func(t *testing.T, tr tree)
-	}
-	exists := func(rel string, want bool) func(*testing.T, tree) {
-		return func(t *testing.T, tr tree) {
-			_, err := os.Lstat(filepath.Join(tr.data, rel))
-			if (err == nil) != want {
-				t.Fatalf("%s exists=%v want %v", rel, err == nil, want)
-			}
-		}
-	}
-	dst := func(d string) map[string]string { return map[string]string{"Destination": d} }
-	cases := []tc{
-		{"copy path", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: dst("/data/copy.txt")}, 201, exists("copy.txt", true)},
-		{"copy url", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: dst("http://example.com/data/copy.txt")}, 201, exists("copy.txt", true)},
-		{"copy base url", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, base: "/files/ns/x", hdr: dst("http://example.com/files/ns/x/data/c%20d.txt")}, 201, exists("c d.txt", true)},
-		{"copy base missing", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, base: "/files/ns/x", hdr: dst("/data/copy.txt")}, 502, exists("copy.txt", false)},
-		{"copy base partial", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, base: "/files/ns/x", hdr: dst("/files/ns/xy/data/copy.txt")}, 502, exists("copy.txt", false)},
-		{"copy foreign host", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: dst("http://evil.example/data/copy.txt")}, 502, exists("copy.txt", false)},
-		{"copy cross mount", nil, req{method: "COPY", path: "/ro/a.txt", access: rw, hdr: dst("/data/a.txt")}, 403, exists("a.txt", false)},
-		{"copy cross mount to ro", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: dst("/ro/x.txt")}, 502, nil},
-		{"copy to virtual root", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: dst("/x.txt")}, 502, nil},
-		{"copy unknown mount", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: dst("/zzz/x.txt")}, 502, nil},
-		{"copy dotdot dest", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: dst("/data/../ro/x")}, 400, nil},
-		{"copy hidden dest", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: dst("/data/x.key")}, 404, exists("x.key", false)},
-		{"copy hidden src", nil, req{method: "COPY", path: "/data/private.key", access: rw, hdr: dst("/data/x.txt")}, 404, exists("x.txt", false)},
-		{"copy no dest", nil, req{method: "COPY", path: "/data/hello.txt", access: rw}, 400, nil},
-		{"copy no access", nil, req{method: "COPY", path: "/data/hello.txt", hdr: dst("/data/copy.txt")}, 403, exists("copy.txt", false)},
-		{"copy no upload", func(c *Capabilities) { c.AllowUpload = false }, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: dst("/data/copy.txt")}, 403, exists("copy.txt", false)},
-		{"copy dir", nil, req{method: "COPY", path: "/data/sub", access: rw, hdr: dst("/data/sub2")}, 201, exists("sub2/Deep/HelloAgain.md", true)},
-		{"copy into self", nil, req{method: "COPY", path: "/data/sub", access: rw, hdr: dst("/data/sub/inner")}, 403, exists("sub/inner", false)},
-		{"copy same", nil, req{method: "COPY", path: "/data/sub", access: rw, hdr: dst("/data/sub/")}, 403, nil},
-		{"copy no overwrite", nil, req{method: "COPY", path: "/data/hello.txt", access: rw, hdr: map[string]string{"Destination": "/data/sub/nested.txt", "Overwrite": "F"}}, 412, nil},
-		{"move ok", nil, req{method: "MOVE", path: "/data/hello.txt", access: rw, hdr: dst("/data/moved.txt")}, 201, func(t *testing.T, tr tree) {
-			exists("moved.txt", true)(t, tr)
-			exists("hello.txt", false)(t, tr)
-		}},
-		{"move no delete", func(c *Capabilities) { c.AllowDelete = false }, req{method: "MOVE", path: "/data/hello.txt", access: rw, hdr: dst("/data/moved.txt")}, 403, exists("hello.txt", true)},
-		{"move no upload", func(c *Capabilities) { c.AllowUpload = false }, req{method: "MOVE", path: "/data/hello.txt", access: rw, hdr: dst("/data/moved.txt")}, 403, exists("hello.txt", true)},
-		{"move ro src", nil, req{method: "MOVE", path: "/ro/a.txt", access: rw, hdr: dst("/ro/b.txt")}, 403, nil},
-		{"move mount root", nil, req{method: "MOVE", path: "/data/", access: rw, hdr: dst("/data/x")}, 403, exists("x", false)},
-		{"move onto mount root", nil, req{method: "MOVE", path: "/data/sub", access: rw, hdr: dst("/data/")}, 403, exists("sub", true)},
-		{"move cross mount", nil, req{method: "MOVE", path: "/data/hello.txt", access: rw, hdr: dst("/ro/hello.txt")}, 502, exists("hello.txt", true)},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			tr := newTree(t)
-			caps := allCaps()
-			if c.mut != nil {
-				c.mut(&caps)
-			}
-			w := do(newHandler(t, tr, caps), c.q)
-			if w.Code != c.status {
-				t.Fatalf("status %d want %d body=%q", w.Code, c.status, w.Body.String())
-			}
-			if c.check != nil {
-				c.check(t, tr)
-			}
-			if _, err := os.Stat(filepath.Join(tr.ro, "x.txt")); err == nil {
-				t.Fatal("wrote to read-only mount")
-			}
-		})
-	}
-}
 
-func TestPropfind(t *testing.T) {
-	tr := newTree(t)
-	h := newHandler(t, tr, allCaps())
-	w := do(h, req{method: "PROPFIND", path: "/data/", base: "/files/ns/x", hdr: map[string]string{"Depth": "1"}})
-	body := w.Body.String()
-	if w.Code != 207 {
-		t.Fatalf("%d %s", w.Code, body)
-	}
-	for _, want := range []string{
-		"<D:href>/files/ns/x/data/</D:href>",
-		"<D:href>/files/ns/x/data/hello.txt</D:href>",
-		"<D:href>/files/ns/x/data/sub/</D:href>",
-		"<D:href>/files/ns/x/data/name%20with%20%23%3F&amp;%3Cb%3E.txt</D:href>",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("missing %s in %s", want, body)
-		}
-	}
-	for _, bad := range []string{"private.key", "link-", tr.base} {
-		if strings.Contains(body, bad) {
-			t.Fatalf("PROPFIND exposes %s", bad)
-		}
-	}
-	// Missing Depth is treated as 1, not infinity.
-	w = do(h, req{method: "PROPFIND", path: "/data/"})
-	if w.Code != 207 || strings.Contains(w.Body.String(), "nested.txt") {
-		t.Fatalf("%d %s", w.Code, w.Body.String())
-	}
-	// Virtual root lists mounts.
-	w = do(h, req{method: "PROPFIND", path: "/", base: "/files/ns/x", hdr: map[string]string{"Depth": "1"}})
-	body = w.Body.String()
-	if w.Code != 207 || !strings.Contains(body, "<D:href>/files/ns/x/</D:href>") ||
-		!strings.Contains(body, "<D:href>/files/ns/x/data/</D:href>") || !strings.Contains(body, "<D:href>/files/ns/x/ro/</D:href>") {
-		t.Fatalf("%d %s", w.Code, body)
-	}
-}
-
-func TestSymlinks(t *testing.T) {
-	tr := newTree(t)
-	for _, allow := range []bool{false, true} {
-		caps := allCaps()
-		caps.AllowSymlink = allow
-		h := newHandler(t, tr, caps)
-		inStatus := 404
-		if allow {
-			inStatus = 200
-		}
-		cases := []struct {
-			q      req
-			status int
-		}{
-			{req{method: "GET", path: "/data/link-out-abs"}, 404},
-			{req{method: "GET", path: "/data/link-out-rel"}, 404},
-			{req{method: "GET", path: "/data/sub/link-dir-out/secret.txt"}, 404},
-			{req{method: "GET", path: "/data/sub/link-dir-out/"}, 404},
-			{req{method: "HEAD", path: "/data/link-out-rel"}, 404},
-			{req{method: "PROPFIND", path: "/data/link-out-abs", hdr: map[string]string{"Depth": "0"}}, 404},
-			{req{method: "PROPFIND", path: "/data/sub/link-dir-out/", hdr: map[string]string{"Depth": "1"}}, 404},
-			{req{method: "PUT", path: "/data/link-out-abs", body: "pwn", access: AccessReadWrite}, -1},
-			{req{method: "PUT", path: "/data/sub/link-dir-out/secret.txt", body: "pwn", access: AccessReadWrite}, -1},
-			{req{method: "PUT", path: "/data/sub/link-dir-out/new.txt", body: "pwn", access: AccessReadWrite}, -1},
-			{req{method: "COPY", path: "/data/link-out-rel", access: AccessReadWrite, hdr: map[string]string{"Destination": "/data/stolen.txt"}}, 404},
-			{req{method: "MKCOL", path: "/data/sub/link-dir-out/newdir", access: AccessReadWrite}, -1},
-			{req{method: "GET", path: "/data/link-in"}, inStatus},
-			{req{method: "GET", path: "/data/link-dir-in/nested.txt"}, inStatus},
-		}
-		for _, c := range cases {
-			w := do(h, c.q)
-			if c.status != -1 && w.Code != c.status {
-				t.Errorf("allow=%v %s %s: status %d want %d", allow, c.q.method, c.q.path, w.Code, c.status)
-			}
-			if strings.Contains(w.Body.String(), secret) {
-				t.Errorf("allow=%v %s %s leaked secret", allow, c.q.method, c.q.path)
-			}
-		}
-		assertOutsideIntact(t, tr)
-		if _, err := os.Stat(filepath.Join(tr.data, "stolen.txt")); err == nil {
-			t.Fatal("copied secret into mount")
-		}
-	}
-}
-
-func assertOutsideIntact(t testing.TB, tr tree) {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join(tr.outside, "secret.txt"))
-	if err != nil || string(b) != secret {
-		t.Fatalf("secret modified: %q %v", b, err)
-	}
-	ents, err := os.ReadDir(tr.outside)
-	if err != nil || len(ents) != 1 {
-		t.Fatalf("outside dir modified: %v", ents)
-	}
-	if _, err := os.Stat(filepath.Join(tr.base, "pwn")); err == nil {
-		t.Fatal("file created outside mount")
-	}
-}
-
-func TestWithAccessDefault(t *testing.T) {
-	r := httptest.NewRequest("GET", "/", nil)
-	if accessFrom(r.Context()) != AccessReadOnly {
-		t.Fatal("default must be read-only")
-	}
-	if accessFrom(WithAccess(r.Context(), Access(42))) != AccessReadOnly {
-		t.Fatal("unknown access must be read-only")
-	}
-}
-
-func TestHierarchicalPoolRootBlocksSubPathEscape(t *testing.T) {
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool := filepath.Join(base, "pool")
-	pvA := filepath.Join(pool, "pv-a")
-	pvB := filepath.Join(pool, "pv-b")
-	outside := filepath.Join(base, "outside")
-	mustWrite(t, filepath.Join(pvA, "sub", "ok.txt"), "tenant-a")
-	mustWrite(t, filepath.Join(pvB, "secret.txt"), secret)
-	mustWrite(t, filepath.Join(outside, "host.txt"), secret)
-	mustSymlink(t, "../pv-b", filepath.Join(pvA, "escape-pv"))
-	mustSymlink(t, outside, filepath.Join(pvA, "escape-abs"))
-	mustSymlink(t, "../outside", filepath.Join(pool, "escape-pool"))
-
-	// Legitimate hierarchical mount works.
-	h, err := New(Options{
-		Mounts: []Mount{{Name: "data", PoolRoot: pool, PVRel: "pv-a", SubPath: "sub"}},
-		Caps:   allCaps(),
-	})
-	if err != nil {
-		t.Fatalf("valid hierarchical mount failed: %v", err)
-	}
-	defer func() { _ = h.Close() }()
-	if w := do(h, req{method: "GET", path: "/data/ok.txt"}); w.Code != 200 || w.Body.String() != "tenant-a" {
-		t.Fatalf("GET ok.txt: %d %q", w.Code, w.Body.String())
-	}
-
-	// Symlink in SubPath escaping PV or pool must be rejected.
-	for _, tc := range []struct {
-		name    string
-		pvRel   string
-		subPath string
-	}{
-		{"subpath symlink to sibling pv", "pv-a", "escape-pv"},
-		{"subpath absolute symlink", "pv-a", "escape-abs"},
-		{"pvRel symlink outside pool", "escape-pool", ""},
-		{"pvRel traversal", "../outside", ""},
-		{"subpath traversal", "pv-a", "../pv-b"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h, err := New(Options{
-				Mounts: []Mount{{Name: "data", PoolRoot: pool, PVRel: tc.pvRel, SubPath: tc.subPath}},
-			})
-			if err == nil {
-				_ = h.Close()
-				t.Fatalf("expected error for %s, got nil", tc.name)
-			}
-		})
-	}
-}
-
-func TestServedFileSecurityHeaders(t *testing.T) {
-	tr := newTree(t)
-	mustWrite(t, filepath.Join(tr.data, "evil.html"), "<script>alert(1)</script>")
-	h := newHandler(t, tr, allCaps())
-
-	w := do(h, req{method: "GET", path: "/data/evil.html"})
-	if w.Code != 200 {
-		t.Fatalf("status=%d", w.Code)
-	}
-	if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
-		t.Errorf("X-Content-Type-Options = %q", got)
-	}
-	if got := w.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
-		t.Errorf("Content-Security-Policy = %q", got)
-	}
-
-	// Directory listings must not carry the sandbox CSP.
-	w = do(h, req{method: "GET", path: "/data/"})
-	if w.Code != 200 {
-		t.Fatalf("dir status=%d", w.Code)
-	}
-	if got := w.Header().Get("Content-Security-Policy"); got != "" {
-		t.Errorf("directory listing should not set sandbox CSP, got %q", got)
-	}
-}
-
-func TestSymlinkToHiddenBlocked(t *testing.T) {
-	tr := newTree(t)
-	mustSymlink(t, "private.key", filepath.Join(tr.data, "public-alias.txt"))
-	mustWrite(t, filepath.Join(tr.data, "secret.key", "nested.txt"), "inside hidden dir")
-	mustSymlink(t, "secret.key", filepath.Join(tr.data, "dir-alias"))
-	caps := allCaps()
-	caps.AllowSymlink = true
-	h := newHandler(t, tr, caps)
-
-	if w := do(h, req{method: "GET", path: "/data/public-alias.txt"}); w.Code != 404 {
-		t.Errorf("symlink to hidden file: status=%d", w.Code)
-	}
-	if w := do(h, req{method: "GET", path: "/data/dir-alias/nested.txt"}); w.Code != 404 {
-		t.Errorf("symlink to hidden dir: status=%d", w.Code)
-	}
-	listed := strings.Join(listJSON(t, do(h, req{method: "GET", path: "/data/?json"})), ",")
-	if strings.Contains(listed, "public-alias.txt") || strings.Contains(listed, "dir-alias") {
-		t.Errorf("listing exposed symlink to hidden target: %s", listed)
-	}
-	searched := strings.Join(listJSON(t, do(h, req{method: "GET", path: "/data/?q=alias&json"})), ",")
-	if searched != "" {
-		t.Errorf("search exposed symlink to hidden target: %s", searched)
-	}
-	w := do(h, req{method: "GET", path: "/data/?zip"})
-	if bytes.Contains(w.Body.Bytes(), []byte("hidden key")) {
-		t.Error("zip leaked hidden file through symlink")
-	}
-}
-
-func TestCopyDestinationNormalizedHost(t *testing.T) {
-	tr := newTree(t)
-	h := newHandler(t, tr, allCaps())
-	w := do(h, req{
-		method: "COPY", path: "/data/hello.txt", access: AccessReadWrite,
-		hdr: map[string]string{"Destination": "https://EXAMPLE.COM:443/data/copied.txt"},
-	})
+	w := do(h, req{method: "POST", path: "/data/a.bin?op=upload-init", access: rw})
 	if w.Code != 201 {
-		t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+		t.Fatal(w.Code)
 	}
-}
+	var s1 UploadSessionResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &s1)
 
-func TestBoundedLockSystem(t *testing.T) {
-	ls := newBoundedLS(2)
-	now := time.Now()
-	t1, err := ls.Create(now, webdav.LockDetails{Root: "/a", Duration: time.Minute})
-	if err != nil {
-		t.Fatal(err)
+	// Abort deletes session.
+	if w := do(h, req{method: "DELETE", path: "/data/a.bin?op=upload-abort&id=" + s1.ID, access: rw}); w.Code != 200 {
+		t.Fatalf("abort status=%d", w.Code)
 	}
-	if _, err := ls.Create(now, webdav.LockDetails{Root: "/b", Duration: time.Minute}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ls.Create(now, webdav.LockDetails{Root: "/c", Duration: time.Minute}); err == nil {
-		t.Fatal("expected error above lock cap")
-	}
-	if err := ls.Unlock(now, t1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ls.Create(now, webdav.LockDetails{Root: "/c", Duration: time.Minute}); err != nil {
-		t.Fatalf("expected create after unlock to succeed: %v", err)
-	}
-	// Expired locks are evicted when cap is reached.
-	if _, err := ls.Create(now.Add(2*time.Minute), webdav.LockDetails{Root: "/d", Duration: time.Minute}); err != nil {
-		t.Fatalf("expected create after expiry to succeed: %v", err)
-	}
-}
-
-func TestSearchRespectsCanceledContext(t *testing.T) {
-	tr := newTree(t)
-	h := newHandler(t, tr, allCaps())
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	r := httptest.NewRequest("GET", "http://example.com/data/?q=hello&json", nil).WithContext(ctx)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if got := listJSON(t, w); len(got) != 0 {
-		t.Errorf("canceled search returned %v", got)
-	}
-}
-
-func TestSymlinkDotDotToHiddenBlocked(t *testing.T) {
-	tr := newTree(t)
-	mustWrite(t, filepath.Join(tr.data, "secret.key", "sub", "dummy.txt"), "x")
-	mustWrite(t, filepath.Join(tr.data, "secret.key", "leak.txt"), secret)
-	// a -> secret.key/sub, b -> a/../leak.txt. Lexical path.Clean would collapse
-	// a/.. to leak.txt, while the OS kernel resolves a first into secret.key/.
-	mustSymlink(t, "secret.key/sub", filepath.Join(tr.data, "a"))
-	mustSymlink(t, "a/../leak.txt", filepath.Join(tr.data, "b"))
-
-	caps := allCaps()
-	caps.AllowSymlink = true
-	h := newHandler(t, tr, caps)
-
-	for _, method := range []string{"GET", "HEAD", "PROPFIND"} {
-		w := do(h, req{method: method, path: "/data/b", hdr: map[string]string{"Depth": "0"}})
-		if w.Code != http.StatusNotFound {
-			t.Errorf("%s /data/b: status=%d want 404 body=%q", method, w.Code, w.Body.String())
-		}
-		if strings.Contains(w.Body.String(), secret) {
-			t.Fatalf("%s /data/b leaked hidden file content", method)
-		}
-	}
-}
-
-func TestLockOnDisallowedSymlinkReturns404(t *testing.T) {
-	tr := newTree(t)
-	h := newHandler(t, tr, allCaps())
-	lockBody := `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
-	for _, p := range []string{"/data/link-in", "/data/link-out-rel", "/data/link-out-abs"} {
-		w := do(h, req{method: "LOCK", path: p, access: AccessReadWrite, body: lockBody})
-		if w.Code != http.StatusNotFound {
-			t.Errorf("LOCK %s: status=%d want 404 body=%q", p, w.Code, w.Body.String())
-		}
-	}
-}
-
-func TestCopyOverwriteRequiresAllowDelete(t *testing.T) {
-	tr := newTree(t)
-	caps := allCaps()
-	caps.AllowDelete = false
-	h := newHandler(t, tr, caps)
-
-	// Copying to a brand-new destination still works with AllowUpload=true, AllowDelete=false.
-	w := do(h, req{
-		method: "COPY", path: "/data/hello.txt", access: AccessReadWrite,
-		hdr: map[string]string{"Destination": "/data/brand-new.txt"},
-	})
-	if w.Code != http.StatusCreated {
-		t.Fatalf("COPY to new path: status=%d body=%q", w.Code, w.Body.String())
+	if w := do(h, req{method: "GET", path: "/data/a.bin?op=upload-status&id=" + s1.ID, access: rw}); w.Code != 404 {
+		t.Fatalf("aborted status=%d want 404", w.Code)
 	}
 
-	// Overwriting an existing directory or file via COPY must be denied when AllowDelete=false.
-	w = do(h, req{
-		method: "COPY", path: "/data/hello.txt", access: AccessReadWrite,
-		hdr: map[string]string{"Destination": "/data/sub"},
-	})
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("COPY overwrite dir without AllowDelete: status=%d want 403 body=%q", w.Code, w.Body.String())
-	}
-	if _, err := os.Stat(filepath.Join(tr.data, "sub", "nested.txt")); err != nil {
-		t.Fatalf("existing directory was deleted despite AllowDelete=false: %v", err)
-	}
-}
-
-func TestReaddirPositiveCountContract(t *testing.T) {
-	dir := t.TempDir()
-	// Create several hidden files and one visible file.
-	for i := range 5 {
-		mustWrite(t, filepath.Join(dir, "h"+strconv.Itoa(i)+".key"), "secret")
-	}
-	mustWrite(t, filepath.Join(dir, "visible.txt"), "ok")
-
-	h, err := New(Options{
-		Mounts: []Mount{{Name: "a", Dir: dir}, {Name: "b", Dir: dir}},
-		Caps:   Capabilities{Hidden: []string{"*.key"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = h.Close() }()
-
-	// davFile.Readdir(1) must never return ([], nil); it must skip filtered entries.
-	f, err := h.mounts[0].fs.OpenFile(context.Background(), "/", os.O_RDONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	var got []string
-	for {
-		chunk, err := f.Readdir(1)
-		if len(chunk) == 0 && err == nil {
-			t.Fatal("davFile.Readdir(1) returned empty slice with nil error")
-		}
-		for _, fi := range chunk {
-			got = append(got, fi.Name())
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if !slices.Equal(got, []string{"visible.txt"}) {
-		t.Fatalf("davFile.Readdir(1) = %v, want [visible.txt]", got)
-	}
-
-	// virtualDir.Readdir(1) paginates one mount at a time and terminates with io.EOF.
-	vf, err := h.virtualFS.OpenFile(context.Background(), "/", os.O_RDONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var vgot []string
-	for {
-		chunk, err := vf.Readdir(1)
-		if len(chunk) > 1 {
-			t.Fatalf("virtualDir.Readdir(1) returned %d entries", len(chunk))
-		}
-		for _, fi := range chunk {
-			vgot = append(vgot, fi.Name())
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if !slices.Equal(vgot, []string{"a", "b"}) {
-		t.Fatalf("virtualDir.Readdir(1) = %v, want [a b]", vgot)
-	}
-}
-
-func TestPropfindDoesNotMutateRequestHeader(t *testing.T) {
-	tr := newTree(t)
-	h := newHandler(t, tr, allCaps())
-	r := httptest.NewRequest("PROPFIND", "http://example.com/data/", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusMultiStatus {
-		t.Fatalf("status=%d", w.Code)
-	}
-	if got := r.Header.Get("Depth"); got != "" {
-		t.Errorf("PROPFIND mutated caller request Depth header to %q", got)
+	// Expiry check.
+	w = do(h, req{method: "POST", path: "/data/b.bin?op=upload-init", access: rw})
+	var s2 UploadSessionResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &s2)
+	time.Sleep(30 * time.Millisecond)
+	if w := do(h, req{method: "GET", path: "/data/b.bin?op=upload-status&id=" + s2.ID, access: rw}); w.Code != 404 {
+		t.Fatalf("expired status=%d want 404", w.Code)
 	}
 }

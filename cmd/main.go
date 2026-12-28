@@ -179,12 +179,6 @@ func main() {
 			setupLog.Error(err, "Failed to create controller", "controller", "backend")
 			os.Exit(1)
 		}
-		if err := (&controller.VirtualWakeReconciler{
-			Client: mgr.GetClient(), Config: loader, Backends: backends, Shard: shard,
-		}).SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create controller", "controller", "virtualwake")
-			os.Exit(1)
-		}
 	}
 
 	readyz := healthz.Ping
@@ -272,7 +266,7 @@ func setupRouter(ctx context.Context, mgr ctrl.Manager, o routerOptions) (health
 		return nil, fmt.Errorf("create router controller: %w", err)
 	}
 	srv := &router.Server{
-		Index: index, Config: loader, Reader: mgr.GetClient(), Client: mgr.GetClient(),
+		Index: index, Config: loader, Reader: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Client: mgr.GetClient(),
 		Backends: backends, Credentials: creds, Metrics: collector,
 		Log: ctrl.Log.WithName("router"), WakeTimeout: wakeTimeout,
 	}

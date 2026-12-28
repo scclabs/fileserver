@@ -23,7 +23,7 @@ import (
 )
 
 // FileServerAuthMode controls how requests to a file server are authenticated.
-// +kubebuilder:validation:Enum=Basic;External
+// +kubebuilder:validation:Enum=Basic;External;Kubernetes
 type FileServerAuthMode string
 
 const (
@@ -33,6 +33,9 @@ const (
 	// forward-auth service (config externalAuth.verifyURL). Without it the file
 	// server fails closed and serves nothing.
 	AuthModeExternal FileServerAuthMode = "External"
+	// AuthModeKubernetes authenticates Bearer tokens via Kubernetes TokenReview
+	// and SubjectAccessReview against the mounted PVCs (get for read, update for write).
+	AuthModeKubernetes FileServerAuthMode = "Kubernetes"
 )
 
 // ExecutionMode selects the data plane that serves a file server.
@@ -83,7 +86,7 @@ func (m FileServerMount) MountName() string {
 	return m.ClaimName
 }
 
-// FileServerCapabilities configures which HTTP/WebDAV operations are permitted.
+// FileServerCapabilities configures which HTTP file operations are permitted.
 type FileServerCapabilities struct {
 	// allowUpload enables file and directory uploads. Defaults to true.
 	// +optional
@@ -189,7 +192,8 @@ type FileServerSpec struct {
 	// labels match. It has no effect when mounts is set.
 	// +optional
 	VolumeSelector *metav1.LabelSelector `json:"volumeSelector,omitempty"`
-	// authMode selects Basic (credentials Secret) or External (platform forward-auth).
+	// authMode selects Basic (credentials Secret), External (platform forward-auth),
+	// or Kubernetes (TokenReview + SubjectAccessReview on the mounted PVCs).
 	// +optional
 	// +kubebuilder:default=Basic
 	AuthMode FileServerAuthMode `json:"authMode,omitempty"`
@@ -310,7 +314,7 @@ type FileServerStatus struct {
 // +kubebuilder:printcolumn:name="URL",type=string,JSONPath=`.status.url`
 // +kubebuilder:printcolumn:name="Last Active",type=date,JSONPath=`.status.lastActiveTime`
 
-// FileServer serves the volumes of a namespace over HTTP and WebDAV through
+// FileServer serves the volumes of a namespace over HTTP + JSON through
 // the shared fileserver router. It holds no running objects while idle.
 type FileServer struct {
 	metav1.TypeMeta `json:",inline"`

@@ -276,7 +276,7 @@ var _ = Describe("FileServer controller", func() {
 })
 
 var _ = Describe("Virtual per-claim file servers", func() {
-	It("compiles virtual routes only in labelled namespaces and wakes them from PVC heartbeats", func() {
+	It("compiles virtual routes only in labelled namespaces and cleans up virtual pods when explicit FileServer takes over", func() {
 		ns := newNamespace(map[string]string{v1.LabelAutoFileServer: "true"})
 		pvc := newPVC(ns, "data", nil)
 		newPVC(ns, "trash", map[string]string{"example.com/trash": "true"})
@@ -287,9 +287,9 @@ var _ = Describe("Virtual per-claim file servers", func() {
 		Expect(rts[0].Name).To(Equal("pvc-data"))
 		Expect(rts[0].Virtual).To(BeTrue())
 
-		heartbeat(pvc)
-		var pod *corev1.Pod
-		Eventually(func() error { var err error; pod, err = backendPod(ns, "pvc-data"); return err }).Should(Succeed())
+		// Simulate the router waking the backend Pod on the first HTTP request.
+		pod, err := backends.Ensure(ctx, mustConfig(), rts[0])
+		Expect(err).NotTo(HaveOccurred())
 		Expect(pod.Annotations[backend.AnnotationVirtual]).To(Equal("true"))
 		Expect(pod.OwnerReferences).To(HaveLen(1))
 		Expect(pod.OwnerReferences[0].Kind).To(Equal("PersistentVolumeClaim"))

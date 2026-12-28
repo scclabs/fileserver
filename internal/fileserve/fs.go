@@ -17,27 +17,25 @@ limitations under the License.
 package fileserve
 
 import (
-	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
-
-	"golang.org/x/net/webdav"
 )
 
 const (
 	copyBufSize     = 128 << 10
 	opCheck         = "check"
-	opOpen          = "open"
 	maxSymlinkDepth = 40
+	tmpPrefix       = ".fileserve-upload-"
+	uploadDirName   = ".fileserve-uploads"
 )
 
 var bufPool = sync.Pool{New: func() any {
@@ -45,27 +43,9 @@ var bufPool = sync.Pool{New: func() any {
 	return &b
 }}
 
-// mapErr normalizes errors from os.Root: escapes, symlink loops and
-// "not a directory" all become fs.ErrNotExist so they surface as 404.
-func mapErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrExist) {
-		return err
-	}
-	if pe, ok := errors.AsType[*fs.PathError](err); ok {
-		if errors.Is(pe.Err, syscall.ENOTDIR) || errors.Is(pe.Err, syscall.ELOOP) ||
-			strings.Contains(pe.Err.Error(), "escapes from parent") {
-			return &fs.PathError{Op: pe.Op, Path: pe.Path, Err: fs.ErrNotExist}
-		}
-	}
-	return err
-}
-
 // isHiddenName reports whether a single path component is hidden.
 func (m *mount) isHiddenName(name string) bool {
-	if strings.HasPrefix(name, tmpPrefix) {
+	if name == uploadDirName || strings.HasPrefix(name, tmpPrefix) {
 		return true
 	}
 	for _, p := range m.caps.Hidden {
@@ -224,267 +204,173 @@ type renamedInfo struct {
 
 func (r renamedInfo) Name() string { return r.name }
 
-// rootFS implements webdav.FileSystem on top of a mount's *os.Root.
-type rootFS struct{ m *mount }
-
-var _ webdav.FileSystem = (*rootFS)(nil)
-
-func (f *rootFS) name(name string) (string, error) {
-	if strings.ContainsAny(name, "\x00\\") || len(name) > maxPathLen {
-		return "", &fs.PathError{Op: opOpen, Path: "", Err: fs.ErrInvalid}
-	}
-	rel := relPath(name)
-	if err := f.m.check(rel); err != nil {
-		return "", err
-	}
-	return rel, nil
-}
-
-func (f *rootFS) Mkdir(_ context.Context, name string, perm os.FileMode) error {
-	rel, err := f.name(name)
-	if err != nil {
-		return err
-	}
-	if rel == "." {
-		return &fs.PathError{Op: "mkdir", Path: name, Err: fs.ErrExist}
-	}
-	return mapErr(f.m.root.Mkdir(rel, perm))
-}
-
-func (f *rootFS) OpenFile(_ context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
-	rel, err := f.name(name)
-	if err != nil {
-		return nil, err
-	}
-	if flag&(os.O_WRONLY|os.O_RDWR) != 0 && flag&os.O_CREATE != 0 && flag&os.O_TRUNC != 0 {
-		return f.m.createAtomic(rel, perm)
-	}
-	file, err := f.m.root.OpenFile(rel, flag, perm)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	return &davFile{File: file, m: f.m, rel: rel}, nil
-}
-
-func (f *rootFS) RemoveAll(_ context.Context, name string) error {
-	if !f.m.caps.AllowDelete {
-		return &fs.PathError{Op: "remove", Path: name, Err: fs.ErrPermission}
-	}
-	rel, err := f.name(name)
-	if err != nil {
-		return err
-	}
-	if rel == "." {
-		return &fs.PathError{Op: "remove", Path: name, Err: fs.ErrPermission}
-	}
-	return mapErr(f.m.root.RemoveAll(rel))
-}
-
-func (f *rootFS) Rename(_ context.Context, oldName, newName string) error {
-	oldRel, err := f.name(oldName)
-	if err != nil {
-		return err
-	}
-	newRel, err := f.name(newName)
-	if err != nil {
-		return err
-	}
-	if oldRel == "." || newRel == "." {
-		return &fs.PathError{Op: "rename", Path: oldName, Err: fs.ErrPermission}
-	}
-	return mapErr(f.m.root.Rename(oldRel, newRel))
-}
-
-func (f *rootFS) Stat(_ context.Context, name string) (os.FileInfo, error) {
-	rel, err := f.name(name)
-	if err != nil {
-		return nil, err
-	}
-	fi, err := f.m.root.Stat(rel)
-	return fi, mapErr(err)
-}
-
-// davFile wraps an *os.File so directory reads honour hidden patterns and the
-// symlink policy.
-type davFile struct {
-	*os.File
-	m   *mount
-	rel string
-}
-
-func (d *davFile) Readdir(count int) ([]fs.FileInfo, error) {
-	for {
-		infos, err := d.File.Readdir(count)
-		out := infos[:0]
-		for _, fi := range infos {
-			if v, ok := d.m.visible(d.rel, fi); ok {
-				out = append(out, v)
-			}
-		}
-		if count <= 0 || len(out) > 0 || err != nil {
-			return out, err
-		}
-	}
-}
-
-// createAtomic returns a File that writes to a temp file in the target's
-// directory and renames it into place on a successful Close.
-func (m *mount) createAtomic(rel string, perm os.FileMode) (webdav.File, error) {
-	if rel == "." {
-		return nil, &fs.PathError{Op: opOpen, Path: rel, Err: fs.ErrExist}
-	}
-	if fi, err := m.root.Stat(rel); err == nil {
-		if fi.IsDir() {
-			return nil, &fs.PathError{Op: opOpen, Path: rel, Err: fs.ErrExist}
-		}
-		perm = fi.Mode().Perm()
-	}
-	var rnd [8]byte
-	_, _ = rand.Read(rnd[:])
-	tmp := path.Join(path.Dir(rel), tmpPrefix+hex.EncodeToString(rnd[:]))
-	file, err := m.root.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm&os.ModePerm)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	return &uploadFile{File: file, m: m, tmp: tmp, dst: rel}, nil
-}
-
-type uploadFile struct {
-	*os.File
-	m      *mount
-	tmp    string
-	dst    string
-	failed bool
-	closed bool
-}
-
-type writerOnly struct{ io.Writer }
-
-func (u *uploadFile) Write(p []byte) (int, error) {
-	n, err := u.File.Write(p)
-	if err != nil {
-		u.failed = true
-	}
-	return n, err
-}
-
-// ReadFrom streams src into the temp file using a pooled 128 KiB buffer.
-func (u *uploadFile) ReadFrom(src io.Reader) (int64, error) {
-	bp := bufPool.Get().(*[]byte)
-	defer bufPool.Put(bp)
-	n, err := io.CopyBuffer(writerOnly{u.File}, src, *bp)
-	if err != nil {
-		u.failed = true
-	}
-	return n, err
-}
-
-func (u *uploadFile) Readdir(int) ([]fs.FileInfo, error) {
-	return nil, &fs.PathError{Op: "readdir", Path: u.dst, Err: syscall.ENOTDIR}
-}
-
-var errUploadAborted = errors.New("fileserve: upload aborted")
-
-func (u *uploadFile) Close() error {
-	if u.closed {
+// mkdirAll creates rel and any missing parent directories within m.root after
+// enforcing hidden and symlink checks.
+func (m *mount) mkdirAll(rel string) error {
+	if rel == "." || rel == "" {
 		return nil
 	}
-	u.closed = true
-	err := u.File.Close()
-	if err == nil && u.failed {
-		err = errUploadAborted
+	if err := m.check(rel); err != nil {
+		return err
 	}
-	if err == nil {
-		err = u.m.root.Rename(u.tmp, u.dst)
-	}
-	if err != nil {
-		_ = u.m.root.Remove(u.tmp)
-		return mapErr(err)
+	parts := strings.Split(rel, "/")
+	cur := ""
+	for _, p := range parts {
+		if cur == "" {
+			cur = p
+		} else {
+			cur += "/" + p
+		}
+		fi, err := m.root.Lstat(cur)
+		if err == nil {
+			if fi.IsDir() {
+				continue
+			}
+			if fi.Mode()&fs.ModeSymlink != 0 && m.caps.AllowSymlink {
+				if st, serr := m.root.Stat(cur); serr == nil && st.IsDir() {
+					continue
+				}
+			}
+			return &fs.PathError{Op: "mkdir", Path: cur, Err: fs.ErrExist}
+		}
+		if err := m.root.Mkdir(cur, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+			return mapErr(err)
+		}
 	}
 	return nil
 }
 
-// virtualFS is the read-only virtual root listing mount names.
-type virtualFS struct{ h *Handler }
-
-var errReadOnlyRoot = &fs.PathError{Op: "write", Path: "/", Err: fs.ErrPermission}
-
-func (v *virtualFS) Mkdir(context.Context, string, os.FileMode) error { return errReadOnlyRoot }
-func (v *virtualFS) RemoveAll(context.Context, string) error          { return errReadOnlyRoot }
-func (v *virtualFS) Rename(context.Context, string, string) error     { return errReadOnlyRoot }
-
-func (v *virtualFS) Stat(_ context.Context, name string) (os.FileInfo, error) {
-	rel := relPath(name)
-	if rel == "." {
-		return virtualDirInfo{name: "/"}, nil
+// parseSafeMode parses an octal permission string ("0755", "644") and ensures
+// only regular RWX permission bits (0000-0777) are present.
+func parseSafeMode(raw string) (fs.FileMode, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 4 {
+		return 0, fmt.Errorf("invalid file mode %q", raw)
 	}
-	m, ok := v.h.byName[rel]
-	if !ok {
-		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
+	v, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || v > 0o777 {
+		return 0, fmt.Errorf("invalid file mode %q", raw)
 	}
-	return m.rootInfo(), nil
+	return fs.FileMode(v), nil
 }
 
-func (v *virtualFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
-	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
-		return nil, errReadOnlyRoot
+func formatMode(m fs.FileMode) string {
+	return fmt.Sprintf("%04o", m.Perm())
+}
+
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
 	}
-	fi, err := v.Stat(ctx, name)
+	return hex.EncodeToString(b), nil
+}
+
+func parseSHA256Hex(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != 64 {
+		return "", errors.New("sha256 must be 64 hex characters")
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", errors.New("sha256 must be valid hex")
+	}
+	return s, nil
+}
+
+func (m *mount) fileSHA256(rel string, maxBytes int64) (string, error) {
+	f, err := m.root.Open(rel)
 	if err != nil {
-		return nil, err
+		return "", mapErr(err)
 	}
-	vf := &virtualDir{info: fi}
-	if relPath(name) == "." {
-		for _, m := range v.h.mounts {
-			vf.children = append(vf.children, m.rootInfo())
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", mapErr(err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", &fs.PathError{Op: "checksum", Path: rel, Err: fs.ErrInvalid}
+	}
+	if maxBytes > 0 && fi.Size() > maxBytes {
+		return "", errFileTooLarge
+	}
+	h := sha256.New()
+	bp := bufPool.Get().(*[]byte)
+	defer bufPool.Put(bp)
+	if _, err := io.CopyBuffer(h, f, *bp); err != nil {
+		return "", mapErr(err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+var (
+	errFileTooLarge       = errors.New("file exceeds checksum size limit")
+	errPreconditionFailed = errors.New("precondition failed")
+)
+
+type writerOnly struct{ io.Writer }
+
+// freshStat returns up-to-date metadata for rel. Opening before fstat triggers
+// NFS close-to-open attribute revalidation across multi-replica router Pods; if
+// Open fails with ErrPermission on an unreadable entry, it falls back to Stat.
+func (m *mount) freshStat(rel string) (fs.FileInfo, error) {
+	f, err := m.root.Open(rel)
+	if err == nil {
+		fi, serr := f.Stat()
+		_ = f.Close()
+		if serr == nil {
+			return fi, nil
+		}
+		return nil, mapErr(serr)
+	}
+	if errors.Is(mapErr(err), fs.ErrPermission) {
+		fi, serr := m.root.Stat(rel)
+		return fi, mapErr(serr)
+	}
+	return nil, mapErr(err)
+}
+
+// checkPreconditions enforces HTTP If-Match and If-None-Match against the
+// current state of rel.
+func (m *mount) checkPreconditions(rel, ifMatch, ifNoneMatch string) error {
+	if ifMatch == "" && ifNoneMatch == "" {
+		return nil
+	}
+	fi, err := m.freshStat(rel)
+	exists := err == nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	var currentETag string
+	if exists {
+		currentETag = etagFor(fi)
+	}
+	if ifMatch != "" {
+		if !exists || !etagHeaderMatches(ifMatch, currentETag) {
+			return errPreconditionFailed
 		}
 	}
-	return vf, nil
-}
-
-func (m *mount) rootInfo() fs.FileInfo {
-	fi, err := m.root.Stat(".")
-	if err != nil {
-		return virtualDirInfo{name: m.name}
+	if ifNoneMatch != "" {
+		if exists && etagHeaderMatches(ifNoneMatch, currentETag) {
+			return errPreconditionFailed
+		}
 	}
-	return virtualDirInfo{name: m.name, mod: fi.ModTime()}
+	return nil
 }
 
-type virtualDirInfo struct {
-	name string
-	mod  time.Time
-}
-
-func (d virtualDirInfo) Name() string       { return d.name }
-func (d virtualDirInfo) Size() int64        { return 0 }
-func (d virtualDirInfo) Mode() fs.FileMode  { return fs.ModeDir | 0o555 }
-func (d virtualDirInfo) ModTime() time.Time { return d.mod }
-func (d virtualDirInfo) IsDir() bool        { return true }
-func (d virtualDirInfo) Sys() any           { return nil }
-
-type virtualDir struct {
-	info     fs.FileInfo
-	children []fs.FileInfo
-	pos      int
-}
-
-func (d *virtualDir) Close() error                   { return nil }
-func (d *virtualDir) Read([]byte) (int, error)       { return 0, syscall.EISDIR }
-func (d *virtualDir) Write([]byte) (int, error)      { return 0, errReadOnlyRoot }
-func (d *virtualDir) Seek(int64, int) (int64, error) { return 0, nil }
-func (d *virtualDir) Stat() (fs.FileInfo, error)     { return d.info, nil }
-
-func (d *virtualDir) Readdir(count int) ([]fs.FileInfo, error) {
-	if count <= 0 {
-		out := d.children[d.pos:]
-		d.pos = len(d.children)
-		return out, nil
+func etagHeaderMatches(hdr, current string) bool {
+	hdr = strings.TrimSpace(hdr)
+	if hdr == "*" {
+		return true
 	}
-	if d.pos >= len(d.children) {
-		return nil, io.EOF
+	stripWeak := func(s string) string {
+		return strings.TrimPrefix(strings.TrimSpace(s), "W/")
 	}
-	end := min(d.pos+count, len(d.children))
-	out := d.children[d.pos:end]
-	d.pos = end
-	return out, nil
+	cur := stripWeak(current)
+	for part := range strings.SplitSeq(hdr, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" || stripWeak(p) == cur {
+			return true
+		}
+	}
+	return false
 }

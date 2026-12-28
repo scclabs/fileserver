@@ -94,6 +94,7 @@ type Spec struct {
 	Mounts      []route.Mount      `json:"mounts"`
 	MountAtRoot bool               `json:"mountAtRoot,omitempty"`
 	Caps        route.Capabilities `json:"caps"`
+	CORS        config.CORS        `json:"cors,omitzero"`
 }
 
 // Token derives the token of a backend Pod from the cluster seed.
@@ -131,7 +132,7 @@ func PodFor(cfg *config.Config, r *route.Route) (*corev1.Pod, string) {
 	}})
 	mounts = append(mounts, corev1.VolumeMount{Name: "root", MountPath: DataDir})
 
-	bs := Spec{Caps: spec.Caps, MountAtRoot: spec.MountAtRoot}
+	bs := Spec{Caps: spec.Caps, CORS: spec.CORS, MountAtRoot: spec.MountAtRoot}
 	for _, m := range spec.Mounts {
 		m.Dir = DataDir + "/" + m.Name
 		m.SubPath = ""

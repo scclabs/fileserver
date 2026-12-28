@@ -300,7 +300,7 @@ func TestValidPrefix(t *testing.T) {
 func TestFileserveOptions(t *testing.T) {
 	caps := route.Capabilities{AllowUpload: true, AllowDelete: false, AllowSearch: true, AllowArchive: false, AllowSymlink: true, EnableCORS: true, Hidden: []string{"*.env"}}
 	one := []route.Mount{{Name: "data", Dir: "/d", ReadOnly: true}}
-	opts := FileserveOptions(one, true, caps)
+	opts := FileserveOptions(one, true, caps, config.CORS{})
 	if len(opts.Mounts) != 1 || opts.Mounts[0].Name != "" || opts.Mounts[0].Dir != "/d" || !opts.Mounts[0].ReadOnly {
 		t.Errorf("atRoot single mount = %+v", opts.Mounts)
 	}
@@ -308,12 +308,12 @@ func TestFileserveOptions(t *testing.T) {
 	if !c.AllowUpload || c.AllowDelete || !c.AllowSearch || c.AllowArchive || !c.AllowSymlink || !c.EnableCORS || len(c.Hidden) != 1 {
 		t.Errorf("caps = %+v", c)
 	}
-	opts = FileserveOptions(one, false, caps)
+	opts = FileserveOptions(one, false, caps, config.CORS{})
 	if opts.Mounts[0].Name != "data" {
 		t.Errorf("not at root: %+v", opts.Mounts)
 	}
 	two := []route.Mount{{Name: "a", Dir: "/a"}, {Name: "b", Dir: "/b"}}
-	opts = FileserveOptions(two, true, caps)
+	opts = FileserveOptions(two, true, caps, config.CORS{})
 	if opts.Mounts[0].Name != "a" || opts.Mounts[1].Name != "b" {
 		t.Errorf("atRoot must be ignored with two mounts: %+v", opts.Mounts)
 	}
@@ -434,7 +434,7 @@ func TestHandlerAccessAndPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	caps := route.Capabilities{AllowUpload: true, AllowDelete: true, AllowSearch: true, AllowArchive: true}
-	fh, err := fileserve.New(FileserveOptions([]route.Mount{{Name: "data", Dir: dir}}, false, caps))
+	fh, err := fileserve.New(FileserveOptions([]route.Mount{{Name: "data", Dir: dir}}, false, caps, config.CORS{}))
 	if err != nil {
 		t.Fatal(err)
 	}

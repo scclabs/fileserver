@@ -709,7 +709,8 @@ func pvcSpecChanged() predicate.Predicate {
 				!slices.Equal(o.Spec.AccessModes, n.Spec.AccessModes) ||
 				!maps.Equal(o.Labels, n.Labels) ||
 				o.Annotations[v1.AnnotationReadOnly] != n.Annotations[v1.AnnotationReadOnly] ||
-				o.Annotations[v1.AnnotationSubPath] != n.Annotations[v1.AnnotationSubPath]
+				o.Annotations[v1.AnnotationSubPath] != n.Annotations[v1.AnnotationSubPath] ||
+				o.Annotations[v1.AnnotationAllowRWO] != n.Annotations[v1.AnnotationAllowRWO]
 		},
 	}
 }

@@ -15,9 +15,10 @@
 
 ```bash
 helm install fileserver oci://ghcr.io/scclabs/charts/fileserver \
-  --version 1.0.0 \
   --namespace fileserver-system --create-namespace \
   --set config.gateway.domain=files.example.com \
+  --set config.gateway.routingMode=Path \
+  --set config.gateway.pathPrefix=/files \
   --set 'httpRoute.parentRefs[0].name=files' \
   --set 'httpRoute.parentRefs[0].namespace=gateway-system'
 ```
@@ -70,17 +71,21 @@ config:
 | `gateway.routingMode` | `Subdomain` | `Subdomain`：`<hostPrefix><name>-<namespace>-<hash>.<domain>`；`Path`：`<domain><pathPrefix>/<namespace>/<name>/` |
 | `gateway.pathPrefix` | `""` | `Path` 模式的公共前缀，如 `/files`（以 `/` 开头、不以 `/` 结尾） |
 | `gateway.allowCustomHostname` | `false` | 是否接受 `spec.hostname`；主机名需同时加入 `httpRoute.extraHostnames` |
+| `gateway.internalHosts` | `[]`（`Path` 模式由 Chart 默认填入 `["*"]`） | `Path` 模式额外接受的内部 `Host` 头（DNS 名、IP 或 `"*"`），支持集群内直连、`port-forward` 与 API Server Proxy |
+| `cors.allowedOrigins` | `[]` | 允许跨域的 Origin 列表（精确地址或单级通配子域 `https://*.example.com`）；为空且 `allowCredentials=false` 时回 `*` |
+| `cors.allowCredentials` | `false` | 是否对命中白名单的 Origin 发送 `Access-Control-Allow-Credentials: true`（开启时必须配置非通配符 `allowedOrigins`） |
+| `cors.maxAge` | `86400` | CORS 预检缓存秒数 |
 | `fileServer.image` | `""` | 后端 Pod 镜像；为空时使用算子镜像（环境变量 `OPERATOR_IMAGE`，Chart 自动注入） |
 | `fileServer.idleTimeout` | `30m` | 后端 Pod 空闲删除时间，可被 `spec.idleTimeout` 覆盖 |
 | `fileServer.hostPrefix` | `files-` | `Subdomain` 模式主机标签前缀（至多 16 个小写字母数字或 `-`） |
-| `fileServer.defaultAuthMode` | `Basic` | 虚拟实例 `pvc-<claim>` 的 `authMode`（`Basic` / `External`） |
+| `fileServer.defaultAuthMode` | `Basic` | 虚拟实例 `pvc-<claim>` 的 `authMode`（`Basic` / `External` / `Kubernetes`） |
 | `fileServer.mountAtRoot` | `false` | 恰好 1 个卷时直接位于 `/` 的全局默认 |
 | `fileServer.capabilities.*` | `allowUpload/Delete/Search/Archive`、`enableCORS: true`，`allowSymlink: false`，`hidden: []` | 默认文件操作与隐藏规则；`allowSymlink: true` 后实例才可开启符号链接 |
 | `fileServer.pod.*` | 空 | 后端 Pod 默认 `resources`、`securityContext`、`nodeSelector`、`tolerations`、`affinity`、`priorityClassName`、`imagePullSecrets`、`terminationGracePeriodSeconds` |
 | `volumeFilter.denyLabels` | `{}` | 命中任一键值的 PVC 永不服务（另外 `fileserver.scclabs.dev/exclude=true` 始终生效） |
 | `volumeFilter.autoExcludeLabels` | `{}` | 命中任一键值的 PVC 不参与自动发现与虚拟实例（另外 `fileserver.scclabs.dev/auto-expose=false` 始终生效） |
 | `dataPlane.defaultExecutionMode` | `Auto` | 未设置 `spec.executionMode` 的实例及虚拟实例的执行模式：`Auto` / `Shared` / `IsolatedPod` |
-| `dataPlane.sharedPools[]` | `[]` | 共享存储池：`name`（唯一）、`csiDriver`（匹配 PV `spec.csi.driver`）、`volumeAttributes`（须全部相等）、`pathAttribute`（存放卷目录的属性名，为空用 PV 名）、`mountPath`（路由器内的挂载点，绝对路径且非 `/`） |
+| `dataPlane.sharedPools[]` | `[]` | 共享存储池：`name`（唯一）、`csiDriver`（匹配 PV `spec.csi.driver`）、`volumeAttributes`（须全部相等）、`pathAttribute`（存放卷目录的属性名，为空用 PV 名）、`stripPathPrefix`（可选，剥离如 CephFS `/volumes/csi` 的前导绝对路径前缀）、`mountPath`（路由器内的挂载点，绝对路径且非 `/`） |
 | `externalAuth.verifyURL` | `""` | forward-auth 服务基址（http/https，无查询串）；为空时 `External` 实例 fail-closed |
 | `externalAuth.verifyPath` | `/` | 追加到 `verifyURL` 的路径 |
 | `externalAuth.timeout` | `5s` | 单次校验超时，超时返回 503 |
@@ -88,6 +93,7 @@ config:
 | `externalAuth.forwardHeaders` | `[Authorization, Cookie, X-Api-Key]` | 从客户端请求转发给鉴权服务的头 |
 | `externalAuth.passResponseHeaders` | `[]` | 校验成功时从鉴权响应传给后端的头（如用户名），客户端同名头会被删除 |
 | `externalAuth.cacheTTL` | `5s` | 成功结果缓存时间（`0s` 关闭，最大 `5m`） |
+| `kubernetesAuth.cacheTTL` | `15s` | `Kubernetes` 模式 `TokenReview` + `SubjectAccessReview` 成功结果缓存时间（`0s` 关闭，最大 `5m`） |
 | `networkPolicy.enabled` | `false` | 为每个后端 Pod 创建只允许路由器访问的 `NetworkPolicy` |
 | `networkPolicy.routerNamespace` / `routerPodLabels` | Chart 自动填入 Release 命名空间与算子 Pod 选择标签 | 允许访问后端 Pod 的路由器 Pod；启用时必填 |
 | `networkPolicy.egressPolicy` | `DenyAll` | 后端 Pod 出站策略：`DenyAll` 或 `AllowAll` |
@@ -105,7 +111,7 @@ config:
 | `router.port` | `8082` | 路由器容器端口（`--router-bind-address`） |
 | `router.wakeTimeout` | `90s` | 请求等待后端 Pod 就绪的时间（`--wake-timeout`） |
 | `router.service.*` | `type: ClusterIP`, `port: 80`, `annotations: {}` | 路由器 Service |
-| `router.extraVolumes` / `extraVolumeMounts` | `[]` | 挂载到算子容器的共享存储池 |
+| `router.extraVolumes` / `extraVolumeMounts` | `[]` | 挂载到算子容器的共享存储池（多副本挂载 NFSv3 共享池时，建议通过带 `mountOptions: [lookupcache=positive]` 的 PV 挂载以避免新建目录在跨副本读时的负缓存延迟） |
 | `httpRoute.enabled` | `true` | 是否渲染 `HTTPRoute`（需同时设置 `config.gateway.domain`） |
 | `httpRoute.parentRefs` | `[]` | 父 `Gateway` 引用（`name`、`namespace`、`sectionName`） |
 | `httpRoute.extraHostnames` | `[]` | 额外主机名，如允许的 `spec.hostname` |

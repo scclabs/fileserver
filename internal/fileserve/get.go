@@ -17,25 +17,30 @@ limitations under the License.
 package fileserve
 
 import (
-	"archive/zip"
 	"bufio"
+	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html/template"
-	"io"
 	"io/fs"
 	"mime"
 	"net/http"
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-const maxSearchResults = 1000
+const (
+	defaultListLimit = 200
+	maxListLimit     = 1000
+	maxSearchScan    = 10000
+)
 
 var bufioPool = sync.Pool{New: func() any {
 	return bufio.NewWriterSize(nil, 32<<10)
@@ -46,36 +51,113 @@ type Entry struct {
 	Name    string    `json:"name"`
 	IsDir   bool      `json:"isDir"`
 	Size    int64     `json:"size"`
+	Mode    string    `json:"mode,omitempty"`
 	ModTime time.Time `json:"modTime"`
+	ETag    string    `json:"etag,omitempty"`
 }
 
-type listing struct {
-	Entries []Entry `json:"entries"`
+// ListingResponse is the JSON body of directory listings and searches.
+type ListingResponse struct {
+	Path       string  `json:"path,omitempty"`
+	Entries    []Entry `json:"entries"`
+	Truncated  bool    `json:"truncated"`
+	NextCursor string  `json:"nextCursor,omitempty"`
 }
 
-type query struct {
-	json, zip bool
+type listParams struct {
+	asJSON    bool
+	asZip     bool
+	download  bool
 	q         string
 	hasQ      bool
+	limit     int
+	offset    int
+	sortBy    string
+	sortDesc  bool
+	hasLimit  bool
+	hasCursor bool
 }
 
-func parseQuery(r *http.Request) query {
-	if r.URL.RawQuery == "" {
-		return query{}
+func wantsJSON(r *http.Request, v url.Values) bool {
+	if _, ok := v["json"]; ok {
+		return true
 	}
+	if strings.EqualFold(v.Get("format"), "json") {
+		return true
+	}
+	accept := r.Header.Get("Accept")
+	if accept == "" {
+		return false
+	}
+	jsonIdx := strings.Index(strings.ToLower(accept), "application/json")
+	if jsonIdx < 0 {
+		return false
+	}
+	htmlIdx := strings.Index(strings.ToLower(accept), "text/html")
+	return htmlIdx < 0 || jsonIdx < htmlIdx
+}
+
+func parseListParams(r *http.Request) (listParams, error) {
 	v := r.URL.Query()
-	var q query
-	_, q.json = v["json"]
-	_, q.zip = v["zip"]
-	q.q, q.hasQ = strings.TrimSpace(v.Get("q")), v.Has("q")
-	if q.q == "" {
-		q.hasQ = false
+	p := listParams{
+		asJSON: wantsJSON(r, v),
+		limit:  defaultListLimit,
+		sortBy: "name",
 	}
-	return q
+	_, p.asZip = v["zip"]
+	if d := v.Get("download"); d == "1" || strings.EqualFold(d, "true") {
+		p.download = true
+	}
+	if v.Has("q") {
+		p.q = strings.TrimSpace(v.Get("q"))
+		p.hasQ = p.q != ""
+	}
+	if rawLimit := strings.TrimSpace(v.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 || n > maxListLimit {
+			return p, fmt.Errorf("limit must be between 1 and %d", maxListLimit)
+		}
+		p.limit = n
+		p.hasLimit = true
+	}
+	if rawCursor := strings.TrimSpace(v.Get("cursor")); rawCursor != "" {
+		b, err := base64.RawURLEncoding.DecodeString(rawCursor)
+		if err != nil {
+			return p, fmt.Errorf("invalid cursor")
+		}
+		off, err := strconv.Atoi(string(b))
+		if err != nil || off < 0 {
+			return p, fmt.Errorf("invalid cursor")
+		}
+		p.offset = off
+		p.hasCursor = true
+	}
+	if sb := strings.ToLower(strings.TrimSpace(v.Get("sort"))); sb != "" {
+		switch sb {
+		case "name", "size", "mtime":
+			p.sortBy = sb
+		default:
+			return p, fmt.Errorf("sort must be name, size, or mtime")
+		}
+	}
+	if ord := strings.ToLower(strings.TrimSpace(v.Get("order"))); ord != "" {
+		switch ord {
+		case "asc":
+			p.sortDesc = false
+		case "desc":
+			p.sortDesc = true
+		default:
+			return p, fmt.Errorf("order must be asc or desc")
+		}
+	}
+	return p, nil
+}
+
+func encodeCursor(offset int) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(offset)))
 }
 
 func etagFor(fi fs.FileInfo) string {
-	// Same heuristic as golang.org/x/net/webdav so PUT and GET agree.
 	return fmt.Sprintf(`"%x%x"`, fi.ModTime().UnixNano(), fi.Size())
 }
 
@@ -92,46 +174,46 @@ func (h *Handler) serveGet(w http.ResponseWriter, r *http.Request, m *mount, sub
 		httpError(w, err)
 		return
 	}
+	p, err := parseListParams(r)
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, CodeInvalidArgument, err.Error())
+		return
+	}
 	if !fi.IsDir() {
 		if !fi.Mode().IsRegular() {
-			httpStatus(w, http.StatusNotFound)
+			WriteError(w, http.StatusNotFound, CodeNotFound, "not found")
 			return
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("ETag", etagFor(fi))
+		if p.download {
+			w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": fi.Name()}))
+		}
 		http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 		return
 	}
 
-	q := parseQuery(r)
-	external := h.davPrefix(m, base) + sub
+	external := h.mountPrefix(m, base) + sub
+	displayPath := externalDisplayPath(h, m, sub)
+	if !strings.HasSuffix(displayPath, "/") {
+		displayPath += "/"
+	}
 	switch {
-	case q.zip:
-		if !h.caps.AllowArchive {
-			httpStatus(w, http.StatusForbidden)
-			return
-		}
-		name := m.name
-		if rel != "." {
-			name = path.Base(rel)
-		}
-		if name == "" {
-			name = "archive"
-		}
-		h.serveZip(w, r, name, []zipSource{{m: m, rel: rel}})
+	case p.asZip:
+		h.serveArchiveGet(w, r, m, sub)
 		return
-	case q.hasQ:
+	case p.hasQ:
 		if !h.caps.AllowSearch {
-			httpStatus(w, http.StatusForbidden)
+			WriteError(w, http.StatusForbidden, CodeForbidden, "search is disabled")
 			return
 		}
 		entries := make([]Entry, 0, 16)
-		m.search(r.Context(), rel, "", strings.ToLower(q.q), &entries)
-		h.renderListing(w, r, q.json, external, entries, false)
+		scanTruncated := m.search(r.Context(), rel, "", strings.ToLower(p.q), &entries, maxSearchScan)
+		h.renderListing(w, r, p, external, displayPath, entries, scanTruncated, false)
 		return
 	}
-	if !slash && !q.json {
+	if !slash && !p.asJSON {
 		redirectSlash(w, r, external)
 		return
 	}
@@ -148,13 +230,19 @@ func (h *Handler) serveGet(w http.ResponseWriter, r *http.Request, m *mount, sub
 		}
 		entries = append(entries, entryOf(v.Name(), v))
 	}
-	h.renderListing(w, r, q.json, external, entries, rel != "." || !h.mountAtRoot)
+	h.renderListing(w, r, p, external, displayPath, entries, false, rel != "." || !h.mountAtRoot)
 }
 
 func entryOf(name string, fi fs.FileInfo) Entry {
-	e := Entry{Name: name, IsDir: fi.IsDir(), ModTime: fi.ModTime().UTC()}
+	e := Entry{
+		Name:    name,
+		IsDir:   fi.IsDir(),
+		Mode:    formatMode(fi.Mode()),
+		ModTime: fi.ModTime().UTC(),
+	}
 	if !e.IsDir {
 		e.Size = fi.Size()
+		e.ETag = etagFor(fi)
 	}
 	return e
 }
@@ -169,37 +257,37 @@ func redirectSlash(w http.ResponseWriter, r *http.Request, external string) {
 }
 
 func (h *Handler) serveVirtualGet(w http.ResponseWriter, r *http.Request, base string, slash bool) {
-	q := parseQuery(r)
+	p, err := parseListParams(r)
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, CodeInvalidArgument, err.Error())
+		return
+	}
 	external := base + "/"
 	switch {
-	case q.zip:
-		if !h.caps.AllowArchive {
-			httpStatus(w, http.StatusForbidden)
-			return
-		}
-		srcs := make([]zipSource, 0, len(h.mounts))
-		for _, m := range h.mounts {
-			srcs = append(srcs, zipSource{m: m, rel: ".", prefix: m.name + "/"})
-		}
-		h.serveZip(w, r, "archive", srcs)
+	case p.asZip:
+		h.serveVirtualArchiveGet(w, r)
 		return
-	case q.hasQ:
+	case p.hasQ:
 		if !h.caps.AllowSearch {
-			httpStatus(w, http.StatusForbidden)
+			WriteError(w, http.StatusForbidden, CodeForbidden, "search is disabled")
 			return
 		}
 		entries := make([]Entry, 0, 16)
-		lq := strings.ToLower(q.q)
+		lq := strings.ToLower(p.q)
+		scanTruncated := false
 		for _, m := range h.mounts {
 			if r.Context().Err() != nil {
 				break
 			}
-			m.search(r.Context(), ".", m.name+"/", lq, &entries)
+			if m.search(r.Context(), ".", m.name+"/", lq, &entries, maxSearchScan) {
+				scanTruncated = true
+				break
+			}
 		}
-		h.renderListing(w, r, q.json, external, entries, false)
+		h.renderListing(w, r, p, external, "/", entries, scanTruncated, false)
 		return
 	}
-	if !slash && base != "" && !q.json {
+	if !slash && base != "" && !p.asJSON {
 		redirectSlash(w, r, external)
 		return
 	}
@@ -207,14 +295,17 @@ func (h *Handler) serveVirtualGet(w http.ResponseWriter, r *http.Request, base s
 	for _, m := range h.mounts {
 		entries = append(entries, entryOf(m.name, m.rootInfo()))
 	}
-	h.renderListing(w, r, q.json, external, entries, false)
+	h.renderListing(w, r, p, external, "/", entries, false, false)
 }
 
-// search appends entries whose base name contains lq (lower-cased) below rel.
-func (m *mount) search(ctx context.Context, rel, prefix, lq string, out *[]Entry) {
-	if len(*out) >= maxSearchResults || ctx.Err() != nil {
-		return
+// search appends entries whose base name matches lq (substring or glob when
+// lq contains '*', '?', or '[') below rel. It reports true if scanLimit was hit.
+func (m *mount) search(ctx context.Context, rel, prefix, lq string, out *[]Entry, scanLimit int) bool {
+	if len(*out) >= scanLimit || ctx.Err() != nil {
+		return len(*out) >= scanLimit
 	}
+	isGlob := strings.ContainsAny(lq, "*?[")
+	truncated := false
 	_ = fs.WalkDir(m.root.FS(), rel, func(p string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -246,7 +337,14 @@ func (m *mount) search(ctx context.Context, rel, prefix, lq string, out *[]Entry
 				return nil
 			}
 		}
-		if !strings.Contains(strings.ToLower(d.Name()), lq) {
+		lowerName := strings.ToLower(d.Name())
+		matched := false
+		if isGlob {
+			if ok, _ := path.Match(lq, lowerName); ok {
+				matched = true
+			}
+		}
+		if !matched && !strings.Contains(lowerName, lq) {
 			return nil
 		}
 		if fi == nil {
@@ -258,114 +356,62 @@ func (m *mount) search(ctx context.Context, rel, prefix, lq string, out *[]Entry
 		if rel != "." {
 			name = strings.TrimPrefix(p, rel+"/")
 		}
-		*out = append(*out, entryOf(prefix+name, fi))
-		if len(*out) >= maxSearchResults {
+		if len(*out) >= scanLimit {
+			truncated = true
 			return fs.SkipAll
 		}
+		*out = append(*out, entryOf(prefix+name, fi))
 		return nil
 	})
+	return truncated
 }
 
-type zipSource struct {
-	m      *mount
-	rel    string
-	prefix string
-}
-
-func (h *Handler) serveZip(w http.ResponseWriter, r *http.Request, name string, srcs []zipSource) {
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name + ".zip"}))
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
-	bw := bufioPool.Get().(*bufio.Writer)
-	bw.Reset(w)
-	defer func() {
-		bw.Reset(nil)
-		bufioPool.Put(bw)
-	}()
-	zw := zip.NewWriter(bw)
-	bp := bufPool.Get().(*[]byte)
-	defer bufPool.Put(bp)
-	ctx := r.Context()
-	for _, s := range srcs {
-		if err := s.m.writeZip(ctx.Err, zw, s.rel, s.prefix, *bp); err != nil {
-			return // abort the stream; the client sees a truncated archive
-		}
-	}
-	if err := zw.Close(); err == nil {
-		_ = bw.Flush()
-	}
-}
-
-func (m *mount) writeZip(ctxErr func() error, zw *zip.Writer, rel, prefix string, buf []byte) error {
-	return fs.WalkDir(m.root.FS(), rel, func(p string, d fs.DirEntry, err error) error {
-		if cerr := ctxErr(); cerr != nil {
-			return cerr
-		}
-		if err != nil {
-			if d != nil && d.IsDir() {
-				return fs.SkipDir
+func sortEntries(entries []Entry, sortBy string, desc bool) {
+	slices.SortFunc(entries, func(a, b Entry) int {
+		if a.IsDir != b.IsDir {
+			if a.IsDir {
+				return -1
 			}
-			return nil
+			return 1
 		}
-		if p == rel {
-			return nil
+		var c int
+		switch sortBy {
+		case "size":
+			c = cmp.Compare(a.Size, b.Size)
+		case "mtime":
+			c = a.ModTime.Compare(b.ModTime)
+		default:
+			c = strings.Compare(a.Name, b.Name)
 		}
-		if m.isHiddenName(d.Name()) {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
+		if c == 0 {
+			c = strings.Compare(a.Name, b.Name)
 		}
-		name := p
-		if rel != "." {
-			name = strings.TrimPrefix(p, rel+"/")
+		if desc {
+			return -c
 		}
-		name = prefix + name
-		if d.IsDir() {
-			fi, err := d.Info()
-			if err != nil {
-				return fs.SkipDir
-			}
-			_, err = zw.CreateHeader(&zip.FileHeader{Name: name + "/", Modified: fi.ModTime()})
-			return err
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			if !m.caps.AllowSymlink {
-				return nil
-			}
-			if err := m.check(p); err != nil {
-				return nil
-			}
-		}
-		if !d.Type().IsRegular() && d.Type()&fs.ModeSymlink == 0 {
-			return nil
-		}
-		f, err := m.root.Open(p)
-		if err != nil {
-			return nil
-		}
-		defer func() { _ = f.Close() }()
-		fi, err := f.Stat()
-		if err != nil || !fi.Mode().IsRegular() {
-			return nil // symlinked directories and specials are skipped
-		}
-		hdr, err := zip.FileInfoHeader(fi)
-		if err != nil {
-			return err
-		}
-		hdr.Name = name
-		hdr.Method = zip.Deflate
-		zf, err := zw.CreateHeader(hdr)
-		if err != nil {
-			return err
-		}
-		_, err = io.CopyBuffer(writerOnly{zf}, f, buf)
-		return err
+		return c
 	})
 }
+
+func (m *mount) rootInfo() fs.FileInfo {
+	fi, err := m.root.Stat(".")
+	if err != nil {
+		return virtualDirInfo{name: m.name}
+	}
+	return virtualDirInfo{name: m.name, mod: fi.ModTime()}
+}
+
+type virtualDirInfo struct {
+	name string
+	mod  time.Time
+}
+
+func (d virtualDirInfo) Name() string       { return d.name }
+func (d virtualDirInfo) Size() int64        { return 0 }
+func (d virtualDirInfo) Mode() fs.FileMode  { return fs.ModeDir | 0o555 }
+func (d virtualDirInfo) ModTime() time.Time { return d.mod }
+func (d virtualDirInfo) IsDir() bool        { return true }
+func (d virtualDirInfo) Sys() any           { return nil }
 
 var listingTmpl = template.Must(template.New("listing").Parse(`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -386,25 +432,39 @@ type listingRow struct {
 	Size            int64
 }
 
-func (h *Handler) renderListing(w http.ResponseWriter, r *http.Request, asJSON bool, external string, entries []Entry, parent bool) {
-	slices.SortFunc(entries, func(a, b Entry) int {
-		if a.IsDir != b.IsDir {
-			if a.IsDir {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.Name, b.Name)
-	})
+func (h *Handler) renderListing(
+	w http.ResponseWriter, r *http.Request, p listParams,
+	external, displayPath string, entries []Entry, scanTruncated, parent bool,
+) {
+	sortEntries(entries, p.sortBy, p.sortDesc)
 	w.Header().Set("Cache-Control", "no-cache")
-	if asJSON {
+	if p.asJSON {
+		page := entries
+		truncated := scanTruncated
+		nextCursor := ""
+		if p.offset >= len(entries) {
+			page = []Entry{}
+		} else {
+			page = entries[p.offset:]
+			if len(page) > p.limit {
+				page = page[:p.limit]
+				truncated = true
+				nextCursor = encodeCursor(p.offset + p.limit)
+			}
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if r.Method == http.MethodHead {
 			return
 		}
 		bw := bufioPool.Get().(*bufio.Writer)
 		bw.Reset(w)
-		_ = json.NewEncoder(bw).Encode(listing{Entries: entries})
+		_ = json.NewEncoder(bw).Encode(ListingResponse{
+			Path:       displayPath,
+			Entries:    page,
+			Truncated:  truncated,
+			NextCursor: nextCursor,
+		})
 		_ = bw.Flush()
 		bw.Reset(nil)
 		bufioPool.Put(bw)
@@ -427,12 +487,12 @@ func (h *Handler) renderListing(w http.ResponseWriter, r *http.Request, asJSON b
 	}
 	data.Rows = make([]listingRow, 0, len(entries))
 	for _, e := range entries {
-		p := dir + e.Name
+		ep := dir + e.Name
 		if e.IsDir {
-			p += "/"
+			ep += "/"
 		}
 		data.Rows = append(data.Rows, listingRow{
-			Href:  (&url.URL{Path: p}).EscapedPath(),
+			Href:  (&url.URL{Path: ep}).EscapedPath(),
 			Name:  e.Name,
 			IsDir: e.IsDir,
 			Size:  e.Size,

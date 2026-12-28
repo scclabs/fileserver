@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"hash"
@@ -36,10 +37,14 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
+	"github.com/scclabs/fileserver/internal/fileserve"
 	"github.com/scclabs/fileserver/internal/route"
 )
 
@@ -416,7 +421,7 @@ func (f *forwardAuth) cacheKey(cfgVer uint64, ea *config.ExternalAuth, rt *route
 	writeHashField(h, r.Method)
 	writeHashField(h, r.URL.RequestURI())
 	for _, name := range ea.ForwardHeaders {
-		for _, v := range r.Header.Values(name) {
+		for _, v := range forwardHeaderValues(r, name) {
 			writeHashField(h, name)
 			writeHashField(h, v)
 		}
@@ -469,7 +474,7 @@ func (f *forwardAuth) doVerify(ctx context.Context, ea *config.ExternalAuth, rt 
 		return nil, http.StatusServiceUnavailable, []byte("auth service misconfigured\n")
 	}
 	for _, name := range ea.ForwardHeaders {
-		for _, v := range r.Header.Values(name) {
+		for _, v := range forwardHeaderValues(r, name) {
 			req.Header.Add(name, v)
 		}
 	}
@@ -510,4 +515,210 @@ func (f *forwardAuth) doVerify(ctx context.Context, ea *config.ExternalAuth, rt 
 	default:
 		return nil, http.StatusServiceUnavailable, []byte("auth service failed\n")
 	}
+}
+
+// kubeAuth verifies Bearer tokens via Kubernetes TokenReview and
+// SubjectAccessReview against the mounted PVCs.
+type kubeAuth struct {
+	sf     singleflight.Group
+	shards [authCacheShards]kubeAuthShard
+}
+
+type kubeAuthShard struct {
+	mu    sync.RWMutex
+	cache map[[32]byte]time.Time
+}
+
+type kubeVerifyResult struct {
+	status int
+	code   string
+	msg    string
+}
+
+func newKubeAuth() *kubeAuth {
+	k := &kubeAuth{}
+	for i := range k.shards {
+		k.shards[i].cache = make(map[[32]byte]time.Time)
+	}
+	return k
+}
+
+func (k *kubeAuth) cacheShard(key [32]byte) *kubeAuthShard {
+	return &k.shards[key[0]%authCacheShards]
+}
+
+func (k *kubeAuth) getCache(key [32]byte, now time.Time) bool {
+	s := k.cacheShard(key)
+	s.mu.RLock()
+	until, ok := s.cache[key]
+	s.mu.RUnlock()
+	return ok && now.Before(until)
+}
+
+func (k *kubeAuth) putCache(key [32]byte, until, now time.Time) {
+	s := k.cacheShard(key)
+	s.mu.Lock()
+	if len(s.cache) >= maxAuthPerShard {
+		for ck, exp := range s.cache {
+			if !now.Before(exp) {
+				delete(s.cache, ck)
+			}
+		}
+		for len(s.cache) >= maxAuthPerShard {
+			for ck := range s.cache {
+				delete(s.cache, ck)
+				break
+			}
+		}
+	}
+	s.cache[key] = until
+	s.mu.Unlock()
+}
+
+func (k *kubeAuth) cacheKey(cfgVer uint64, rt *route.Route, access, token string) [32]byte {
+	h := sha256.New()
+	var verBuf [8]byte
+	binary.LittleEndian.PutUint64(verBuf[:], cfgVer)
+	_, _ = h.Write(verBuf[:])
+	writeHashField(h, rt.Namespace)
+	writeHashField(h, rt.Name)
+	writeHashField(h, rt.Digest)
+	writeHashField(h, access)
+	writeHashField(h, token)
+	var key [32]byte
+	h.Sum(key[:0])
+	return key
+}
+
+func authHeader(r *http.Request) string {
+	if raw := strings.TrimSpace(r.Header.Get("Authorization")); raw != "" {
+		return raw
+	}
+	return strings.TrimSpace(r.Header.Get(fileserve.HeaderProxyAuthorization))
+}
+
+func forwardHeaderValues(r *http.Request, name string) []string {
+	if vals := r.Header.Values(name); len(vals) > 0 {
+		return vals
+	}
+	if strings.EqualFold(name, "Authorization") {
+		return r.Header.Values(fileserve.HeaderProxyAuthorization)
+	}
+	return nil
+}
+
+func basicAuth(r *http.Request) (username, password string, ok bool) {
+	raw := authHeader(r)
+	if len(raw) < 6 || !strings.EqualFold(raw[:6], "Basic ") {
+		return "", "", false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw[6:]))
+	if err != nil {
+		return "", "", false
+	}
+	u, p, found := strings.Cut(string(decoded), ":")
+	if !found {
+		return "", "", false
+	}
+	return u, p, true
+}
+
+func bearerToken(r *http.Request) string {
+	raw := authHeader(r)
+	if len(raw) < 7 || !strings.EqualFold(raw[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(raw[7:])
+}
+
+func (k *kubeAuth) verify(ctx context.Context, cl client.Client, cfgVer uint64, ka *config.KubernetesAuth, rt *route.Route, token, access string) (int, string, string) {
+	if token == "" {
+		return http.StatusUnauthorized, fileserve.CodeUnauthorized, "missing bearer token"
+	}
+	if cl == nil {
+		return http.StatusServiceUnavailable, fileserve.CodeAuthUnavailable, "kubernetes auth unavailable"
+	}
+	var ttl time.Duration
+	if ka != nil && ka.CacheTTL != nil {
+		ttl = ka.CacheTTL.Duration
+	}
+	if ttl > 0 {
+		key := k.cacheKey(cfgVer, rt, access, token)
+		if k.getCache(key, time.Now()) {
+			return 0, "", ""
+		}
+		v, _, _ := k.sf.Do(string(key[:]), func() (any, error) {
+			if k.getCache(key, time.Now()) {
+				return kubeVerifyResult{}, nil
+			}
+			st, code, msg := k.doVerify(context.WithoutCancel(ctx), cl, rt, token, access)
+			if st == 0 {
+				now := time.Now()
+				k.putCache(key, now.Add(ttl), now)
+			}
+			return kubeVerifyResult{status: st, code: code, msg: msg}, nil
+		})
+		res := v.(kubeVerifyResult)
+		return res.status, res.code, res.msg
+	}
+	return k.doVerify(ctx, cl, rt, token, access)
+}
+
+func (k *kubeAuth) doVerify(ctx context.Context, cl client.Client, rt *route.Route, token, access string) (int, string, string) {
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tr := &authenticationv1.TokenReview{
+		Spec: authenticationv1.TokenReviewSpec{Token: token},
+	}
+	if err := cl.Create(vctx, tr); err != nil {
+		return http.StatusServiceUnavailable, fileserve.CodeAuthUnavailable, "token review unavailable"
+	}
+	if !tr.Status.Authenticated {
+		return http.StatusUnauthorized, fileserve.CodeUnauthorized, "invalid bearer token"
+	}
+	var extra map[string]authorizationv1.ExtraValue
+	if len(tr.Status.User.Extra) > 0 {
+		extra = make(map[string]authorizationv1.ExtraValue, len(tr.Status.User.Extra))
+		for ek, ev := range tr.Status.User.Extra {
+			extra[ek] = authorizationv1.ExtraValue(ev)
+		}
+	}
+	verb := "get"
+	if access == accessRW {
+		verb = "update"
+	}
+	claims := make([]string, 0, len(rt.Mounts))
+	seen := map[string]bool{}
+	for _, m := range rt.Mounts {
+		if !seen[m.ClaimName] {
+			seen[m.ClaimName] = true
+			claims = append(claims, m.ClaimName)
+		}
+	}
+	if len(claims) == 0 {
+		claims = []string{""}
+	}
+	for _, claim := range claims {
+		sar := &authorizationv1.SubjectAccessReview{
+			Spec: authorizationv1.SubjectAccessReviewSpec{
+				User:   tr.Status.User.Username,
+				Groups: tr.Status.User.Groups,
+				UID:    tr.Status.User.UID,
+				Extra:  extra,
+				ResourceAttributes: &authorizationv1.ResourceAttributes{
+					Namespace: rt.Namespace,
+					Verb:      verb,
+					Resource:  "persistentvolumeclaims",
+					Name:      claim,
+				},
+			},
+		}
+		if err := cl.Create(vctx, sar); err != nil {
+			return http.StatusServiceUnavailable, fileserve.CodeAuthUnavailable, "authorization review unavailable"
+		}
+		if !sar.Status.Allowed {
+			return http.StatusForbidden, fileserve.CodeForbidden, "forbidden"
+		}
+	}
+	return 0, "", ""
 }

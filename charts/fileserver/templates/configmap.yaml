@@ -5,6 +5,9 @@
 {{- if not $cfg.networkPolicy.routerPodLabels }}
 {{- $_ := set $cfg.networkPolicy "routerPodLabels" (include "fileserver.selectorLabels" . | fromYaml) }}
 {{- end }}
+{{- if and (eq ($cfg.gateway.routingMode | default "Subdomain") "Path") (not $cfg.gateway.internalHosts) }}
+{{- $_ := set $cfg.gateway "internalHosts" (list "*") }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

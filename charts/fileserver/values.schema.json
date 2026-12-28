@@ -197,9 +197,36 @@
             },
             "allowCustomHostname": {
               "type": "boolean"
+            },
+            "internalHosts": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
             }
           },
           "additionalProperties": false
+        },
+        "cors": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowedOrigins": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "allowCredentials": {
+              "type": "boolean"
+            },
+            "maxAge": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         },
         "fileServer": {
           "type": "object",
@@ -218,7 +245,8 @@
               "type": "string",
               "enum": [
                 "Basic",
-                "External"
+                "External",
+                "Kubernetes"
               ]
             },
             "mountAtRoot": {
@@ -399,6 +427,10 @@
                   "pathAttribute": {
                     "type": "string"
                   },
+                  "stripPathPrefix": {
+                    "type": "string",
+                    "pattern": "^(/.*)?$"
+                  },
                   "mountPath": {
                     "type": "string",
                     "pattern": "^/.+"
@@ -441,6 +473,15 @@
                 "type": "string"
               }
             },
+            "cacheTTL": {
+              "type": "string"
+            }
+          }
+        },
+        "kubernetesAuth": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
             "cacheTTL": {
               "type": "string"
             }

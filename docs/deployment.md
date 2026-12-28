@@ -111,7 +111,7 @@ config:
 | `router.port` | `8082` | 路由器容器端口（`--router-bind-address`） |
 | `router.wakeTimeout` | `90s` | 请求等待后端 Pod 就绪的时间（`--wake-timeout`） |
 | `router.service.*` | `type: ClusterIP`, `port: 80`, `annotations: {}` | 路由器 Service |
-| `router.extraVolumes` / `extraVolumeMounts` | `[]` | 挂载到算子容器的共享存储池 |
+| `router.extraVolumes` / `extraVolumeMounts` | `[]` | 挂载到算子容器的共享存储池（多副本挂载 NFSv3 共享池时，建议通过带 `mountOptions: [lookupcache=positive]` 的 PV 挂载以避免新建目录在跨副本读时的负缓存延迟） |
 | `httpRoute.enabled` | `true` | 是否渲染 `HTTPRoute`（需同时设置 `config.gateway.domain`） |
 | `httpRoute.parentRefs` | `[]` | 父 `Gateway` 引用（`name`、`namespace`、`sectionName`） |
 | `httpRoute.extraHostnames` | `[]` | 额外主机名，如允许的 `spec.hostname` |

@@ -338,6 +338,7 @@ func (s *Server) Init() {
 				pr.Out.Header.Del(h)
 			}
 			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del(fileserve.HeaderProxyAuthorization)
 			for _, h := range t.stripPass {
 				pr.Out.Header.Del(h)
 			}
@@ -406,7 +407,9 @@ func (s *Server) match(cfg *config.Config, r *http.Request) (*route.Route, strin
 		if rt := s.Index.LookupHost(host); rt != nil {
 			return rt, ""
 		}
-		if host == cfg.Gateway.Domain || slices.Contains(cfg.Gateway.InternalHosts, host) {
+		if host == cfg.Gateway.Domain ||
+			slices.Contains(cfg.Gateway.InternalHosts, "*") ||
+			slices.Contains(cfg.Gateway.InternalHosts, host) {
 			base := cfg.Gateway.PathBase()
 			p := r.URL.Path
 			if !strings.HasPrefix(p, base+"/") {
@@ -625,7 +628,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, cfg *confi
 		fileserve.WriteError(w, http.StatusTooManyRequests, fileserve.CodeRateLimited, "too many failed logins")
 		return "", nil, false
 	}
-	user, pass, ok := r.BasicAuth()
+	user, pass, ok := basicAuth(r)
 	creds := s.Credentials.GetKey(route.Key{Namespace: rt.Namespace, Name: rt.CredentialsSecret})
 	access := ""
 	if ok && creds != nil {

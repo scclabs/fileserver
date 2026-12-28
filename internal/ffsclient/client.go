@@ -23,6 +23,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -89,6 +90,7 @@ func (e *APIError) ExitCode() int {
 type Client struct {
 	BaseURL      string
 	HostHeader   string
+	AuthHeader   string
 	HTTPClient   *http.Client
 	Username     string
 	Password     string
@@ -133,11 +135,16 @@ func (c *Client) applyHeaders(req *http.Request) {
 	if c.HostHeader != "" {
 		req.Host = c.HostHeader
 	}
+	authHdr := c.AuthHeader
+	if authHdr == "" {
+		authHdr = "Authorization"
+	}
 	switch {
 	case c.BearerToken != "":
-		req.Header.Set("Authorization", "Bearer "+c.BearerToken)
+		req.Header.Set(authHdr, "Bearer "+c.BearerToken)
 	case c.Username != "" || c.Password != "":
-		req.SetBasicAuth(c.Username, c.Password)
+		creds := base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password))
+		req.Header.Set(authHdr, "Basic "+creds)
 	}
 	if c.APIKey != "" {
 		req.Header.Set("X-Api-Key", c.APIKey)

@@ -18,6 +18,7 @@ package router
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -74,6 +75,31 @@ fileServer:
 	// Unlisted foreign host rejected 404.
 	if w := h.do(http.MethodGet, "evil.example.com", "/files/team/docs/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusNotFound {
 		t.Fatalf("foreign host status=%d", w.Code)
+	}
+	// Wildcard internalHosts allows apiserver-proxy / pod IP / port-forward hosts,
+	// and X-Fileserver-Authorization authenticates when Authorization is absent.
+	cfgWild := `
+gateway:
+  domain: files.example.com
+  routingMode: Path
+  pathPrefix: /files
+  internalHosts:
+    - "*"
+fileServer:
+  image: example.com/fs:1
+`
+	hw := newHarness(t, cfgWild)
+	rtw := hw.sharedRoute("docs")
+	rtw.Host = testDomain
+	rtw.PathPrefix = "/files/" + teamNS + "/docs"
+	hw.s.Index.Replace(teamNS, []*route.Route{rtw})
+	req := httptest.NewRequest(http.MethodGet, "http://10.0.0.1:6443/files/team/docs/data/hello.txt", nil)
+	req.Host = "10.0.0.1:6443"
+	req.Header.Set(fileserve.HeaderProxyAuthorization, "Basic "+base64.StdEncoding.EncodeToString([]byte(rwUser+":"+rwPass)))
+	rec := httptest.NewRecorder()
+	hw.s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wildcard + proxy auth status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -168,6 +194,17 @@ func TestKubernetesAuthMode(t *testing.T) {
 	// Bad token -> 401.
 	if w := doReq(http.MethodGet, "/data/?format=json", "", "bad-tok"); w.Code != http.StatusUnauthorized {
 		t.Fatalf("bad token: %d", w.Code)
+	}
+	// RO agent can GET via X-Fileserver-Authorization (apiserver-proxy fallback).
+	{
+		r := httptest.NewRequest(http.MethodGet, "http://"+sharedHost+"/data/?format=json", nil)
+		r.Host = sharedHost
+		r.Header.Set(fileserve.HeaderProxyAuthorization, "Bearer ro-tok")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("ro proxy-auth GET: %d %s", w.Code, w.Body.String())
+		}
 	}
 	// RO agent can GET, cannot PUT.
 	if w := doReq(http.MethodGet, "/data/?format=json", "", "ro-tok"); w.Code != http.StatusOK {

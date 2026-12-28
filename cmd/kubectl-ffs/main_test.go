@@ -484,12 +484,13 @@ fileServer:
 	restCfg := &rest.Config{Host: "https://k8s.local:6443", BearerToken: "tok"}
 
 	for _, tc := range []struct {
-		transport string
-		wantURL   string
+		transport  string
+		wantURL    string
+		wantHeader string
 	}{
-		{"gateway", "https://files.example.com/files/team-a/pvc-data"},
-		{"service", "http://fileserver-router.fileserver-system.svc/files/team-a/pvc-data"},
-		{"apiserver-proxy", "https://k8s.local:6443/api/v1/namespaces/fileserver-system/services/http:fileserver-router:80/proxy/files/team-a/pvc-data"},
+		{"gateway", "https://files.example.com/files/team-a/pvc-data", ""},
+		{"service", "http://fileserver-router.fileserver-system.svc/files/team-a/pvc-data", ""},
+		{"apiserver-proxy", "https://k8s.local:6443/api/v1/namespaces/fileserver-system/services/http:fileserver-router:80/proxy/files/team-a/pvc-data", "X-Fileserver-Authorization"},
 	} {
 		t.Run(tc.transport, func(t *testing.T) {
 			a, _, _ := testCLIApp(cl)
@@ -506,8 +507,9 @@ fileServer:
 			if err != nil {
 				t.Fatal(err)
 			}
-			if fc.BaseURL != tc.wantURL || fc.BearerToken != "tok" {
-				t.Fatalf("got url=%q tok=%q want %q", fc.BaseURL, fc.BearerToken, tc.wantURL)
+			if fc.BaseURL != tc.wantURL || fc.BearerToken != "tok" || fc.AuthHeader != tc.wantHeader {
+				t.Fatalf("got url=%q tok=%q hdr=%q want url=%q hdr=%q",
+					fc.BaseURL, fc.BearerToken, fc.AuthHeader, tc.wantURL, tc.wantHeader)
 			}
 		})
 	}

@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -128,8 +129,9 @@ type Gateway struct {
 	// to the router too (chart httpRoute.extraHostnames).
 	AllowCustomHostname bool `json:"allowCustomHostname,omitempty"`
 	// InternalHosts lists additional Host header values (such as the in-cluster
-	// router Service name) accepted for Path-mode routing, enabling in-cluster
-	// clients and Kubernetes API server Service proxy access.
+	// router Service name, an IP literal, or "*" for any host) accepted for
+	// Path-mode routing, enabling in-cluster clients, port-forward, and
+	// Kubernetes API server Service proxy access.
 	InternalHosts []string `json:"internalHosts,omitempty"`
 }
 
@@ -322,8 +324,12 @@ func validateGateway(c *Config) error {
 		if nh == "" {
 			return fmt.Errorf("parse config: gateway.internalHosts[%d] must not be empty", i)
 		}
-		if errs := validation.IsDNS1123Subdomain(nh); len(errs) > 0 {
-			return fmt.Errorf("parse config: gateway.internalHosts[%d] %q: %s", i, h, strings.Join(errs, "; "))
+		if nh != "*" {
+			if _, ipErr := netip.ParseAddr(nh); ipErr != nil {
+				if errs := validation.IsDNS1123Subdomain(nh); len(errs) > 0 {
+					return fmt.Errorf("parse config: gateway.internalHosts[%d] %q: %s", i, h, strings.Join(errs, "; "))
+				}
+			}
 		}
 		g.InternalHosts[i] = nh
 	}

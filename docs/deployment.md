@@ -71,7 +71,7 @@ config:
 | `gateway.routingMode` | `Subdomain` | `Subdomain`：`<hostPrefix><name>-<namespace>-<hash>.<domain>`；`Path`：`<domain><pathPrefix>/<namespace>/<name>/` |
 | `gateway.pathPrefix` | `""` | `Path` 模式的公共前缀，如 `/files`（以 `/` 开头、不以 `/` 结尾） |
 | `gateway.allowCustomHostname` | `false` | 是否接受 `spec.hostname`；主机名需同时加入 `httpRoute.extraHostnames` |
-| `gateway.internalHosts` | `[]`（`Path` 模式由 Chart 自动填入路由器 Service DNS 名） | `Path` 模式额外接受的内部 `Host` 头，支持集群内直连与 API Server Proxy |
+| `gateway.internalHosts` | `[]`（`Path` 模式由 Chart 默认填入 `["*"]`） | `Path` 模式额外接受的内部 `Host` 头（DNS 名、IP 或 `"*"`），支持集群内直连、`port-forward` 与 API Server Proxy |
 | `cors.allowedOrigins` | `[]` | 允许跨域的 Origin 列表（精确地址或单级通配子域 `https://*.example.com`）；为空且 `allowCredentials=false` 时回 `*` |
 | `cors.allowCredentials` | `false` | 是否对命中白名单的 Origin 发送 `Access-Control-Allow-Credentials: true`（开启时必须配置非通配符 `allowedOrigins`） |
 | `cors.maxAge` | `86400` | CORS 预检缓存秒数 |

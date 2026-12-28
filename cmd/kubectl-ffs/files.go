@@ -37,6 +37,7 @@ import (
 	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/config"
 	"github.com/scclabs/fileserver/internal/ffsclient"
+	"github.com/scclabs/fileserver/internal/fileserve"
 )
 
 func (a *app) dataClient(
@@ -99,6 +100,7 @@ func (a *app) dataClient(
 			}
 			fc.BaseURL = fmt.Sprintf("%s/api/v1/namespaces/%s/services/http:%s:80/proxy%s",
 				strings.TrimRight(restCfg.Host, "/"), a.operatorNS, a.routerService, prefix)
+			fc.AuthHeader = fileserve.HeaderProxyAuthorization
 		default:
 			return nil, usageError{fmt.Errorf(
 				"unsupported transport %q (expected auto, gateway, service, or apiserver-proxy)", transport)}

@@ -124,8 +124,9 @@ config:
     pathPrefix: ""
     # Honour FileServer spec.hostname. Add the hostnames to httpRoute.extraHostnames.
     allowCustomHostname: false
-    # Additional Host header values accepted in Path mode (e.g. in-cluster Service names).
-    # Automatically populated with the router Service DNS names in Path mode when empty.
+    # Additional Host header values accepted in Path mode (DNS names, IP literals,
+    # or "*" for any host). Defaults to ["*"] in Path mode when empty so in-cluster
+    # Service calls, port-forward, and kube-apiserver Service proxy work out of the box.
     internalHosts: []
   cors:
     # Exact origins ("https://console.example.com") or single-level wildcard

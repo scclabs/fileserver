@@ -6,8 +6,7 @@
 {{- $_ := set $cfg.networkPolicy "routerPodLabels" (include "fileserver.selectorLabels" . | fromYaml) }}
 {{- end }}
 {{- if and (eq ($cfg.gateway.routingMode | default "Subdomain") "Path") (not $cfg.gateway.internalHosts) }}
-{{- $svc := include "fileserver.routerName" . }}
-{{- $_ := set $cfg.gateway "internalHosts" (list $svc (printf "%s.%s" $svc .Release.Namespace) (printf "%s.%s.svc" $svc .Release.Namespace) (printf "%s.%s.svc.cluster.local" $svc .Release.Namespace)) }}
+{{- $_ := set $cfg.gateway "internalHosts" (list "*") }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap

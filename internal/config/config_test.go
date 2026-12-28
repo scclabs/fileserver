@@ -249,6 +249,8 @@ gateway:
   pathPrefix: /files
   internalHosts:
     - Fileserver-Router.fileserver-system.svc.
+    - 127.0.0.1
+    - "*"
 cors:
   allowedOrigins:
     - https://console.example.com

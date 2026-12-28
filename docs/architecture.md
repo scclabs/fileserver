@@ -28,7 +28,7 @@ Web UI / Agent (kubectl ffs) ──HTTPS──> Gateway ──(Chart 渲染的�
 | 模式 | 地址 | 匹配方式 |
 |---|---|---|
 | `Subdomain`（默认） | `https://<hostPrefix><name>-<namespace>-<hash>.<domain>/` | 主机名精确匹配；`<hash>` 为 `(namespace, name)` 的 8 位 base32 SHA-256，名称与命名空间按需截断以保证标签不超过 63 字符，`.` 替换为 `-` |
-| `Path`（推荐用于平台与 Agent） | `https://<domain><pathPrefix>/<namespace>/<name>/` | 主机为 `<domain>` 或 `config.gateway.internalHosts`（Chart 自动注入路由器 Service DNS 名）时按前两段路径精确匹配 `(namespace, name)`，不存在即 404；缺少尾部 `/` 时 308 重定向 |
+| `Path`（推荐用于平台与 Agent） | `https://<domain><pathPrefix>/<namespace>/<name>/` | 主机为 `<domain>` 或命中 `config.gateway.internalHosts`（Chart 默认注入 `["*"]` 以兼容集群内直连、`port-forward` 与 API Server Proxy）时按前两段路径精确匹配 `(namespace, name)`，不存在即 404；缺少尾部 `/` 时 308 重定向 |
 | 自定义主机名 | `https://<spec.hostname>/` | 需 `config.gateway.allowCustomHostname: true`，且主机名须加入 Chart `httpRoute.extraHostnames`；多个实例声明同一主机名时最早创建者生效，其余进入 `Failed`（`HostnameConflict`） |
 
 `config.gateway.port` 非 `443` 时 URL 追加 `:<port>`。`config.gateway.domain` 为空时所有显式实例进入 `Failed`（`GatewayUnconfigured`）。

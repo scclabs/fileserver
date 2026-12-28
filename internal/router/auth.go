@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"hash"
@@ -420,7 +421,7 @@ func (f *forwardAuth) cacheKey(cfgVer uint64, ea *config.ExternalAuth, rt *route
 	writeHashField(h, r.Method)
 	writeHashField(h, r.URL.RequestURI())
 	for _, name := range ea.ForwardHeaders {
-		for _, v := range r.Header.Values(name) {
+		for _, v := range forwardHeaderValues(r, name) {
 			writeHashField(h, name)
 			writeHashField(h, v)
 		}
@@ -473,7 +474,7 @@ func (f *forwardAuth) doVerify(ctx context.Context, ea *config.ExternalAuth, rt 
 		return nil, http.StatusServiceUnavailable, []byte("auth service misconfigured\n")
 	}
 	for _, name := range ea.ForwardHeaders {
-		for _, v := range r.Header.Values(name) {
+		for _, v := range forwardHeaderValues(r, name) {
 			req.Header.Add(name, v)
 		}
 	}
@@ -589,8 +590,41 @@ func (k *kubeAuth) cacheKey(cfgVer uint64, rt *route.Route, access, token string
 	return key
 }
 
+func authHeader(r *http.Request) string {
+	if raw := strings.TrimSpace(r.Header.Get("Authorization")); raw != "" {
+		return raw
+	}
+	return strings.TrimSpace(r.Header.Get(fileserve.HeaderProxyAuthorization))
+}
+
+func forwardHeaderValues(r *http.Request, name string) []string {
+	if vals := r.Header.Values(name); len(vals) > 0 {
+		return vals
+	}
+	if strings.EqualFold(name, "Authorization") {
+		return r.Header.Values(fileserve.HeaderProxyAuthorization)
+	}
+	return nil
+}
+
+func basicAuth(r *http.Request) (username, password string, ok bool) {
+	raw := authHeader(r)
+	if len(raw) < 6 || !strings.EqualFold(raw[:6], "Basic ") {
+		return "", "", false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw[6:]))
+	if err != nil {
+		return "", "", false
+	}
+	u, p, found := strings.Cut(string(decoded), ":")
+	if !found {
+		return "", "", false
+	}
+	return u, p, true
+}
+
 func bearerToken(r *http.Request) string {
-	raw := strings.TrimSpace(r.Header.Get("Authorization"))
+	raw := authHeader(r)
 	if len(raw) < 7 || !strings.EqualFold(raw[:7], "Bearer ") {
 		return ""
 	}

@@ -51,7 +51,7 @@
 
 - **精细化 CORS（`config.cors`）**：支持 `allowedOrigins`（精确来源或单级通配符子域 `https://*.example.com`）、`allowCredentials: true`（校验不得与 `*` 或空列表并用）以及完整允许头（含 `X-Api-Key`、`X-Destination`、`X-File-Mode`、`X-Checksum-SHA256`、`X-Expected-Offset`）。
 - **共享池路径前缀剥离（`config.dataPlane.sharedPools[].stripPathPrefix`）**：兼容 CephFS CSI 等在 `volumeAttributes` 中写入绝对路径（如 `/volumes/csi/csi-vol-xxx/...`）的驱动；未配置时仍严格拒绝绝对路径。
-- **`Path` 模式集群内路由（`config.gateway.internalHosts`）**：Chart 在 `Path` 模式下自动注入路由器 Service 的集群内 DNS 名，使集群内直连与 Kubernetes API Server Service Proxy 开箱可用。
+- **`Path` 模式集群内路由（`config.gateway.internalHosts`）与代理鉴权头**：Chart 在 `Path` 模式下默认注入 `internalHosts: ["*"]`，使集群内 Service 直连、`kubectl port-forward` 与 Kubernetes API Server Service Proxy 开箱可用；经 `apiserver-proxy` 转发时 `kubectl-ffs` 通过 `X-Fileserver-Authorization` 传递文件服务凭据，避免与 kubeconfig 鉴权冲突或被 API Server 剥离。
 - **RWO PVC 安全协作**：虚拟实例仅在 PVC 显式标注 `fileserver.scclabs.dev/allow-rwo: "true"` 时纳入 RWO 卷；拉起 `IsolatedPod` 前通过非缓存 `APIReader` 预检同命名空间活跃 Pod，若已被占用立即返回 `409 VOLUME_IN_USE`；配合 `POST /?op=release` 实现传完即放锁。
 - **原生 `Kubernetes` 鉴权模式（`authMode: Kubernetes`）**：验证 `Authorization: Bearer <token>` 的 `TokenReview` + 对各挂载 PVC 的 `SubjectAccessReview`（读查 `get`、写查 `update`），短 TTL 缓存并 fail-closed。
 

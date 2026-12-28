@@ -37,6 +37,11 @@ import (
 	"time"
 )
 
+// HeaderProxyAuthorization carries fileserver credentials when requests pass
+// through a proxy (such as the Kubernetes API server Service proxy) that owns
+// and strips the standard Authorization header.
+const HeaderProxyAuthorization = "X-Fileserver-Authorization"
+
 // Mount is one directory exposed by a Handler.
 type Mount struct {
 	// Name is the path segment under the instance root. "" means the mount is

@@ -74,7 +74,8 @@ type Server struct {
 
 	ready    atomic.Bool
 	shared   *sharedCache
-	activity sync.Map // route.Key -> *activity
+	actMu    sync.Mutex
+	activity map[route.Key]*activity
 	tokens   *tokenCache
 	wake     singleflight.Group
 	limiter  *failureLimiter
@@ -206,15 +207,17 @@ func (c *sharedCache) has(k route.Key) bool {
 
 func (c *sharedCache) closeAll() {
 	c.mu.Lock()
-	all := make([]*sharedEntry, 0, len(c.byKey))
+	var toClose []*sharedEntry
 	for k, e := range c.byKey {
 		c.lru.Remove(e.elem)
 		delete(c.byKey, k)
 		e.dead.Store(true)
-		all = append(all, e)
+		if e.refs.Load() == 0 {
+			toClose = append(toClose, e)
+		}
 	}
 	c.mu.Unlock()
-	for _, e := range all {
+	for _, e := range toClose {
 		e.close()
 	}
 }
@@ -301,6 +304,7 @@ var strippedHeaders = []string{backend.HeaderToken, backend.HeaderAccess, backen
 // Init prepares the server; it must run before serving.
 func (s *Server) Init() {
 	s.shared = newSharedCache(s.MaxSharedHandlers)
+	s.activity = make(map[route.Key]*activity)
 	s.tokens = newTokenCache()
 	s.limiter = newFailureLimiter(10, time.Minute)
 	s.auth = newForwardAuth()
@@ -380,7 +384,7 @@ func (s *Server) onRemove(old *route.Route, removed bool) {
 		s.shared.remove(old.Key, old.Digest, removed)
 	}
 	if removed {
-		s.activity.Delete(old.Key)
+		s.deleteActivity(old.Key)
 	}
 }
 
@@ -633,50 +637,80 @@ func (s *Server) acquireSharedHandler(rt *route.Route) (*sharedEntry, error) {
 	if e, ok := s.shared.acquire(rt.Key, rt.Digest); ok {
 		return e, nil
 	}
-	// Open via singleflight; each caller acquires its own reference.
-	_, err, _ := s.wake.Do("shared/"+rt.String()+"/"+rt.Digest, func() (any, error) {
-		if e, ok := s.shared.acquire(rt.Key, rt.Digest); ok {
-			e.release()
+	for range 3 {
+		// Open via singleflight; each caller acquires its own reference.
+		_, err, _ := s.wake.Do("shared/"+rt.String()+"/"+rt.Digest, func() (any, error) {
+			if e, ok := s.shared.acquire(rt.Key, rt.Digest); ok {
+				e.release()
+				return nil, nil
+			}
+			h, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps))
+			if err != nil {
+				return nil, err
+			}
+			e, ok := s.shared.put(rt, h, func() bool {
+				cur := s.Index.Get(rt.Key)
+				return cur != nil && cur.Digest == rt.Digest
+			})
+			if ok {
+				e.release()
+			}
 			return nil, nil
-		}
-		h, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps))
+		})
 		if err != nil {
 			return nil, err
 		}
-		e, ok := s.shared.put(rt, h, func() bool {
-			cur := s.Index.Get(rt.Key)
-			return cur != nil && cur.Digest == rt.Digest
-		})
-		if ok {
-			e.release()
+		if e, ok := s.shared.acquire(rt.Key, rt.Digest); ok {
+			return e, nil
 		}
-		return nil, nil
-	})
+		cur := s.Index.Get(rt.Key)
+		if cur == nil || cur.Digest != rt.Digest {
+			return nil, errors.New("shared route was removed or updated")
+		}
+	}
+	// Under extreme LRU churn where the freshly opened entry was evicted before
+	// we could acquire it, serve with a single-request uncached handler.
+	h, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps))
 	if err != nil {
 		return nil, err
 	}
-	if e, ok := s.shared.acquire(rt.Key, rt.Digest); ok {
-		return e, nil
-	}
-	return nil, errors.New("shared route was removed or updated")
+	e := &sharedEntry{key: rt.Key, digest: rt.Digest, h: h}
+	e.refs.Store(1)
+	e.dead.Store(true)
+	return e, nil
 }
 
-func (s *Server) activityOf(k route.Key) *activity {
-	if v, ok := s.activity.Load(k); ok {
-		return v.(*activity)
+func (s *Server) beginActivity(k route.Key) *activity {
+	now := time.Now().UnixNano()
+	s.actMu.Lock()
+	if s.activity == nil {
+		s.activity = make(map[route.Key]*activity)
 	}
-	v, _ := s.activity.LoadOrStore(k, &activity{})
-	return v.(*activity)
+	act := s.activity[k]
+	if act == nil {
+		act = &activity{}
+		s.activity[k] = act
+	}
+	act.inflight.Add(1)
+	act.last.Store(now)
+	s.actMu.Unlock()
+	return act
+}
+
+func (s *Server) endActivity(act *activity) {
+	act.last.Store(time.Now().UnixNano())
+	act.inflight.Add(-1)
+}
+
+func (s *Server) deleteActivity(k route.Key) {
+	s.actMu.Lock()
+	delete(s.activity, k)
+	s.actMu.Unlock()
 }
 
 func (s *Server) serveIsolated(w http.ResponseWriter, r *http.Request, cfg *config.Config, rt *route.Route, access, prefix string, pass http.Header) {
-	act := s.activityOf(rt.Key)
-	act.inflight.Add(1)
-	act.last.Store(time.Now().UnixNano())
-	defer func() {
-		act.last.Store(time.Now().UnixNano())
-		act.inflight.Add(-1)
-	}()
+	act := s.beginActivity(rt.Key)
+	defer s.endActivity(act)
 
 	pod, addr, err := s.readyPod(r.Context(), cfg, rt)
 	if err != nil {
@@ -724,14 +758,19 @@ func (s *Server) readyPod(ctx context.Context, cfg *config.Config, rt *route.Rou
 		if pod, addr, ok := s.cachedPod(ctx, key, rt); ok {
 			return pod, addr, nil
 		}
+		cur := s.Index.Get(rt.Key)
+		if cur == nil || !cur.Serving() || cur.Mode != v1.ExecutionModeIsolatedPod || len(cur.Mounts) == 0 || cur.BackendHash != rt.BackendHash {
+			result = "error"
+			return nil, "", errors.New("file server route changed or no longer served")
+		}
 		if s.podNeedsEnsure(ctx, key, rt) {
 			_, err, _ := s.wake.Do("pod/"+rt.String(), func() (any, error) {
 				// Re-check under singleflight with the latest route.
-				cur := s.Index.Get(rt.Key)
-				if cur == nil || !cur.Serving() {
+				latest := s.Index.Get(rt.Key)
+				if latest == nil || !latest.Serving() || latest.Mode != v1.ExecutionModeIsolatedPod || len(latest.Mounts) == 0 {
 					return nil, errors.New("file server no longer served")
 				}
-				return s.Backends.Ensure(context.WithoutCancel(ctx), cfg, cur)
+				return s.Backends.Ensure(context.WithoutCancel(ctx), cfg, latest)
 			})
 			if err != nil && !backend.IsReplacing(err) && !apierrors.IsAlreadyExists(err) {
 				result = "error"
@@ -773,6 +812,19 @@ func (s *Server) cachedPod(ctx context.Context, key types.NamespacedName, rt *ro
 
 // Start serves on addr and flushes activity until ctx ends (manager.Runnable).
 func (s *Server) Run(ctx context.Context, addr string) error {
+	defer func() {
+		if s.shared != nil {
+			s.shared.closeAll()
+		}
+		if s.auth != nil {
+			s.auth.client.CloseIdleConnections()
+		}
+		if s.proxy != nil {
+			if tr, ok := s.proxy.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		}
+	}()
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           s,
@@ -837,19 +889,22 @@ func (s *Server) flushOnce(ctx context.Context) {
 	now := time.Now()
 	staleCutoff := now.Add(-2 * s.FlushInterval).UnixNano()
 	var jobs []flushJob
-	s.activity.Range(func(k, v any) bool {
-		key, act := k.(route.Key), v.(*activity)
+	s.actMu.Lock()
+	for key, act := range s.activity {
+		// Load inflight before last so an endActivity (which stores last before
+		// decrementing inflight) cannot be dropped between the two loads.
+		inflight := act.inflight.Load()
 		last := act.last.Load()
 		flushed := act.flushed.Load()
-		if act.inflight.Load() == 0 && last <= flushed {
+		if inflight == 0 && last <= flushed {
 			if last < staleCutoff {
-				s.activity.CompareAndDelete(key, act)
+				delete(s.activity, key)
 			}
-			return true
+			continue
 		}
 		jobs = append(jobs, flushJob{key: key, act: act})
-		return true
-	})
+	}
+	s.actMu.Unlock()
 	if len(jobs) == 0 {
 		return
 	}

@@ -22,9 +22,3 @@ The exact URL is in .status.url; credentials and wake-up via the CLI:
   kubectl get fileservers.fileserver.scclabs.dev -A
   kubectl ffs list -A
   kubectl ffs creds <name> -n <namespace>
-
-Upgrading from 0.x: remove the per-file-server Deployments, Services,
-HTTPRoutes and auth policies of 0.x with
-
-  kubectl ffs migrate -A --dry-run
-  kubectl ffs migrate -A

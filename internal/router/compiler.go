@@ -50,6 +50,18 @@ type Compiler struct {
 
 // CompileNamespace compiles every explicit and virtual route of ns.
 func CompileNamespace(ctx context.Context, cfg *config.Config, rd client.Reader, ns string) ([]*route.Route, error) {
+	nsObj := &corev1.Namespace{}
+	nsFound := true
+	if err := rd.Get(ctx, types.NamespacedName{Name: ns}, nsObj); err != nil {
+		if apierrors.IsNotFound(err) {
+			nsFound = false
+		} else {
+			return nil, err
+		}
+	}
+	if nsFound && (!nsObj.DeletionTimestamp.IsZero() || nsObj.Status.Phase == corev1.NamespaceTerminating) {
+		return nil, nil
+	}
 	list := &v1.FileServerList{}
 	if err := rd.List(ctx, list, client.InNamespace(ns)); err != nil {
 		return nil, err
@@ -68,14 +80,7 @@ func CompileNamespace(ctx context.Context, cfg *config.Config, rd client.Reader,
 		}
 		out = append(out, r)
 	}
-	nsObj := &corev1.Namespace{}
-	if err := rd.Get(ctx, types.NamespacedName{Name: ns}, nsObj); err != nil {
-		if apierrors.IsNotFound(err) {
-			return out, nil
-		}
-		return nil, err
-	}
-	if nsObj.Labels[v1.LabelAutoFileServer] != "true" || !nsObj.DeletionTimestamp.IsZero() {
+	if !nsFound || nsObj.Labels[v1.LabelAutoFileServer] != "true" {
 		return out, nil
 	}
 	pvcs := &corev1.PersistentVolumeClaimList{}
@@ -206,6 +211,16 @@ func pvChanged(oldObj, newObj client.Object) bool {
 	return false
 }
 
+func namespaceChanged(oldObj, newObj client.Object) bool {
+	if oldObj.GetLabels()[v1.LabelAutoFileServer] != newObj.GetLabels()[v1.LabelAutoFileServer] ||
+		oldObj.GetDeletionTimestamp().IsZero() != newObj.GetDeletionTimestamp().IsZero() {
+		return true
+	}
+	o, ok1 := oldObj.(*corev1.Namespace)
+	n, ok2 := newObj.(*corev1.Namespace)
+	return ok1 && ok2 && o.Status.Phase != n.Status.Phase
+}
+
 func enqueuePVNamespace(q workqueue.TypedRateLimitingInterface[reconcile.Request], obj client.Object) {
 	pv, ok := obj.(*corev1.PersistentVolume)
 	if !ok || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace == "" {
@@ -245,7 +260,9 @@ func (c *Compiler) SetupWithManager(mgr ctrl.Manager) error {
 		})).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(
 			func(_ context.Context, o client.Object) []reconcile.Request { return nsRequest(o.GetName()) }),
-			builder.WithPredicates(predicate.LabelChangedPredicate{})).
+			builder.WithPredicates(predicate.Funcs{
+				UpdateFunc: func(e event.UpdateEvent) bool { return namespaceChanged(e.ObjectOld, e.ObjectNew) },
+			})).
 		Watches(&corev1.PersistentVolume{}, pvHandler, builder.WithPredicates(predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool { return pvChanged(e.ObjectOld, e.ObjectNew) },
 		})).

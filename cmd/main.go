@@ -114,6 +114,10 @@ func main() {
 		setupLog.Error(nil, "Invalid sharding", "shardCount", shardCount, "shardIndex", shardIndex)
 		os.Exit(1)
 	}
+	if wakeTimeout <= 0 {
+		setupLog.Error(nil, "Invalid wake timeout", "wakeTimeout", wakeTimeout)
+		os.Exit(1)
+	}
 
 	// HTTP/2 is disabled unless asked for (Stream Cancellation and Rapid Reset CVEs).
 	var tlsOpts []func(*tls.Config)

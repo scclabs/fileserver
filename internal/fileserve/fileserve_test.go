@@ -938,3 +938,150 @@ func TestSearchRespectsCanceledContext(t *testing.T) {
 		t.Errorf("canceled search returned %v", got)
 	}
 }
+
+func TestSymlinkDotDotToHiddenBlocked(t *testing.T) {
+	tr := newTree(t)
+	mustWrite(t, filepath.Join(tr.data, "secret.key", "sub", "dummy.txt"), "x")
+	mustWrite(t, filepath.Join(tr.data, "secret.key", "leak.txt"), secret)
+	// a -> secret.key/sub, b -> a/../leak.txt. Lexical path.Clean would collapse
+	// a/.. to leak.txt, while the OS kernel resolves a first into secret.key/.
+	mustSymlink(t, "secret.key/sub", filepath.Join(tr.data, "a"))
+	mustSymlink(t, "a/../leak.txt", filepath.Join(tr.data, "b"))
+
+	caps := allCaps()
+	caps.AllowSymlink = true
+	h := newHandler(t, tr, caps)
+
+	for _, method := range []string{"GET", "HEAD", "PROPFIND"} {
+		w := do(h, req{method: method, path: "/data/b", hdr: map[string]string{"Depth": "0"}})
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s /data/b: status=%d want 404 body=%q", method, w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatalf("%s /data/b leaked hidden file content", method)
+		}
+	}
+}
+
+func TestLockOnDisallowedSymlinkReturns404(t *testing.T) {
+	tr := newTree(t)
+	h := newHandler(t, tr, allCaps())
+	lockBody := `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
+	for _, p := range []string{"/data/link-in", "/data/link-out-rel", "/data/link-out-abs"} {
+		w := do(h, req{method: "LOCK", path: p, access: AccessReadWrite, body: lockBody})
+		if w.Code != http.StatusNotFound {
+			t.Errorf("LOCK %s: status=%d want 404 body=%q", p, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestCopyOverwriteRequiresAllowDelete(t *testing.T) {
+	tr := newTree(t)
+	caps := allCaps()
+	caps.AllowDelete = false
+	h := newHandler(t, tr, caps)
+
+	// Copying to a brand-new destination still works with AllowUpload=true, AllowDelete=false.
+	w := do(h, req{
+		method: "COPY", path: "/data/hello.txt", access: AccessReadWrite,
+		hdr: map[string]string{"Destination": "/data/brand-new.txt"},
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("COPY to new path: status=%d body=%q", w.Code, w.Body.String())
+	}
+
+	// Overwriting an existing directory or file via COPY must be denied when AllowDelete=false.
+	w = do(h, req{
+		method: "COPY", path: "/data/hello.txt", access: AccessReadWrite,
+		hdr: map[string]string{"Destination": "/data/sub"},
+	})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("COPY overwrite dir without AllowDelete: status=%d want 403 body=%q", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(tr.data, "sub", "nested.txt")); err != nil {
+		t.Fatalf("existing directory was deleted despite AllowDelete=false: %v", err)
+	}
+}
+
+func TestReaddirPositiveCountContract(t *testing.T) {
+	dir := t.TempDir()
+	// Create several hidden files and one visible file.
+	for i := range 5 {
+		mustWrite(t, filepath.Join(dir, "h"+strconv.Itoa(i)+".key"), "secret")
+	}
+	mustWrite(t, filepath.Join(dir, "visible.txt"), "ok")
+
+	h, err := New(Options{
+		Mounts: []Mount{{Name: "a", Dir: dir}, {Name: "b", Dir: dir}},
+		Caps:   Capabilities{Hidden: []string{"*.key"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	// davFile.Readdir(1) must never return ([], nil); it must skip filtered entries.
+	f, err := h.mounts[0].fs.OpenFile(context.Background(), "/", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	var got []string
+	for {
+		chunk, err := f.Readdir(1)
+		if len(chunk) == 0 && err == nil {
+			t.Fatal("davFile.Readdir(1) returned empty slice with nil error")
+		}
+		for _, fi := range chunk {
+			got = append(got, fi.Name())
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(got, []string{"visible.txt"}) {
+		t.Fatalf("davFile.Readdir(1) = %v, want [visible.txt]", got)
+	}
+
+	// virtualDir.Readdir(1) paginates one mount at a time and terminates with io.EOF.
+	vf, err := h.virtualFS.OpenFile(context.Background(), "/", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vgot []string
+	for {
+		chunk, err := vf.Readdir(1)
+		if len(chunk) > 1 {
+			t.Fatalf("virtualDir.Readdir(1) returned %d entries", len(chunk))
+		}
+		for _, fi := range chunk {
+			vgot = append(vgot, fi.Name())
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(vgot, []string{"a", "b"}) {
+		t.Fatalf("virtualDir.Readdir(1) = %v, want [a b]", vgot)
+	}
+}
+
+func TestPropfindDoesNotMutateRequestHeader(t *testing.T) {
+	tr := newTree(t)
+	h := newHandler(t, tr, allCaps())
+	r := httptest.NewRequest("PROPFIND", "http://example.com/data/", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusMultiStatus {
+		t.Fatalf("status=%d", w.Code)
+	}
+	if got := r.Header.Get("Depth"); got != "" {
+		t.Errorf("PROPFIND mutated caller request Depth header to %q", got)
+	}
+}

@@ -168,7 +168,20 @@ func Compile(ctx context.Context, cfg *config.Config, rd Reader, fs *v1.FileServ
 	if fs.Spec.IdleTimeout != nil && fs.Spec.IdleTimeout.Duration > 0 {
 		r.IdleTimeout = fs.Spec.IdleTimeout.Duration
 	}
-	r.publish(cfg, fs.Spec.Hostname)
+	customHost := ""
+	customHostErr := ""
+	if fs.Spec.Hostname != "" {
+		if !cfg.Gateway.AllowCustomHostname {
+			customHostErr = "spec.hostname requires the platform setting gateway.allowCustomHostname"
+		} else if h, d := strings.TrimSuffix(strings.ToLower(fs.Spec.Hostname), "."), strings.ToLower(cfg.Gateway.Domain); d != "" && (h == d || strings.HasSuffix(h, "."+d)) {
+			// The generated hosts of all file servers live there: a custom
+			// hostname must never shadow one of them.
+			customHostErr = "spec.hostname must not be " + d + " or one of its subdomains"
+		} else {
+			customHost = h
+		}
+	}
+	r.publish(cfg, customHost)
 	if r.AuthMode == v1.AuthModeBasic {
 		if fs.Spec.CredentialsSecretRef != nil {
 			r.CredentialsSecret = fs.Spec.CredentialsSecretRef.Name
@@ -187,17 +200,8 @@ func Compile(ctx context.Context, cfg *config.Config, rd Reader, fs *v1.FileServ
 	if r.Failure == nil && r.AuthMode == v1.AuthModeExternal && !cfg.ExternalAuth.Configured() {
 		r.fail("ExternalAuthUnconfigured", "authMode is External but the platform config sets no externalAuth.verifyURL")
 	}
-	if r.Failure == nil && fs.Spec.Hostname != "" {
-		if !cfg.Gateway.AllowCustomHostname {
-			r.fail("CustomHostnameNotAllowed", "spec.hostname requires the platform setting gateway.allowCustomHostname")
-		} else if h, d := strings.ToLower(fs.Spec.Hostname), strings.ToLower(cfg.Gateway.Domain); d != "" && (h == d || strings.HasSuffix(h, "."+d)) {
-			// The generated hosts of all file servers live there: a custom
-			// hostname must never shadow one of them.
-			r.fail("CustomHostnameNotAllowed", "spec.hostname must not be "+d+" or one of its subdomains")
-		}
-		if r.Failure != nil {
-			r.publish(cfg, "") // a rejected hostname claims no host
-		}
+	if customHostErr != "" {
+		r.fail("CustomHostnameNotAllowed", customHostErr)
 	}
 	if r.Failure == nil && !cfg.Gateway.Published() {
 		r.fail("GatewayUnconfigured", "the platform config sets no gateway.domain")

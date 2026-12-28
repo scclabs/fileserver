@@ -418,10 +418,8 @@ func validateExternalAuth(c *Config) error {
 	}
 	if e.VerifyPath == "" {
 		e.VerifyPath = "/"
-	} else if err := validateHeaderSafe("externalAuth.verifyPath", e.VerifyPath); err != nil {
+	} else if err := validateVerifyPath(e.VerifyPath); err != nil {
 		return err
-	} else if !strings.HasPrefix(e.VerifyPath, "/") || slices.Contains(strings.Split(e.VerifyPath, "/"), "..") {
-		return fmt.Errorf("parse config: externalAuth.verifyPath %q must be an absolute path without dot segments", e.VerifyPath)
 	}
 	if e.Timeout.Duration < 0 {
 		return fmt.Errorf("parse config: externalAuth.timeout must not be negative")
@@ -473,6 +471,17 @@ func validateExternalAuth(c *Config) error {
 }
 
 var headerNameRE = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+func validateVerifyPath(p string) error {
+	if err := validateHeaderSafe("externalAuth.verifyPath", p); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\\?#") ||
+		slices.ContainsFunc(strings.Split(p, "/"), func(s string) bool { return s == "." || s == ".." }) {
+		return fmt.Errorf("parse config: externalAuth.verifyPath %q must be an absolute path without dot segments, query, or fragment", p)
+	}
+	return nil
+}
 
 func validateHeaderName(field, h string) error {
 	if !headerNameRE.MatchString(h) {

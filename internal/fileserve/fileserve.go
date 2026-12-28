@@ -446,16 +446,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rel := relPath(sub)
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		if err := m.check(rel); err != nil {
-			httpError(w, err)
-			return
-		}
-		h.serveGet(w, r, m, sub, slash, base)
+	if err := m.check(rel); err != nil {
+		httpError(w, err)
 		return
 	}
-	if err := m.checkHidden(rel); err != nil {
-		httpError(w, err)
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		h.serveGet(w, r, m, sub, slash, base)
 		return
 	}
 	switch r.Method {
@@ -479,7 +475,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == methodPropfind {
-		if status := normalizeDepth(r); status != 0 {
+		var status int
+		if r, status = normalizeDepth(r); status != 0 {
 			httpStatus(w, status)
 			return
 		}
@@ -512,18 +509,23 @@ func (h *Handler) prepareCopyMove(w http.ResponseWriter, r *http.Request, m *mou
 }
 
 // normalizeDepth rejects infinite-depth PROPFIND (RFC 4918 9.1 allows a 403)
-// and treats a missing Depth header as 1 to bound work per request.
-func normalizeDepth(r *http.Request) int {
+// and treats a missing Depth header as 1 to bound work per request without
+// mutating the caller's Request headers.
+func normalizeDepth(r *http.Request) (*http.Request, int) {
 	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Depth"))) {
 	case "":
-		r.Header.Set("Depth", "1")
+		r2 := new(http.Request)
+		*r2 = *r
+		r2.Header = r.Header.Clone()
+		r2.Header.Set("Depth", "1")
+		return r2, 0
 	case "0", "1":
+		return r, 0
 	case "infinity":
-		return http.StatusForbidden
+		return r, http.StatusForbidden
 	default:
-		return http.StatusBadRequest
+		return r, http.StatusBadRequest
 	}
-	return 0
 }
 
 // serveDAV forwards r to wh with the request path rewritten to prefix+sub so
@@ -643,7 +645,8 @@ func (h *Handler) serveVirtualRoot(w http.ResponseWriter, r *http.Request, base 
 		w.Header().Set("DAV", "1, 2")
 		w.WriteHeader(http.StatusOK)
 	case methodPropfind:
-		if status := normalizeDepth(r); status != 0 {
+		var status int
+		if r, status = normalizeDepth(r); status != 0 {
 			httpStatus(w, status)
 			return
 		}

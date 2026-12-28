@@ -2,6 +2,7 @@
 {{- if not .Values.httpRoute.parentRefs }}
 {{- fail "httpRoute.parentRefs must name the Gateway when config.gateway.domain is set" }}
 {{- end }}
+{{- $domain := trimSuffix "." .Values.config.gateway.domain }}
 {{- $path := eq (.Values.config.gateway.routingMode | default "Subdomain") "Path" }}
 {{- $splitCustom := and $path .Values.config.gateway.pathPrefix .Values.config.gateway.allowCustomHostname .Values.httpRoute.extraHostnames }}
 apiVersion: gateway.networking.k8s.io/v1
@@ -24,9 +25,9 @@ spec:
     {{- toYaml .Values.httpRoute.parentRefs | nindent 4 }}
   hostnames:
     {{- if $path }}
-    - {{ .Values.config.gateway.domain | quote }}
+    - {{ $domain | quote }}
     {{- else }}
-    - {{ printf "*.%s" .Values.config.gateway.domain | quote }}
+    - {{ printf "*.%s" $domain | quote }}
     {{- end }}
     {{- if not $splitCustom }}
     {{- range .Values.httpRoute.extraHostnames }}

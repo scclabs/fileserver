@@ -25,7 +25,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -103,8 +102,9 @@ func (m *mount) checkHidden(rel string) error {
 
 // check enforces hidden patterns and the symlink policy on rel (an os.Root
 // relative name). When AllowSymlink is true, symlink targets are resolved
-// within the root so a symlink cannot bypass hidden patterns. Missing
-// components are not an error here; the subsequent operation reports them.
+// component-by-component within the root (never lexically collapsing sym/..)
+// so a symlink cannot bypass hidden patterns. Missing components are not an
+// error here; the subsequent operation reports them.
 func (m *mount) check(rel string) error {
 	if err := m.checkHidden(rel); err != nil {
 		return err
@@ -112,24 +112,52 @@ func (m *mount) check(rel string) error {
 	if rel == "." {
 		return nil
 	}
-	parts := strings.Split(rel, "/")
-	cur := ""
+	const maxSteps = 4096
+	queue := strings.Split(rel, "/")
+	stack := make([]string, 0, len(queue))
 	links := 0
-	for idx := 0; idx < len(parts); {
-		comp := parts[idx]
+	for steps := 0; len(queue) > 0; steps++ {
+		if steps >= maxSteps {
+			return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+		}
+		comp := queue[0]
+		queue = queue[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			if len(stack) == 0 {
+				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
 		if m.isHiddenName(comp) {
 			return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 		}
 		next := comp
-		if cur != "" {
-			next = cur + "/" + comp
+		if len(stack) > 0 {
+			next = strings.Join(stack, "/") + "/" + comp
 		}
 		fi, err := m.root.Lstat(next)
 		if err != nil {
 			err = mapErr(err)
 			if errors.Is(err, fs.ErrNotExist) {
-				if slices.ContainsFunc(parts[idx+1:], m.isHiddenName) {
-					return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+				depth := len(stack) + 1
+				for _, rem := range queue {
+					switch rem {
+					case "", ".":
+					case "..":
+						depth--
+						if depth < 0 {
+							return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+						}
+					default:
+						if m.isHiddenName(rem) {
+							return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+						}
+						depth++
+					}
 				}
 				return nil
 			}
@@ -150,26 +178,17 @@ func (m *mount) check(rel string) error {
 			if strings.HasPrefix(target, "/") {
 				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 			}
-			resolved := path.Clean(path.Join(cur, target))
-			if resolved == ".." || strings.HasPrefix(resolved, "../") {
+			tParts := strings.Split(target, "/")
+			if len(tParts)+len(queue) > maxPathLen {
 				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 			}
-			rest := parts[idx+1:]
-			if resolved == "." {
-				parts = rest
-			} else {
-				targetParts := strings.Split(resolved, "/")
-				merged := make([]string, 0, len(targetParts)+len(rest))
-				merged = append(merged, targetParts...)
-				merged = append(merged, rest...)
-				parts = merged
-			}
-			cur = ""
-			idx = 0
+			merged := make([]string, 0, len(tParts)+len(queue))
+			merged = append(merged, tParts...)
+			merged = append(merged, queue...)
+			queue = merged
 			continue
 		}
-		cur = next
-		idx++
+		stack = append(stack, comp)
 	}
 	return nil
 }
@@ -248,6 +267,9 @@ func (f *rootFS) OpenFile(_ context.Context, name string, flag int, perm os.File
 }
 
 func (f *rootFS) RemoveAll(_ context.Context, name string) error {
+	if !f.m.caps.AllowDelete {
+		return &fs.PathError{Op: "remove", Path: name, Err: fs.ErrPermission}
+	}
 	rel, err := f.name(name)
 	if err != nil {
 		return err
@@ -291,14 +313,18 @@ type davFile struct {
 }
 
 func (d *davFile) Readdir(count int) ([]fs.FileInfo, error) {
-	infos, err := d.File.Readdir(count)
-	out := infos[:0]
-	for _, fi := range infos {
-		if v, ok := d.m.visible(d.rel, fi); ok {
-			out = append(out, v)
+	for {
+		infos, err := d.File.Readdir(count)
+		out := infos[:0]
+		for _, fi := range infos {
+			if v, ok := d.m.visible(d.rel, fi); ok {
+				out = append(out, v)
+			}
+		}
+		if count <= 0 || len(out) > 0 || err != nil {
+			return out, err
 		}
 	}
-	return out, err
 }
 
 // createAtomic returns a File that writes to a temp file in the target's
@@ -439,7 +465,7 @@ func (d virtualDirInfo) Sys() any           { return nil }
 type virtualDir struct {
 	info     fs.FileInfo
 	children []fs.FileInfo
-	done     bool
+	pos      int
 }
 
 func (d *virtualDir) Close() error                   { return nil }
@@ -449,12 +475,16 @@ func (d *virtualDir) Seek(int64, int) (int64, error) { return 0, nil }
 func (d *virtualDir) Stat() (fs.FileInfo, error)     { return d.info, nil }
 
 func (d *virtualDir) Readdir(count int) ([]fs.FileInfo, error) {
-	if d.done {
-		if count > 0 {
-			return nil, io.EOF
-		}
-		return nil, nil
+	if count <= 0 {
+		out := d.children[d.pos:]
+		d.pos = len(d.children)
+		return out, nil
 	}
-	d.done = true
-	return d.children, nil
+	if d.pos >= len(d.children) {
+		return nil, io.EOF
+	}
+	end := min(d.pos+count, len(d.children))
+	out := d.children[d.pos:end]
+	d.pos = end
+	return out, nil
 }

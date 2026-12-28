@@ -50,6 +50,8 @@ import (
 	"github.com/scclabs/fileserver/internal/router"
 )
 
+const labelTrue = "true"
+
 type clientFactory func(kubeconfig, contextName string) (client.Client, string, error)
 
 type app struct {
@@ -281,7 +283,7 @@ func (a *app) resolve(ctx context.Context, cl client.Client, ns, name string) (*
 	}
 	nsObj := &corev1.Namespace{}
 	err = cl.Get(ctx, types.NamespacedName{Name: ns}, nsObj)
-	if err == nil && nsObj.Labels[v1.LabelAutoFileServer] != "true" {
+	if err == nil && (nsObj.Labels[v1.LabelAutoFileServer] != labelTrue || !nsObj.DeletionTimestamp.IsZero()) {
 		return nil, fmt.Errorf("namespace %s is not labelled %s=true; %s is not served", ns, v1.LabelAutoFileServer, name)
 	}
 	pvc := &corev1.PersistentVolumeClaim{}
@@ -344,26 +346,37 @@ func (a *app) cmdList(ctx context.Context, cl client.Client, ns string, allNS bo
 	}
 	// Virtual per-claim file servers of labelled namespaces.
 	cfg, _ := a.platformConfig(ctx, cl)
-	nsList := &corev1.NamespaceList{}
-	if err := cl.List(ctx, nsList, client.MatchingLabels{v1.LabelAutoFileServer: "true"}); err == nil {
-		for _, n := range nsList.Items {
-			if !*allFlag && n.Name != ns {
-				continue
-			}
-			pvcs := &corev1.PersistentVolumeClaimList{}
-			if err := cl.List(ctx, pvcs, client.InNamespace(n.Name)); err != nil {
-				continue
-			}
-			for i := range pvcs.Items {
-				pvc := &pvcs.Items[i]
-				name := route.VirtualName(pvc.Name)
-				if explicit[pvc.Namespace+"/"+name] || !route.AutoServable(cfg, pvc) {
-					continue
+	var virtualNamespaces []string
+	if *allFlag {
+		nsList := &corev1.NamespaceList{}
+		if err := cl.List(ctx, nsList, client.MatchingLabels{v1.LabelAutoFileServer: labelTrue}); err == nil {
+			for i := range nsList.Items {
+				if nsList.Items[i].DeletionTimestamp.IsZero() {
+					virtualNamespaces = append(virtualNamespaces, nsList.Items[i].Name)
 				}
-				last := orDash(pvc.Annotations[v1.AnnotationLastActive])
-				rows = append(rows, row{pvc.Namespace, name, "virtual", "-", pvc.Name,
-					orDash(config.URLFor(cfg, pvc.Namespace, name, "")), last, "-"})
 			}
+		}
+	} else {
+		nsObj := &corev1.Namespace{}
+		if err := cl.Get(ctx, types.NamespacedName{Name: ns}, nsObj); err == nil &&
+			nsObj.Labels[v1.LabelAutoFileServer] == labelTrue && nsObj.DeletionTimestamp.IsZero() {
+			virtualNamespaces = append(virtualNamespaces, ns)
+		}
+	}
+	for _, vns := range virtualNamespaces {
+		pvcs := &corev1.PersistentVolumeClaimList{}
+		if err := cl.List(ctx, pvcs, client.InNamespace(vns)); err != nil {
+			continue
+		}
+		for i := range pvcs.Items {
+			pvc := &pvcs.Items[i]
+			name := route.VirtualName(pvc.Name)
+			if explicit[pvc.Namespace+"/"+name] || !route.AutoServable(cfg, pvc) {
+				continue
+			}
+			last := orDash(pvc.Annotations[v1.AnnotationLastActive])
+			rows = append(rows, row{pvc.Namespace, name, "virtual", "-", pvc.Name,
+				orDash(config.URLFor(cfg, pvc.Namespace, name, "")), last, "-"})
 		}
 	}
 	slices.SortFunc(rows, func(x, y row) int {
@@ -464,6 +477,10 @@ func (a *app) wake(
 				msg = ": " + c.Message
 			}
 			return nil, fmt.Errorf("FileServer %s/%s failed%s", ns, name, msg)
+		case seen && cur.Status.Phase == v1.FileServerIdle:
+			if c := meta.FindStatusCondition(cur.Status.Conditions, v1.ConditionReady); c != nil && c.Reason == "NoVolumes" {
+				return nil, fmt.Errorf("FileServer %s/%s has no servable volumes", ns, name)
+			}
 		case seen && cur.Status.Phase == v1.FileServerReady:
 			t.fs = cur
 			return t, nil
@@ -486,8 +503,15 @@ func (a *app) waitPod(ctx context.Context, cl client.Client, t *target, timeout 
 		if err != nil {
 			pv = nil
 		}
-		if rt := route.CompileVirtual(cfg, t.pvc, pv); rt != nil && rt.Mode == v1.ExecutionModeShared {
-			return nil // served in-process by the router: no Pod to wait for
+		if rt := route.CompileVirtual(cfg, t.pvc, pv); rt != nil {
+			// The CLI runs outside the operator Pod and does not carry OPERATOR_IMAGE,
+			// so BackendImageUnconfigured is expected when fileServer.image is empty.
+			if rt.Failure != nil && rt.Failure.Reason != "BackendImageUnconfigured" {
+				return fmt.Errorf("virtual FileServer %s/%s failed: %s", t.ns, t.nm, rt.Failure.Message)
+			}
+			if rt.Mode == v1.ExecutionModeShared {
+				return nil // served in-process by the router: no Pod to wait for
+			}
 		}
 	}
 	key := backend.PodKey(route.Key{Namespace: t.ns, Name: t.nm})
@@ -578,8 +602,14 @@ func (a *app) loadCredentials(ctx context.Context, cl client.Client, t *target) 
 		if t.fs.Spec.CredentialsSecretRef != nil {
 			secName = t.fs.Spec.CredentialsSecretRef.Name
 		}
-	} else if err := a.ensureVirtualCredentials(ctx, cl, t); err != nil {
-		return nil, err
+	} else {
+		cfg, _ := a.platformConfig(ctx, cl)
+		if cfg.FileServer.DefaultAuthMode == string(v1.AuthModeExternal) {
+			return nil, fmt.Errorf("virtual FileServer %s/%s uses External authMode and has no Basic Secret", t.ns, t.nm)
+		}
+		if err := a.ensureVirtualCredentials(ctx, cl, t); err != nil {
+			return nil, err
+		}
 	}
 	sec := &corev1.Secret{}
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: t.ns, Name: secName}, sec); err != nil {

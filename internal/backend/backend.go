@@ -283,10 +283,15 @@ func (m *Manager) Ensure(ctx context.Context, cfg *config.Config, r *route.Route
 		return nil, err
 	}
 	podRef := metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: want.Name, UID: want.UID}
+	rollback := func() {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = m.Delete(dctx, want)
+	}
 	if cfg.NetworkPolicy.Enabled {
 		np := networkPolicy(cfg, want, companionName(want.Name, n), podRef)
 		if err := m.Client.Create(ctx, np); err != nil && !apierrors.IsAlreadyExists(err) {
-			_ = m.Delete(ctx, want)
+			rollback()
 			return nil, fmt.Errorf("create backend network policy: %w", err)
 		}
 	}
@@ -299,7 +304,7 @@ func (m *Manager) Ensure(ctx context.Context, cfg *config.Config, r *route.Route
 		Data: map[string][]byte{tokenKey: []byte(Token(m.Seed, want.Namespace, want.Name, n))},
 	}
 	if err := m.Client.Create(ctx, sec); err != nil && !apierrors.IsAlreadyExists(err) {
-		_ = m.Delete(ctx, want)
+		rollback()
 		return nil, fmt.Errorf("create backend token secret: %w", err)
 	}
 	return want, nil

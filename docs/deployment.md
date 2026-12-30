@@ -82,6 +82,12 @@ config:
 | `fileServer.mountAtRoot` | `false` | 恰好 1 个卷时直接位于 `/` 的全局默认 |
 | `fileServer.capabilities.*` | `allowUpload/Delete/Search/Archive`、`enableCORS: true`，`allowSymlink: false`，`hidden: []` | 默认文件操作与隐藏规则；`allowSymlink: true` 后实例才可开启符号链接 |
 | `fileServer.pod.*` | 空 | 后端 Pod 默认 `resources`、`securityContext`、`nodeSelector`、`tolerations`、`affinity`、`priorityClassName`、`imagePullSecrets`、`terminationGracePeriodSeconds` |
+| `autoProvision.enabled` | `false` | 是否按 `namespaceSelector` 自动为匹配命名空间创建默认 `FileServer`（严格 Create-if-Not-Exists，绝不覆盖已有对象） |
+| `autoProvision.name` | `default` | 自动预置的 `FileServer` 名称 |
+| `autoProvision.namespaceSelector` | `null`（默认匹配 `fileserver.scclabs.dev/auto-provision=true`） | 标准 Kubernetes `LabelSelector`（`matchLabels` / `matchExpressions`）；设为 `{}` 匹配所有非系统、非排除命名空间；带 `fileserver.scclabs.dev/auto-provision=false` 的命名空间始终退出 |
+| `autoProvision.excludeNamespaces` | `[]` | 额外排除的命名空间列表（`kube-system`、`kube-public`、`kube-node-lease` 及算子命名空间始终内置排除） |
+| `autoProvision.onlyWhenPVCsExist` | `true` | 惰性创建：仅当命名空间出现至少一个可自动发现的 PVC 时才创建 `FileServer` |
+| `autoProvision.template.*` | 空（继承全局默认） | 首次创建时写入的初始 `authMode`、`executionMode`、`idleTimeout`、`mountAtRoot`（仅可为 `false` 或 `null`） |
 | `volumeFilter.denyLabels` | `{}` | 命中任一键值的 PVC 永不服务（另外 `fileserver.scclabs.dev/exclude=true` 始终生效） |
 | `volumeFilter.autoExcludeLabels` | `{}` | 命中任一键值的 PVC 不参与自动发现与虚拟实例（另外 `fileserver.scclabs.dev/auto-expose=false` 始终生效） |
 | `dataPlane.defaultExecutionMode` | `Auto` | 未设置 `spec.executionMode` 的实例及虚拟实例的执行模式：`Auto` / `Shared` / `IsolatedPod` |
@@ -153,7 +159,7 @@ ClusterRole 遵循最小权限：
 | `secrets` | `get/list/watch/create`（凭据、后端令牌与种子 Secret） |
 | `networkpolicies` | `create` |
 | `events`（`""` 与 `events.k8s.io`） | `create/patch` |
-| `fileservers` | `get/list/watch`；`fileservers/status` `get/update/patch` |
+| `fileservers` | `get/list/watch/create`（自动预置默认实例）；`fileservers/status` `get/update/patch` |
 | `tokenreviews`、`subjectaccessreviews` | `create`（`--metrics-secure=true`） |
 
 命名空间级 `Role`（Release 命名空间内）仅授予 `configmaps`（`get/list/watch`），开启 `leaderElection` 时附带 `leases` 与 `events`。不需要任何 Gateway API、Deployment、Service 或 `pods/log` 权限。

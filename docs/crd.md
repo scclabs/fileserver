@@ -100,6 +100,8 @@ CRD 内置 CEL 准入校验，在 `kubectl apply` 阶段拦截：
 |---|---|---|
 | `fileserver.scclabs.dev/last-active` | `FileServer` / 后端 Pod 注解 | RFC3339 活跃时间。在 `FileServer` 上唤醒显式实例；后端 Pod 上由路由器记录流量 |
 | `fileserver.scclabs.dev/enabled=true` | `Namespace` 标签 | 为每个可服务 PVC 提供虚拟实例 `pvc-<claim>` |
+| `fileserver.scclabs.dev/auto-provision` | `Namespace` 标签 | 启用 `config.autoProvision` 且未自定义 `namespaceSelector` 时，`true` 表示自动预置默认 `FileServer`；`false` 始终强制退出自动预置 |
+| `fileserver.scclabs.dev/managed-by=auto-provision` | `FileServer` 标签 | 标记由 `config.autoProvision` 自动创建的 `FileServer`（纯来源标记，后续修改不被覆盖） |
 | `fileserver.scclabs.dev/read-only: "true"` | PVC 注解 | 只读服务该 PVC |
 | `fileserver.scclabs.dev/subpath: <相对路径>` | PVC 注解 | 默认只服务子目录（`mounts[].subPath` 优先） |
 | `fileserver.scclabs.dev/allow-rwo: "true"` | PVC 注解 | 显式允许该 `ReadWriteOnce`/`ReadWriteOncePod` PVC 参与自动发现与虚拟实例（唤醒前检查占用，传完建议 `release`） |

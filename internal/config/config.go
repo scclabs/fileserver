@@ -35,6 +35,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -82,12 +83,98 @@ type Config struct {
 	Gateway        Gateway             `json:"gateway"`
 	CORS           CORS                `json:"cors,omitzero"`
 	FileServer     FileServer          `json:"fileServer"`
+	AutoProvision  AutoProvisionConfig `json:"autoProvision,omitzero"`
 	VolumeFilter   VolumeFilter        `json:"volumeFilter,omitzero"`
 	DataPlane      DataPlane           `json:"dataPlane,omitzero"`
 	ExternalAuth   ExternalAuth        `json:"externalAuth,omitzero"`
 	KubernetesAuth KubernetesAuth      `json:"kubernetesAuth,omitzero"`
 	NetworkPolicy  NetworkPolicyConfig `json:"networkPolicy,omitzero"`
 	Version        uint64              `json:"-"`
+}
+
+// AutoProvisionConfig configures automatic creation of a default FileServer CR
+// in matching namespaces without hard-coding third-party labels.
+type AutoProvisionConfig struct {
+	// Enabled turns on automatic FileServer provisioning (defaults to false).
+	Enabled bool `json:"enabled,omitempty"`
+	// Name is the name of the auto-provisioned FileServer (defaults to "default").
+	Name string `json:"name,omitempty"`
+	// NamespaceSelector selects namespaces via standard Kubernetes LabelSelector
+	// (matchLabels and matchExpressions). When nil, defaults to matching
+	// fileserver.scclabs.dev/auto-provision=true.
+	NamespaceSelector *metav1.LabelSelector `json:"namespaceSelector,omitempty"`
+	// ExcludeNamespaces lists extra namespaces excluded from auto-provisioning.
+	// System namespaces (kube-system, kube-public, kube-node-lease) and the
+	// operator's own config namespace are always excluded.
+	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
+	// OnlyWhenPVCsExist delays creation until at least one AutoServable PVC
+	// exists in the matching namespace (defaults to true).
+	OnlyWhenPVCsExist *bool `json:"onlyWhenPVCsExist,omitempty"`
+	// Template defines the initial spec of newly created FileServers.
+	// Existing FileServers are never overwritten (create-if-not-exists).
+	Template AutoProvisionTemplate `json:"template,omitzero"`
+
+	compiledSelector k8slabels.Selector `json:"-"`
+}
+
+// AutoProvisionTemplate holds the initial FileServerSpec fields applied when
+// creating an auto-provisioned FileServer.
+type AutoProvisionTemplate struct {
+	AuthMode      v1.FileServerAuthMode `json:"authMode,omitempty"`
+	ExecutionMode v1.ExecutionMode      `json:"executionMode,omitempty"`
+	IdleTimeout   *metav1.Duration      `json:"idleTimeout,omitempty"`
+	MountAtRoot   *bool                 `json:"mountAtRoot,omitempty"`
+}
+
+// Lazy reports whether provisioning waits until an AutoServable PVC exists.
+func (a AutoProvisionConfig) Lazy() bool {
+	return a.OnlyWhenPVCsExist == nil || *a.OnlyWhenPVCsExist
+}
+
+// MatchesNamespace reports whether ns is eligible for automatic FileServer
+// provisioning under this configuration.
+func (a AutoProvisionConfig) MatchesNamespace(ns *corev1.Namespace, operatorNamespace string) bool {
+	if !a.Enabled || ns == nil {
+		return false
+	}
+	if !ns.DeletionTimestamp.IsZero() || ns.Status.Phase == corev1.NamespaceTerminating {
+		return false
+	}
+	switch ns.Name {
+	case "kube-system", "kube-public", "kube-node-lease":
+		return false
+	}
+	if operatorNamespace != "" && ns.Name == operatorNamespace {
+		return false
+	}
+	if slices.Contains(a.ExcludeNamespaces, ns.Name) {
+		return false
+	}
+	if ns.Labels[v1.LabelAutoProvision] == "false" {
+		return false
+	}
+	if a.compiledSelector == nil {
+		return false
+	}
+	return a.compiledSelector.Matches(k8slabels.Set(ns.Labels))
+}
+
+// BuildSpec constructs the initial FileServerSpec for a newly provisioned FileServer.
+func (a AutoProvisionConfig) BuildSpec(cfg *Config) v1.FileServerSpec {
+	authMode := a.Template.AuthMode
+	if authMode == "" {
+		authMode = v1.FileServerAuthMode(cfg.FileServer.DefaultAuthMode)
+	}
+	spec := v1.FileServerSpec{
+		AuthMode:      authMode,
+		ExecutionMode: a.Template.ExecutionMode,
+		MountAtRoot:   a.Template.MountAtRoot,
+	}
+	if a.Template.IdleTimeout != nil && a.Template.IdleTimeout.Duration > 0 {
+		d := *a.Template.IdleTimeout
+		spec.IdleTimeout = &d
+	}
+	return spec
 }
 
 // CORS configures Cross-Origin Resource Sharing headers for browser UIs.
@@ -284,7 +371,7 @@ func Parse(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	for _, fn := range []func(*Config) error{
-		validateGateway, validateCORS, validateFileServer, validateVolumeFilter,
+		validateGateway, validateCORS, validateFileServer, validateAutoProvision, validateVolumeFilter,
 		validateDataPlane, validateExternalAuth, validateKubernetesAuth, validateNetworkPolicy,
 	} {
 		if err := fn(c); err != nil {
@@ -430,6 +517,54 @@ func validateFileServer(c *Config) error {
 	}
 	if f.Pod.TerminationGracePeriodSeconds != nil && *f.Pod.TerminationGracePeriodSeconds < 0 {
 		return fmt.Errorf("parse config: fileServer.pod.terminationGracePeriodSeconds must be non-negative")
+	}
+	return nil
+}
+
+func validateAutoProvision(c *Config) error {
+	a := &c.AutoProvision
+	if a.Name == "" {
+		a.Name = "default"
+	} else if errs := validation.IsDNS1123Label(a.Name); len(errs) > 0 {
+		return fmt.Errorf("parse config: autoProvision.name %q: %s", a.Name, strings.Join(errs, "; "))
+	}
+	if a.OnlyWhenPVCsExist == nil {
+		t := true
+		a.OnlyWhenPVCsExist = &t
+	}
+	for i, ns := range a.ExcludeNamespaces {
+		trimmed := strings.TrimSpace(ns)
+		if errs := validation.IsDNS1123Label(trimmed); len(errs) > 0 {
+			return fmt.Errorf("parse config: autoProvision.excludeNamespaces[%d] %q: %s", i, ns, strings.Join(errs, "; "))
+		}
+		a.ExcludeNamespaces[i] = trimmed
+	}
+	selDef := a.NamespaceSelector
+	if selDef == nil {
+		selDef = &metav1.LabelSelector{
+			MatchLabels: map[string]string{v1.LabelAutoProvision: "true"},
+		}
+	}
+	compiled, err := metav1.LabelSelectorAsSelector(selDef)
+	if err != nil {
+		return fmt.Errorf("parse config: autoProvision.namespaceSelector: %w", err)
+	}
+	a.compiledSelector = compiled
+	switch a.Template.AuthMode {
+	case "", v1.AuthModeBasic, v1.AuthModeExternal, v1.AuthModeKubernetes:
+	default:
+		return fmt.Errorf("parse config: autoProvision.template.authMode %q must be Basic, External, or Kubernetes", a.Template.AuthMode)
+	}
+	switch a.Template.ExecutionMode {
+	case "", v1.ExecutionModeAuto, v1.ExecutionModeShared, v1.ExecutionModeIsolatedPod:
+	default:
+		return fmt.Errorf("parse config: autoProvision.template.executionMode %q must be Auto, Shared, or IsolatedPod", a.Template.ExecutionMode)
+	}
+	if a.Template.IdleTimeout != nil && a.Template.IdleTimeout.Duration <= 0 {
+		return fmt.Errorf("parse config: autoProvision.template.idleTimeout must be positive")
+	}
+	if a.Template.MountAtRoot != nil && *a.Template.MountAtRoot {
+		return fmt.Errorf("parse config: autoProvision.template.mountAtRoot cannot be true (auto-provisioned FileServers use automatic volume discovery; set fileServer.mountAtRoot instead)")
 	}
 	return nil
 }

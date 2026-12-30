@@ -369,6 +369,116 @@
           },
           "additionalProperties": false
         },
+        "autoProvision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "name": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$"
+            },
+            "namespaceSelector": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "matchLabels": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "matchExpressions": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "key",
+                      "operator"
+                    ],
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "operator": {
+                        "type": "string",
+                        "enum": [
+                          "In",
+                          "NotIn",
+                          "Exists",
+                          "DoesNotExist"
+                        ]
+                      },
+                      "values": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "excludeNamespaces": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+              }
+            },
+            "onlyWhenPVCsExist": {
+              "type": "boolean"
+            },
+            "template": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "authMode": {
+                  "type": "string",
+                  "enum": [
+                    "",
+                    "Basic",
+                    "External",
+                    "Kubernetes"
+                  ]
+                },
+                "executionMode": {
+                  "type": "string",
+                  "enum": [
+                    "",
+                    "Auto",
+                    "Shared",
+                    "IsolatedPod"
+                  ]
+                },
+                "idleTimeout": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "mountAtRoot": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "enum": [
+                    false,
+                    null
+                  ]
+                }
+              }
+            }
+          }
+        },
         "volumeFilter": {
           "type": "object",
           "additionalProperties": false,

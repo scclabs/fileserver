@@ -56,6 +56,15 @@ const (
 	// ReadWriteMany claim of the namespace as the virtual file server
 	// pvc-<claim>, without creating any object until it is used.
 	LabelAutoFileServer = "fileserver.scclabs.dev/enabled"
+	// LabelAutoProvision on a Namespace opts in ("true", default selector when
+	// config.autoProvision.namespaceSelector is omitted) or explicitly opts out
+	// ("false", overriding any configured namespaceSelector) of automatic
+	// FileServer CR provisioning.
+	LabelAutoProvision = "fileserver.scclabs.dev/auto-provision"
+	// LabelManagedBy identifies the controller mechanism that created a FileServer.
+	LabelManagedBy = "fileserver.scclabs.dev/managed-by"
+	// ManagedByAutoProvision is the LabelManagedBy value stamped on auto-provisioned FileServers.
+	ManagedByAutoProvision = "auto-provision"
 	// AutoFileServerPrefix is the name prefix of the virtual per-claim file servers.
 	AutoFileServerPrefix = "pvc-"
 

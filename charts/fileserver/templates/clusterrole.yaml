@@ -59,6 +59,7 @@ rules:
   resources:
   - fileservers
   verbs:
+  - create
   - get
   - list
   - watch

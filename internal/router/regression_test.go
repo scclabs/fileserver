@@ -19,6 +19,7 @@ package router
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -352,5 +353,65 @@ func TestBackendUnavailableIsJSON(t *testing.T) {
 	w := h.do(http.MethodGet, rt.Host, "/data/", "", auth(rwUser, rwPass))
 	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), fileserve.CodeBackendUnavailable) {
 		t.Errorf("status = %d body = %s", w.Code, w.Body)
+	}
+}
+
+// TestDrainKeepsRecordingActivity checks that a transfer in flight during
+// shutdown still protects its backend from idle reclaim.
+func TestDrainKeepsRecordingActivity(t *testing.T) {
+	pod := readyPod(config.WorkloadName("iso"), "iso", "hash-1", "n")
+	h := newHarness(t, subdomainCfg, pod)
+	h.s.FlushInterval = 20 * time.Millisecond
+	started, finish := make(chan struct{}), make(chan struct{})
+	be := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-finish
+	}))
+	defer be.Close()
+	h.routeProxyTo(be.Listener.Addr().String())
+	rt := isolatedRoute("iso", "iso."+testDomain, "")
+	h.s.Index.Replace(teamNS, []*route.Route{rt})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ran, got := make(chan error, 1), make(chan error, 1)
+	go func() { ran <- h.s.Run(ctx, addr) }()
+	for range 100 {
+		if c, err := net.Dial("tcp", addr); err == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	go func() {
+		r, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/data/", nil)
+		r.Host = rt.Host
+		r.SetBasicAuth(rwUser, rwPass)
+		resp, err := http.DefaultClient.Do(r)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		got <- err
+	}()
+	<-started
+	cancel()
+	time.Sleep(50 * time.Millisecond)
+	h.s.actMu.Lock()
+	act := h.s.activity[rt.Key]
+	h.s.actMu.Unlock()
+	before := act.flushed.Load()
+	time.Sleep(200 * time.Millisecond)
+	if act.flushed.Load() <= before {
+		t.Error("activity not recorded while draining")
+	}
+	close(finish)
+	if err := errors.Join(<-got, <-ran); err != nil {
+		t.Error(err)
 	}
 }

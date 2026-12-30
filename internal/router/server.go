@@ -817,7 +817,11 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		IdleTimeout:       5 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 	}
-	go s.flushLoop(ctx)
+	// Keep recording activity while draining, or the backends of long transfers
+	// are deleted as idle.
+	fctx, stopFlush := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopFlush()
+	go s.flushLoop(fctx)
 	go s.metricsLoop(ctx)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()

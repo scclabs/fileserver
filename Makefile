@@ -118,6 +118,8 @@ helm-template: ## Render the Helm chart with default and feature-enabled values.
 		--set metrics.serviceMonitor.enabled=true \
 		--set operatorNetworkPolicy.enabled=true \
 		--set 'operatorNetworkPolicy.metricsFrom[0].podSelector.matchLabels.app=prometheus' \
+		--set config.autoProvision.enabled=true \
+		--set config.autoProvision.template.authMode=Kubernetes \
 		--set config.networkPolicy.enabled=true > /dev/null
 
 .PHONY: helm-package

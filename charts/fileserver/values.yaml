@@ -166,6 +166,32 @@ config:
       priorityClassName: ""
       imagePullSecrets: []
       terminationGracePeriodSeconds: null
+  autoProvision:
+    # Automatically create a default FileServer CR in matching namespaces.
+    # Strictly create-if-not-exists: existing FileServers are never overwritten.
+    enabled: false
+    # Name of the auto-provisioned FileServer CR.
+    name: default
+    # Standard Kubernetes LabelSelector (matchLabels / matchExpressions) selecting
+    # namespaces to provision. When null, defaults to matching namespaces labelled
+    # fileserver.scclabs.dev/auto-provision=true. Setting {} matches every
+    # non-system, non-excluded namespace. Any namespace labelled
+    # fileserver.scclabs.dev/auto-provision=false always opts out.
+    namespaceSelector: null
+    #  matchExpressions:
+    #    - key: tenant.example.com/managed
+    #      operator: Exists
+    # Extra namespaces excluded from auto-provisioning (kube-system, kube-public,
+    # kube-node-lease, and the operator namespace are always excluded).
+    excludeNamespaces: []
+    # Delay creation until at least one AutoServable PVC exists in the namespace.
+    onlyWhenPVCsExist: true
+    # Initial FileServer spec applied on creation (empty inherits global defaults).
+    template:
+      authMode: ""
+      executionMode: ""
+      idleTimeout: null
+      mountAtRoot: null
   volumeFilter:
     # Claims with any of these labels are never served, not even when listed
     # explicitly (fileserver.scclabs.dev/exclude=true always applies).

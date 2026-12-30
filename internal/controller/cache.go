@@ -183,11 +183,6 @@ func namespaceCacheTransform(obj any) (any, error) {
 	}
 	ns.Annotations = nil
 	ns.Finalizers = nil
-	if v, exists := ns.Labels[v1.LabelAutoFileServer]; exists {
-		ns.Labels = map[string]string{v1.LabelAutoFileServer: v}
-	} else {
-		ns.Labels = nil
-	}
 	ns.Spec = corev1.NamespaceSpec{}
 	ns.Status = corev1.NamespaceStatus{Phase: ns.Status.Phase}
 	return ns, nil

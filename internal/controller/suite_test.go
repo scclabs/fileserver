@@ -124,6 +124,10 @@ var _ = BeforeSuite(func() {
 	Expect((&BackendReconciler{
 		Client: mgr.GetClient(), Config: loader, Backends: backends, Metrics: collector,
 	}).SetupWithManager(mgr)).To(Succeed())
+	Expect((&AutoProvisionReconciler{
+		Client: mgr.GetClient(), Config: loader, Recorder: mgr.GetEventRecorder("fileserver-autoprovision"),
+		OperatorNamespace: configNamespace,
+	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {
 		defer GinkgoRecover()

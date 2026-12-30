@@ -62,6 +62,130 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 	}
 }
 
+func TestAutoProvisionConfig(t *testing.T) {
+	// Disabled by default, lazy=true, name=default.
+	cfg, err := Parse(nil)
+	if err != nil {
+		t.Fatalf("Parse(nil) error = %v", err)
+	}
+	if cfg.AutoProvision.Enabled || cfg.AutoProvision.Name != "default" || !cfg.AutoProvision.Lazy() {
+		t.Fatalf("unexpected autoProvision defaults: %+v", cfg.AutoProvision)
+	}
+
+	// Default selector matches fileserver.scclabs.dev/auto-provision=true.
+	enabledCfg, err := Parse([]byte(`
+fileServer:
+  defaultAuthMode: Kubernetes
+autoProvision:
+  enabled: true
+  excludeNamespaces: [excluded-ns]
+`))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	optIn := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{v1.LabelAutoProvision: "true"}}}
+	if !enabledCfg.AutoProvision.MatchesNamespace(optIn, "fileserver-system") {
+		t.Fatal("expected default selector to match opt-in namespace")
+	}
+	if enabledCfg.AutoProvision.MatchesNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", Labels: map[string]string{v1.LabelAutoProvision: "true"}}}, "fileserver-system") {
+		t.Fatal("kube-system must always be excluded")
+	}
+	if enabledCfg.AutoProvision.MatchesNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fileserver-system", Labels: map[string]string{v1.LabelAutoProvision: "true"}}}, "fileserver-system") {
+		t.Fatal("operator namespace must always be excluded")
+	}
+	if enabledCfg.AutoProvision.MatchesNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "excluded-ns", Labels: map[string]string{v1.LabelAutoProvision: "true"}}}, "fileserver-system") {
+		t.Fatal("excludeNamespaces entry must be excluded")
+	}
+
+	// Custom selector (matchExpressions Exists) + explicit opt-out override.
+	customCfg, err := Parse([]byte(`
+autoProvision:
+  enabled: true
+  name: shared
+  onlyWhenPVCsExist: false
+  namespaceSelector:
+    matchExpressions:
+      - key: tenant.example.com/team
+        operator: Exists
+  template:
+    authMode: Kubernetes
+    executionMode: Auto
+    idleTimeout: 15m
+    mountAtRoot: false
+`))
+	if err != nil {
+		t.Fatalf("Parse(custom) error = %v", err)
+	}
+	if customCfg.AutoProvision.Lazy() || customCfg.AutoProvision.Name != "shared" {
+		t.Fatalf("unexpected custom autoProvision: %+v", customCfg.AutoProvision)
+	}
+	tenantNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "alpha", Labels: map[string]string{"tenant.example.com/team": "alpha"}}}
+	if !customCfg.AutoProvision.MatchesNamespace(tenantNS, "fileserver-system") {
+		t.Fatal("expected custom matchExpressions selector to match")
+	}
+	optOutNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name:   "beta",
+		Labels: map[string]string{"tenant.example.com/team": "beta", v1.LabelAutoProvision: "false"},
+	}}
+	if customCfg.AutoProvision.MatchesNamespace(optOutNS, "fileserver-system") {
+		t.Fatal("explicit opt-out label must override namespaceSelector")
+	}
+	terminatingNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "gamma", Labels: map[string]string{"tenant.example.com/team": "gamma"}},
+		Status:     corev1.NamespaceStatus{Phase: corev1.NamespaceTerminating},
+	}
+	if customCfg.AutoProvision.MatchesNamespace(terminatingNS, "fileserver-system") {
+		t.Fatal("terminating namespace must not match")
+	}
+	spec := customCfg.AutoProvision.BuildSpec(customCfg)
+	if spec.AuthMode != v1.AuthModeKubernetes || spec.ExecutionMode != v1.ExecutionModeAuto ||
+		spec.IdleTimeout == nil || spec.IdleTimeout.Duration != 15*time.Minute ||
+		spec.MountAtRoot == nil || *spec.MountAtRoot {
+		t.Fatalf("unexpected BuildSpec(): %+v", spec)
+	}
+
+	// Explicit empty selector {} matches all non-system namespaces except opt-out,
+	// and null fields matching Helm default values parse cleanly.
+	matchAllCfg, err := Parse([]byte(`
+autoProvision:
+  enabled: true
+  name: default
+  namespaceSelector: {}
+  excludeNamespaces: []
+  onlyWhenPVCsExist: true
+  template:
+    authMode: ""
+    executionMode: ""
+    idleTimeout: null
+    mountAtRoot: null
+`))
+	if err != nil {
+		t.Fatalf("Parse(matchAll) error = %v", err)
+	}
+	plainNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "plain"}}
+	if !matchAllCfg.AutoProvision.MatchesNamespace(plainNS, "fileserver-system") {
+		t.Fatal("empty selector {} should match plain namespace")
+	}
+	if matchAllCfg.AutoProvision.MatchesNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system"}}, "fileserver-system") {
+		t.Fatal("empty selector {} must still exclude kube-system")
+	}
+
+	// Rejects invalid name, selector, authMode, non-positive idleTimeout, and mountAtRoot: true.
+	for _, bad := range []string{
+		"autoProvision: {enabled: true, name: Bad_Name}",
+		"autoProvision: {enabled: true, namespaceSelector: {matchExpressions: [{key: a, operator: Bogus}]}}",
+		"autoProvision: {enabled: true, template: {authMode: OAuth}}",
+		"autoProvision: {enabled: true, template: {idleTimeout: 0s}}",
+		"autoProvision: {enabled: true, template: {idleTimeout: -1s}}",
+		"autoProvision: {enabled: true, template: {mountAtRoot: true}}",
+		"autoProvision: {enabled: true, excludeNamespaces: [Invalid_NS]}",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Fatalf("Parse(%s) succeeded, want error", bad)
+		}
+	}
+}
+
 func TestPathModeAndCustomHostname(t *testing.T) {
 	cfg, err := Parse([]byte(`
 gateway:

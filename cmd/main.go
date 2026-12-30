@@ -179,6 +179,13 @@ func main() {
 			setupLog.Error(err, "Failed to create controller", "controller", "backend")
 			os.Exit(1)
 		}
+		if err := (&controller.AutoProvisionReconciler{
+			Client: mgr.GetClient(), Config: loader, Recorder: mgr.GetEventRecorder("fileserver-autoprovision"),
+			Shard: shard, OperatorNamespace: configNamespace,
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "autoprovision")
+			os.Exit(1)
+		}
 	}
 
 	readyz := healthz.Ping

@@ -824,7 +824,12 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	go s.flushLoop(fctx)
 	go s.metricsLoop(ctx)
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
+	tcp, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	ln := &drainListener{Listener: tcp}
+	go func() { errc <- srv.Serve(ln) }()
 	select {
 	case err := <-errc:
 		return err
@@ -832,7 +837,11 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	}
 	sctx, cancel := context.WithTimeout(context.Background(), s.DrainTimeout)
 	defer cancel()
-	return srv.Shutdown(sctx)
+	ln.drain(s.DrainTimeout)
+	if err := srv.Shutdown(sctx); err != nil {
+		return err
+	}
+	return ln.wait(sctx)
 }
 
 func (s *Server) metricsLoop(ctx context.Context) {

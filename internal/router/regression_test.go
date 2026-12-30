@@ -17,13 +17,17 @@ limitations under the License.
 package router
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	goruntime "runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -413,5 +417,86 @@ func TestDrainKeepsRecordingActivity(t *testing.T) {
 	close(finish)
 	if err := errors.Join(<-got, <-ran); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestDrainDeliversBufferedTail checks that Run does not return while the
+// kernel still holds response data the client has not received: the Pod's
+// network goes away with the process, truncating the download.
+func TestDrainDeliversBufferedTail(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("only Linux blocks close on SO_LINGER for non-blocking sockets")
+	}
+	pod := readyPod(config.WorkloadName("iso"), "iso", "hash-1", "n")
+	h := newHarness(t, subdomainCfg, pod)
+	h.s.DrainTimeout = 20 * time.Second
+	const size = 1 << 20
+	served := make(chan struct{})
+	be := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(make([]byte, size))
+		close(served)
+	}))
+	defer be.Close()
+	h.routeProxyTo(be.Listener.Addr().String())
+	rt := isolatedRoute("iso", "iso."+testDomain, "")
+	h.s.Index.Replace(teamNS, []*route.Route{rt})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ran := make(chan error, 1)
+	go func() { ran <- h.s.Run(ctx, addr) }()
+
+	// A small receive window keeps the tail in the router's send buffer.
+	d := net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
+		return c.Control(func(fd uintptr) {
+			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096)
+		})
+	}}
+	var conn net.Conn
+	for range 100 {
+		if conn, err = d.Dial("tcp", addr); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	r, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/data/", nil)
+	r.Host = rt.Host
+	r.SetBasicAuth(rwUser, rwPass)
+	if err := r.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	<-served
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-ran:
+		t.Fatalf("Run returned (%v) before the client received the response", err)
+	case <-time.After(time.Second):
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := io.Copy(io.Discard, resp.Body); err != nil || n != size {
+		t.Fatalf("received %d of %d bytes: %v", n, size, err)
+	}
+	_ = conn.Close()
+	select {
+	case err := <-ran:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after the client received everything")
 	}
 }

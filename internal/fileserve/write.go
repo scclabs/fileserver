@@ -17,6 +17,7 @@ limitations under the License.
 package fileserve
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -33,6 +34,9 @@ import (
 	"strings"
 	"time"
 )
+
+// HeaderDestination names the target of a move or copy request.
+const HeaderDestination = "X-Destination"
 
 const (
 	maxControlBodyBytes = 1 << 20 // 1 MiB for JSON control bodies
@@ -155,12 +159,10 @@ func (h *Handler) servePut(w http.ResponseWriter, r *http.Request, m *mount, sub
 		httpError(w, copyErr)
 		return
 	}
-	if hasMode {
-		if err := f.Chmod(perm); err != nil {
-			_ = f.Close()
-			httpError(w, err)
-			return
-		}
+	if err := setMode(f, perm, hasMode, existed); err != nil {
+		_ = f.Close()
+		httpError(w, err)
+		return
 	}
 	if err := f.Close(); err != nil {
 		httpError(w, err)
@@ -172,6 +174,7 @@ func (h *Handler) servePut(w http.ResponseWriter, r *http.Request, m *mount, sub
 		WriteError(w, http.StatusUnprocessableEntity, CodeChecksumMismatch, "sha256 checksum mismatch")
 		return
 	}
+	defer m.targetLock(rel)()
 	if err := m.checkPreconditions(rel, ifMatch, ifNoneMatch); err != nil {
 		if errors.Is(err, errPreconditionFailed) {
 			WriteError(w, http.StatusPreconditionFailed, CodePreconditionFailed, "precondition failed")
@@ -286,33 +289,27 @@ type moveCopyResponse struct {
 	To   string `json:"to"`
 }
 
-func (h *Handler) parseMoveCopyTarget(r *http.Request, src *mount, base string) (dstSub string, overwrite, mkdirs bool, status int, code, msg string) {
-	overwrite = boolQuery(r, "overwrite", false)
-	mkdirs = boolQuery(r, "mkdirs", false)
-	rawDst := strings.TrimSpace(r.Header.Get("X-Destination"))
-	if rawDst == "" && r.Body != nil {
-		var req moveCopyRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, maxControlBodyBytes)).Decode(&req); err == nil {
-			rawDst = strings.TrimSpace(req.Destination)
-			if req.Overwrite != nil {
-				overwrite = *req.Overwrite
-			}
-			if req.Mkdirs != nil {
-				mkdirs = *req.Mkdirs
-			}
+// destination returns the cleaned path a move or copy request writes to, taken
+// from the X-Destination header or else from the JSON body read from body.
+func destination(r *http.Request, body io.Reader, base string) (clean string, req moveCopyRequest, code, msg string) {
+	rawDst := strings.TrimSpace(r.Header.Get(HeaderDestination))
+	if rawDst == "" && body != nil {
+		if err := json.NewDecoder(io.LimitReader(body, maxControlBodyBytes)).Decode(&req); err != nil {
+			req = moveCopyRequest{}
 		}
+		rawDst = strings.TrimSpace(req.Destination)
 	}
 	if rawDst == "" {
-		return "", false, false, http.StatusBadRequest, CodeInvalidArgument, "missing X-Destination header or destination field"
+		return "", req, CodeInvalidArgument, "missing X-Destination header or destination field"
 	}
 	p := rawDst
 	if strings.Contains(rawDst, "://") {
 		u, err := url.Parse(rawDst)
 		if err != nil {
-			return "", false, false, http.StatusBadRequest, CodeInvalidArgument, "invalid destination URL"
+			return "", req, CodeInvalidArgument, "invalid destination URL"
 		}
 		if u.Host != "" && !sameHost(u.Host, r.Host) {
-			return "", false, false, http.StatusBadRequest, CodeCrossMountUnsupported, "cross-host destination is not allowed"
+			return "", req, CodeCrossMountUnsupported, "cross-host destination is not allowed"
 		}
 		p = u.Path
 	}
@@ -323,7 +320,45 @@ func (h *Handler) parseMoveCopyTarget(r *http.Request, src *mount, base string) 
 	}
 	clean, _, ok := cleanRequestPath(p)
 	if !ok {
-		return "", false, false, http.StatusBadRequest, CodeInvalidArgument, "invalid destination path"
+		return "", req, CodeInvalidArgument, "invalid destination path"
+	}
+	return clean, req, "", ""
+}
+
+// PeekDestination returns the URL path (below base) that a move or copy
+// request writes to, leaving the request body readable. ok is false for other
+// requests and for destinations the engine rejects.
+func PeekDestination(r *http.Request, base string) (p string, ok bool) {
+	if op := r.URL.Query().Get("op"); r.Method != http.MethodPost || (op != opMove && op != opCopy) {
+		return "", false
+	}
+	var body io.Reader
+	var peeked bytes.Buffer
+	if r.Body != nil {
+		body = io.TeeReader(r.Body, &peeked)
+	}
+	clean, _, code, _ := destination(r, body, base)
+	if peeked.Len() > 0 {
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(&peeked, r.Body), r.Body}
+	}
+	return base + clean, code == ""
+}
+
+func (h *Handler) parseMoveCopyTarget(r *http.Request, src *mount, base string) (dstSub string, overwrite, mkdirs bool, status int, code, msg string) {
+	overwrite = boolQuery(r, "overwrite", false)
+	mkdirs = boolQuery(r, "mkdirs", false)
+	clean, req, code, msg := destination(r, r.Body, base)
+	if code != "" {
+		return "", false, false, http.StatusBadRequest, code, msg
+	}
+	if req.Overwrite != nil {
+		overwrite = *req.Overwrite
+	}
+	if req.Mkdirs != nil {
+		mkdirs = *req.Mkdirs
 	}
 	dm, sub, found := h.resolve(clean)
 	if !found || dm == nil {
@@ -350,12 +385,11 @@ func (h *Handler) serveMove(w http.ResponseWriter, r *http.Request, m *mount, su
 		return
 	}
 	drel := relPath(dstSub)
-	if drel == "." || drel == rel || strings.HasPrefix(drel, rel+"/") {
-		WriteError(w, http.StatusBadRequest, CodeInvalidArgument, "invalid move destination")
-		return
-	}
-	if err := m.check(drel); err != nil {
+	if nested, err := m.nested(rel, drel, false); err != nil {
 		httpError(w, err)
+		return
+	} else if nested {
+		WriteError(w, http.StatusBadRequest, CodeInvalidArgument, "invalid move destination")
 		return
 	}
 	srcInfo, err := m.root.Lstat(rel)
@@ -363,17 +397,13 @@ func (h *Handler) serveMove(w http.ResponseWriter, r *http.Request, m *mount, su
 		httpError(w, err)
 		return
 	}
+	replaceDir := false
 	if dstInfo, derr := m.root.Lstat(drel); derr == nil {
 		if !overwrite {
 			WriteError(w, http.StatusConflict, CodeAlreadyExists, "destination already exists")
 			return
 		}
-		if dstInfo.IsDir() != srcInfo.IsDir() || dstInfo.IsDir() {
-			if err := m.root.RemoveAll(drel); err != nil {
-				httpError(w, err)
-				return
-			}
-		}
+		replaceDir = dstInfo.IsDir() || srcInfo.IsDir()
 	} else if !errors.Is(mapErr(derr), fs.ErrNotExist) {
 		httpError(w, derr)
 		return
@@ -386,7 +416,7 @@ func (h *Handler) serveMove(w http.ResponseWriter, r *http.Request, m *mount, su
 			}
 		}
 	}
-	if err := m.root.Rename(rel, drel); err != nil {
+	if err := m.replace(rel, drel, replaceDir); err != nil {
 		httpError(w, err)
 		return
 	}
@@ -408,12 +438,11 @@ func (h *Handler) serveCopy(w http.ResponseWriter, r *http.Request, m *mount, su
 		return
 	}
 	drel := relPath(dstSub)
-	if drel == "." || drel == rel || strings.HasPrefix(drel, rel+"/") {
-		WriteError(w, http.StatusBadRequest, CodeInvalidArgument, "invalid copy destination")
-		return
-	}
-	if err := m.check(drel); err != nil {
+	if nested, err := m.nested(rel, drel, true); err != nil {
 		httpError(w, err)
+		return
+	} else if nested {
+		WriteError(w, http.StatusBadRequest, CodeInvalidArgument, "invalid copy destination")
 		return
 	}
 	srcInfo, err := m.root.Stat(rel)
@@ -421,7 +450,8 @@ func (h *Handler) serveCopy(w http.ResponseWriter, r *http.Request, m *mount, su
 		httpError(w, err)
 		return
 	}
-	if _, derr := m.root.Lstat(drel); derr == nil {
+	replaceDir := false
+	if dstInfo, derr := m.root.Lstat(drel); derr == nil {
 		if !overwrite {
 			WriteError(w, http.StatusConflict, CodeAlreadyExists, "destination already exists")
 			return
@@ -430,10 +460,7 @@ func (h *Handler) serveCopy(w http.ResponseWriter, r *http.Request, m *mount, su
 			WriteError(w, http.StatusForbidden, CodeForbidden, "overwrite requires delete capability")
 			return
 		}
-		if err := m.root.RemoveAll(drel); err != nil {
-			httpError(w, err)
-			return
-		}
+		replaceDir = dstInfo.IsDir() || srcInfo.IsDir()
 	} else if !errors.Is(mapErr(derr), fs.ErrNotExist) {
 		httpError(w, derr)
 		return
@@ -446,29 +473,91 @@ func (h *Handler) serveCopy(w http.ResponseWriter, r *http.Request, m *mount, su
 			}
 		}
 	}
-	if !srcInfo.IsDir() {
-		if !srcInfo.Mode().IsRegular() {
-			WriteError(w, http.StatusBadRequest, CodeInvalidArgument, "only regular files and directories can be copied")
+	if isSpecial(srcInfo) {
+		WriteError(w, http.StatusBadRequest, CodeInvalidArgument, "only regular files and directories can be copied")
+		return
+	}
+	// Copy next to the destination first, so a failed copy leaves it untouched.
+	staged, err := stagingName(drel)
+	if err == nil {
+		if srcInfo.IsDir() {
+			err = m.copyDir(r.Context(), rel, staged)
+		} else {
+			err = m.copyRegularFile(rel, staged, srcInfo.Mode().Perm())
+		}
+	}
+	if err == nil {
+		err = m.replace(staged, drel, replaceDir)
+	}
+	if err != nil {
+		_ = m.root.RemoveAll(staged)
+		if errors.Is(err, errExtractLimit) {
+			WriteError(w, http.StatusRequestEntityTooLarge, CodeLimitExceeded, "copy exceeds size or file count limit")
 			return
 		}
-		if err := m.copyRegularFile(rel, drel, srcInfo.Mode().Perm()); err != nil {
-			httpError(w, err)
-			return
-		}
-	} else {
-		if err := m.copyDir(r.Context(), rel, drel); err != nil {
-			if errors.Is(err, errExtractLimit) {
-				WriteError(w, http.StatusRequestEntityTooLarge, CodeLimitExceeded, "copy exceeds size or file count limit")
-				return
-			}
-			httpError(w, err)
-			return
-		}
+		httpError(w, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, moveCopyResponse{
 		From: externalDisplayPath(h, m, sub),
 		To:   externalDisplayPath(h, m, dstSub),
 	})
+}
+
+// nested reports whether src and dst are the same entry or contain each other
+// once symlinks are resolved. The last component of dst (and of src unless
+// followSrc is set) names the entry itself, even if it is a symlink.
+func (m *mount) nested(src, dst string, followSrc bool) (bool, error) {
+	if dst == "." {
+		return true, nil
+	}
+	if err := m.check(dst); err != nil {
+		return false, err
+	}
+	entry := func(rel string) (string, error) {
+		dir, err := m.realPath(path.Dir(rel))
+		return path.Join(dir, path.Base(rel)), err
+	}
+	realDst, err := entry(dst)
+	if err != nil {
+		return false, err
+	}
+	resolveSrc := entry
+	if followSrc {
+		resolveSrc = m.realPath
+	}
+	realSrc, err := resolveSrc(src)
+	if err != nil {
+		return false, err
+	}
+	return realSrc == realDst || strings.HasPrefix(realSrc+"/", realDst+"/") || strings.HasPrefix(realDst+"/", realSrc+"/"), nil
+}
+
+// stagingName returns an unused hidden name in the directory of rel.
+func stagingName(rel string) (string, error) {
+	rnd, err := randomHex(8)
+	return path.Join(path.Dir(rel), tmpPrefix+rnd), err
+}
+
+// replace renames src to dst. rename(2) cannot replace a directory with
+// content, so with aside set the old dst is moved out of the way first, put
+// back when the rename fails, and deleted only once src is in place.
+func (m *mount) replace(src, dst string, aside bool) error {
+	if !aside {
+		return m.root.Rename(src, dst)
+	}
+	old, err := stagingName(dst)
+	if err != nil {
+		return err
+	}
+	if err := m.root.Rename(dst, old); err != nil {
+		return err
+	}
+	if err := m.root.Rename(src, dst); err != nil {
+		return errors.Join(err, m.root.Rename(old, dst))
+	}
+	_ = m.root.RemoveAll(old)
+	return nil
 }
 
 func (m *mount) copyDir(ctx context.Context, rel, drel string) error {
@@ -538,6 +627,7 @@ func (m *mount) copyRegularFile(srcRel, dstRel string, perm fs.FileMode) error {
 	bp := bufPool.Get().(*[]byte)
 	_, copyErr := io.CopyBuffer(writerOnly{out}, in, *bp)
 	bufPool.Put(bp)
+	keepMode(out, perm&0o777)
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = m.root.Remove(tmp)

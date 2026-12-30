@@ -218,6 +218,41 @@ var _ = Describe("FileServer controller", func() {
 		Eventually(func() v1.FileServerPhase { return getFS(ns, "wake").Status.Phase }).Should(Equal(v1.FileServerIdle))
 	})
 
+	It("does not start an alwaysOn backend while another pod uses its RWO claim", func() {
+		ns := newNamespace(nil)
+		Expect(k8sClient.Create(ctx, &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "rwo", Namespace: ns, Annotations: map[string]string{v1.AnnotationAllowRWO: "true"}},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: mustQty("1Gi")}},
+			},
+		})).To(Succeed())
+		job := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: ns},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "c", Image: "example.com/job:1"}},
+				Volumes: []corev1.Volume{{Name: "v", VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rwo"}}}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+		Expect(k8sClient.Create(ctx, &v1.FileServer{ObjectMeta: metav1.ObjectMeta{Name: "rwo", Namespace: ns}, Spec: v1.FileServerSpec{AlwaysOn: true}})).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(getFS(ns, "rwo").Status.Volumes).To(Equal([]string{"rwo"}))
+		}).Should(Succeed())
+		Consistently(func() bool {
+			_, err := backendPod(ns, "rwo")
+			return apierrors.IsNotFound(err)
+		}, "2s").Should(BeTrue())
+
+		Expect(k8sClient.Delete(ctx, job, client.GracePeriodSeconds(0))).To(Succeed())
+		updateFS(ns, "rwo", func(fs *v1.FileServer) { fs.Spec.IdleTimeout = &metav1.Duration{Duration: time.Hour} })
+		Eventually(func() error {
+			_, err := backendPod(ns, "rwo")
+			return err
+		}).Should(Succeed())
+	})
+
 	It("deletes the backend pod when suspended and keeps alwaysOn pods", func() {
 		ns := newNamespace(nil)
 		newPVC(ns, "data", nil)

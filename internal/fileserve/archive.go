@@ -288,6 +288,14 @@ func (h *Handler) streamArchive(w http.ResponseWriter, r *http.Request, format a
 	if r.Method == http.MethodHead {
 		return
 	}
+	if err := writeArchive(w, r, format, srcs); err != nil {
+		// The 200 status is already sent: abort the connection so that the client
+		// does not mistake a truncated archive for a complete one.
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func writeArchive(w io.Writer, r *http.Request, format archiveFormat, srcs []archiveSource) error {
 	bw := bufioPool.Get().(*bufio.Writer)
 	bw.Reset(w)
 	defer func() {
@@ -303,26 +311,28 @@ func (h *Handler) streamArchive(w http.ResponseWriter, r *http.Request, format a
 		tw := tar.NewWriter(gw)
 		for _, s := range srcs {
 			if err := s.m.writeTar(ctx.Err, tw, s.rel, s.prefix, *bp); err != nil {
-				return
+				return err
 			}
 		}
-		if err := tw.Close(); err == nil {
-			if err := gw.Close(); err == nil {
-				_ = bw.Flush()
-			}
+		if err := tw.Close(); err != nil {
+			return err
 		}
-		return
+		if err := gw.Close(); err != nil {
+			return err
+		}
+		return bw.Flush()
 	}
 
 	zw := zip.NewWriter(bw)
 	for _, s := range srcs {
 		if err := s.m.writeZip(ctx.Err, zw, s.rel, s.prefix, *bp); err != nil {
-			return
+			return err
 		}
 	}
-	if err := zw.Close(); err == nil {
-		_ = bw.Flush()
+	if err := zw.Close(); err != nil {
+		return err
 	}
+	return bw.Flush()
 }
 
 func (m *mount) writeZip(ctxErr func() error, zw *zip.Writer, rel, prefix string, buf []byte) error {
@@ -386,7 +396,7 @@ func (m *mount) writeZip(ctxErr func() error, zw *zip.Writer, rel, prefix string
 }
 
 func (m *mount) writeZipFile(zw *zip.Writer, rel, archiveName string, buf []byte) error {
-	f, err := m.root.Open(rel)
+	f, err := m.open(rel)
 	if err != nil {
 		return nil
 	}
@@ -481,7 +491,7 @@ func (m *mount) writeTar(ctxErr func() error, tw *tar.Writer, rel, prefix string
 }
 
 func (m *mount) writeTarFile(tw *tar.Writer, rel, archiveName string, buf []byte) error {
-	f, err := m.root.Open(rel)
+	f, err := m.open(rel)
 	if err != nil {
 		return nil
 	}
@@ -490,6 +500,12 @@ func (m *mount) writeTarFile(tw *tar.Writer, rel, archiveName string, buf []byte
 	if err != nil || !fi.Mode().IsRegular() {
 		return nil
 	}
+	return writeTarEntry(tw, f, fi, archiveName, buf)
+}
+
+// writeTarEntry writes exactly the size declared in the header, so a file that
+// grows meanwhile (such as a log) is cut at its size when the entry started.
+func writeTarEntry(tw *tar.Writer, f *os.File, fi fs.FileInfo, archiveName string, buf []byte) error {
 	hdr := &tar.Header{
 		Typeflag: tar.TypeReg,
 		Name:     archiveName,
@@ -500,7 +516,10 @@ func (m *mount) writeTarFile(tw *tar.Writer, rel, archiveName string, buf []byte
 	if err := tw.WriteHeader(hdr); err != nil {
 		return err
 	}
-	_, err = io.CopyBuffer(writerOnly{tw}, f, buf)
+	n, err := io.CopyBuffer(writerOnly{tw}, io.LimitReader(f, hdr.Size), buf)
+	if err == nil && n < hdr.Size {
+		err = io.ErrUnexpectedEOF
+	}
 	return err
 }
 
@@ -577,7 +596,7 @@ func (h *Handler) serveExtract(w http.ResponseWriter, r *http.Request, m *mount,
 	if err != nil {
 		switch {
 		case errors.Is(err, errExtractLimit):
-			WriteError(w, http.StatusRequestEntityTooLarge, CodeLimitExceeded, "archive exceeds file count or byte limit")
+			WriteError(w, http.StatusRequestEntityTooLarge, CodeLimitExceeded, "archive exceeds file count, byte or depth limit")
 		case errors.Is(err, errInvalidArchiveEntry):
 			WriteError(w, http.StatusBadRequest, CodeInvalidArgument, err.Error())
 		default:
@@ -615,7 +634,7 @@ func sanitizeArchiveEntryPath(m *mount, baseRel, rawName string, strip int) (str
 	}
 	cleanParts = cleanParts[strip:]
 	if len(cleanParts) > maxExtractDepth {
-		return "", false, fmt.Errorf("%w: directory depth exceeds limit", errInvalidArchiveEntry)
+		return "", false, errExtractLimit
 	}
 	if slices.ContainsFunc(cleanParts, m.isHiddenName) {
 		return "", false, fmt.Errorf("%w: hidden or reserved entry name", errInvalidArchiveEntry)
@@ -671,10 +690,13 @@ func (h *Handler) extractTar(
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			res.ExtractedDirs++
+			if res.ExtractedDirs > maxFiles {
+				return res, errExtractLimit
+			}
 			if err := m.mkdirAll(rel); err != nil {
 				return res, err
 			}
-			res.ExtractedDirs++
 		case tar.TypeReg:
 			res.ExtractedFiles++
 			if res.ExtractedFiles > maxFiles {
@@ -771,10 +793,13 @@ func (h *Handler) extractZip(
 			continue
 		}
 		if zf.FileInfo().IsDir() || strings.HasSuffix(zf.Name, "/") {
+			res.ExtractedDirs++
+			if res.ExtractedDirs > maxFiles {
+				return res, errExtractLimit
+			}
 			if err := m.mkdirAll(rel); err != nil {
 				return res, err
 			}
-			res.ExtractedDirs++
 			continue
 		}
 		if !mode.IsRegular() && mode.Type() != 0 {

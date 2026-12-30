@@ -163,7 +163,7 @@ func etagFor(fi fs.FileInfo) string {
 
 func (h *Handler) serveGet(w http.ResponseWriter, r *http.Request, m *mount, sub string, slash bool, base string) {
 	rel := relPath(sub)
-	f, err := m.root.Open(rel)
+	f, err := m.open(rel)
 	if err != nil {
 		httpError(w, err)
 		return

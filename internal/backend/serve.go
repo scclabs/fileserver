@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/scclabs/fileserver/internal/config"
@@ -79,15 +80,31 @@ func ValidPrefix(p string) bool {
 	return true
 }
 
+// Inflight is the answer to a ControlInflight request.
+type Inflight struct {
+	Inflight *int64 `json:"inflight"`
+}
+
 // Handler authenticates proxied requests with the Pod token and serves them.
+// A request with HeaderControl set to ControlInflight is answered with the
+// number of requests being served, whichever router replica proxied them.
 func Handler(token string, files http.Handler) http.Handler {
 	want := []byte(token)
+	var inflight atomic.Int64
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := []byte(r.Header.Get(HeaderToken))
 		if len(want) == 0 || subtle.ConstantTimeCompare(got, want) != 1 {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		if r.Header.Get(HeaderControl) == ControlInflight {
+			n := inflight.Load()
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(Inflight{Inflight: &n})
+			return
+		}
+		inflight.Add(1)
+		defer inflight.Add(-1)
 		prefix := r.Header.Get(HeaderPrefix)
 		if !ValidPrefix(prefix) {
 			http.Error(w, "bad prefix", http.StatusBadRequest)

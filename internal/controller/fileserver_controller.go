@@ -106,6 +106,8 @@ const (
 	labelTrue                = "true"
 	reasonInvalidCredentials = "InvalidCredentialsSecret"
 	reasonHostnameConflict   = "HostnameConflict"
+	// volumeInUseRetry is how often a wanted backend blocked by another Pod is retried.
+	volumeInUseRetry = 30 * time.Second
 )
 
 // FileServerReconciler maintains FileServer status, the managed credentials
@@ -226,6 +228,13 @@ func (r *FileServerReconciler) wakeBackend(ctx context.Context, cfg *config.Conf
 		pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded &&
 		pod.Annotations[backend.AnnotationConfigHash] == rt.BackendHash {
 		return ctrl.Result{}, nil
+	}
+	if err := backend.CheckRWOConflict(ctx, r.APIReader, rt); err != nil {
+		if viu, ok := errors.AsType[*backend.VolumeInUseError](err); ok {
+			r.event(fs, corev1.EventTypeWarning, "VolumeInUse", "Cannot start the backend pod: %s", viu.Error())
+			return ctrl.Result{RequeueAfter: volumeInUseRetry}, nil
+		}
+		return ctrl.Result{}, err
 	}
 	created, err := r.Backends.Ensure(ctx, cfg, rt)
 	if backend.IsReplacing(err) {

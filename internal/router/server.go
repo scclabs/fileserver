@@ -21,9 +21,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,6 +53,13 @@ const (
 	flushPatchTimeout = 5 * time.Second
 	maxCachedTokens   = 4096
 	proxyBufSize      = 64 << 10
+	// activityTick is how often the flush loop looks for activity due to be
+	// written, and the shortest interval between two writes to the same Pod.
+	activityTick       = time.Second
+	rwoCheckTimeout    = 10 * time.Second
+	inflightTimeout    = 3 * time.Second
+	defaultDrain       = 30 * time.Second
+	maxVanishedRetries = 20
 )
 
 // Server serves file server requests.
@@ -68,6 +77,8 @@ type Server struct {
 	WakeTimeout time.Duration
 	// FlushInterval is how often backend activity is written to Pods.
 	FlushInterval time.Duration
+	// DrainTimeout bounds how long shutdown waits for requests in flight.
+	DrainTimeout time.Duration
 
 	ready    atomic.Bool
 	actMu    sync.Mutex
@@ -142,6 +153,8 @@ type activity struct {
 	inflight atomic.Int32
 	last     atomic.Int64 // unix nano of the last request end/start
 	flushed  atomic.Int64
+	// interval is the longest time (ns) between two flushes while active.
+	interval atomic.Int64
 }
 
 type ctxKey int
@@ -157,7 +170,7 @@ type target struct {
 }
 
 // internal headers clients may not set.
-var strippedHeaders = []string{backend.HeaderToken, backend.HeaderAccess, backend.HeaderPrefix}
+var strippedHeaders = []string{backend.HeaderToken, backend.HeaderAccess, backend.HeaderPrefix, backend.HeaderControl}
 
 // Init prepares the server; it must run before serving.
 func (s *Server) Init() {
@@ -171,6 +184,9 @@ func (s *Server) Init() {
 	}
 	if s.FlushInterval == 0 {
 		s.FlushInterval = 20 * time.Second
+	}
+	if s.DrainTimeout == 0 {
+		s.DrainTimeout = defaultDrain
 	}
 	tr := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -221,7 +237,22 @@ func (s *Server) Init() {
 			if !errors.Is(err, context.Canceled) {
 				s.Log.V(1).Info("Backend request failed", "host", r.Host, "error", err.Error())
 			}
-			http.Error(w, "backend unavailable", http.StatusBadGateway)
+			fileserve.WriteError(w, http.StatusBadGateway, fileserve.CodeBackendUnavailable, "backend unavailable")
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			// ServeHTTP already set the CORS headers of every response.
+			for k := range resp.Header {
+				if strings.HasPrefix(k, "Access-Control-") {
+					delete(resp.Header, k)
+				}
+			}
+			vary := slices.DeleteFunc(resp.Header.Values("Vary"), func(v string) bool { return v == "Origin" })
+			if len(vary) == 0 {
+				resp.Header.Del("Vary")
+			} else {
+				resp.Header["Vary"] = vary
+			}
+			return nil
 		},
 	}
 	s.Index.OnRemove = s.onRemove
@@ -354,6 +385,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fileserve.WriteError(rec, http.StatusNotFound, fileserve.CodeNotFound, "file server not found")
 		return
 	}
+	if rt.Caps.EnableCORS {
+		if fileserve.IsCORSPreflight(r) {
+			fileserve.WriteCORSPreflight(rec, r, fileserveCORS(rt.CORS))
+			return
+		}
+		fileserve.ApplyCORS(rec, r, fileserveCORS(rt.CORS))
+	}
 	if prefix != "" && r.URL.Path == prefix {
 		u := *r.URL
 		u.Path += "/"
@@ -369,11 +407,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fileserve.WriteError(rec, http.StatusServiceUnavailable, fileserve.CodeSuspended, "file server is suspended")
 		return
 	}
-	if rt.Caps.EnableCORS && fileserve.IsCORSPreflight(r) {
-		fileserve.WriteCORSPreflight(rec, r, fileserveCORS(rt.CORS))
-		return
-	}
-	access, pass, ok := s.authenticate(rec, r, cfg, rt)
+	access, pass, ok := s.authenticate(rec, r, cfg, rt, prefix)
 	if !ok {
 		return
 	}
@@ -391,9 +425,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		relURLPath = strings.TrimPrefix(relURLPath, prefix)
 	}
 	if r.Method == http.MethodPost && r.URL.Query().Get("op") == "release" && (relURLPath == "" || relURLPath == "/") {
-		if rt.Caps.EnableCORS {
-			fileserve.ApplyCORS(rec, r, fileserveCORS(rt.CORS))
-		}
 		s.serveRelease(rec, r, rt)
 		return
 	}
@@ -417,21 +448,46 @@ func (s *Server) authFailure(rt *route.Route, reason string) {
 
 // authenticate returns the access level and headers to pass to the backend,
 // or writes the rejection.
-func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, cfg *config.Config, rt *route.Route) (string, http.Header, bool) {
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, cfg *config.Config, rt *route.Route, prefix string) (string, http.Header, bool) {
 	if rt.AuthMode == v1.AuthModeExternal {
 		access := accessRW
 		if fileserve.IsReadRequest(r) || rt.ReadOnly() {
 			access = accessRO
 		}
 		pass, status, body := s.auth.verify(r.Context(), cfg.Version, &cfg.ExternalAuth, rt, r, access)
+		if status == 0 && access == accessRW {
+			// A move or copy also writes to its destination, so the auth service
+			// must allow the same operation on that path.
+			if dst, ok := fileserve.PeekDestination(r, prefix); ok {
+				dr := *r
+				dr.URL = &url.URL{Path: dst, RawQuery: r.URL.RawQuery}
+				var denied http.Header
+				if denied, status, body = s.auth.verify(r.Context(), cfg.Version, &cfg.ExternalAuth, rt, &dr, access); status != 0 {
+					pass = denied
+				} else if v := r.Header.Get(fileserve.HeaderDestination); v != "" {
+					// Pin the verified header: "Connection: X-Destination" would strip
+					// it and make the backend use the destination in the body.
+					pass = pass.Clone()
+					if pass == nil {
+						pass = http.Header{}
+					}
+					pass.Set(fileserve.HeaderDestination, v)
+				}
+			}
+		}
 		if status != 0 {
 			s.authFailure(rt, strconv.Itoa(status))
 			for k, vals := range pass {
 				w.Header()[k] = slices.Clone(vals)
 			}
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(status)
-			_, _ = w.Write(body)
+			code := fileserve.CodeAuthUnavailable
+			switch status {
+			case http.StatusUnauthorized:
+				code = fileserve.CodeUnauthorized
+			case http.StatusForbidden:
+				code = fileserve.CodeForbidden
+			}
+			fileserve.WriteError(w, status, code, strings.TrimSpace(string(body)))
 			return "", nil, false
 		}
 		return access, pass, true
@@ -536,6 +592,16 @@ func (s *Server) serveRelease(w http.ResponseWriter, r *http.Request, rt *route.
 		fileserve.WriteError(w, http.StatusInternalServerError, fileserve.CodeInternalError, "cannot look up backend pod")
 		return
 	}
+	if addr, ok := backend.Ready(pod); ok && !force {
+		// Other router replicas may be proxying to this Pod too.
+		n, err := s.backendInflight(r.Context(), pod, addr)
+		if err != nil {
+			s.Log.Info("Cannot ask the backend for active transfers", "fileserver", rt.String(), "error", err.Error())
+		} else if n > 0 {
+			fileserve.WriteError(w, http.StatusConflict, fileserve.CodeBusy, "active transfers in progress; retry or pass force=1")
+			return
+		}
+	}
 	if err := s.Backends.Delete(r.Context(), pod); err != nil {
 		fileserve.WriteError(w, http.StatusInternalServerError, fileserve.CodeInternalError, "cannot delete backend pod")
 		return
@@ -546,51 +612,84 @@ func (s *Server) serveRelease(w http.ResponseWriter, r *http.Request, rt *route.
 	writeRel(true, "")
 }
 
-type volumeInUseError struct {
-	claim string
-	pod   string
+// backendInflight asks a backend Pod how many requests it is serving.
+func (s *Server) backendInflight(ctx context.Context, pod *corev1.Pod, addr string) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, inflightTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set(backend.HeaderToken, s.podToken(pod))
+	req.Header.Set(backend.HeaderControl, backend.ControlInflight)
+	resp, err := s.proxy.Transport.RoundTrip(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var out backend.Inflight
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&out); err != nil {
+		return 0, err
+	}
+	if resp.StatusCode != http.StatusOK || out.Inflight == nil {
+		return 0, fmt.Errorf("unexpected answer with status %d", resp.StatusCode)
+	}
+	return *out.Inflight, nil
 }
 
-func (e *volumeInUseError) Error() string {
-	return fmt.Sprintf("RWO claim %s is currently mounted by pod %s", e.claim, e.pod)
+func (s *Server) podToken(pod *corev1.Pod) string {
+	return s.tokens.getOrCompute(s.Backends.Seed, pod, pod.Annotations[backend.AnnotationNonce])
 }
 
-func (s *Server) checkRWOConflict(ctx context.Context, rt *route.Route) error {
-	if !rt.HasRWO() || s.APIReader == nil {
-		return nil
-	}
-	rwoClaims := map[string]bool{}
-	for _, m := range rt.Mounts {
-		if m.RWO {
-			rwoClaims[m.ClaimName] = true
+// usablePod is readyPod making sure that the Pod is not about to be deleted as
+// idle: when the recorded activity is old, it is renewed before proxying.
+func (s *Server) usablePod(ctx context.Context, cfg *config.Config, rt *route.Route, act *activity) (*corev1.Pod, string, error) {
+	for range maxVanishedRetries {
+		pod, addr, err := s.readyPod(ctx, cfg, rt)
+		if err != nil || rt.AlwaysOn || rt.IdleTimeout <= 0 {
+			return pod, addr, err
 		}
-	}
-	ownPod := backend.PodKey(rt.Key).Name
-	pods := &corev1.PodList{}
-	if err := s.APIReader.List(ctx, pods, client.InNamespace(rt.Namespace)); err != nil {
-		return nil
-	}
-	for i := range pods.Items {
-		p := &pods.Items[i]
-		if p.Name == ownPod || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
-			continue
+		last := route.ParseTime(pod.Annotations[v1.AnnotationLastActive])
+		if t := time.Unix(0, act.flushed.Load()); t.After(last) && t.After(pod.CreationTimestamp.Time) {
+			last = t
 		}
-		for _, v := range p.Spec.Volumes {
-			if v.PersistentVolumeClaim != nil && rwoClaims[v.PersistentVolumeClaim.ClaimName] {
-				return &volumeInUseError{claim: v.PersistentVolumeClaim.ClaimName, pod: p.Name}
+		if time.Since(last) < rt.IdleTimeout/2 {
+			return pod, addr, nil
+		}
+		now := time.Now()
+		_, err, _ = s.wake.Do("touch/"+rt.String(), func() (any, error) {
+			tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushPatchTimeout)
+			defer cancel()
+			return nil, s.touchPod(tctx, rt.Key, now)
+		})
+		if !errors.Is(err, errPodGone) {
+			if err != nil {
+				s.Log.V(1).Info("Cannot record backend activity", "fileserver", rt.String(), "error", err.Error())
+			} else {
+				act.flushed.Store(now.UnixNano())
 			}
+			return pod, addr, nil
+		}
+		// The cache still shows a Pod that is gone; wait for it to catch up.
+		select {
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	return nil
+	return nil, "", errPodGone
 }
 
 func (s *Server) serveIsolated(w http.ResponseWriter, r *http.Request, cfg *config.Config, rt *route.Route, access, prefix string, pass http.Header) {
 	act := s.beginActivity(rt.Key)
 	defer s.endActivity(act)
+	if rt.IdleTimeout > 0 {
+		act.interval.Store(int64(max(min(s.FlushInterval, rt.IdleTimeout/3), activityTick)))
+	}
 
-	pod, addr, err := s.readyPod(r.Context(), cfg, rt)
+	pod, addr, err := s.usablePod(r.Context(), cfg, rt, act)
 	if err != nil {
-		if viu, ok := errors.AsType[*volumeInUseError](err); ok {
+		if viu, ok := errors.AsType[*backend.VolumeInUseError](err); ok {
 			fileserve.WriteError(w, http.StatusConflict, fileserve.CodeVolumeInUse, viu.Error())
 			return
 		}
@@ -609,7 +708,7 @@ func (s *Server) serveIsolated(w http.ResponseWriter, r *http.Request, cfg *conf
 	}
 	t := &target{
 		addr:      addr,
-		token:     s.tokens.getOrCompute(s.Backends.Seed, pod, pod.Annotations[backend.AnnotationNonce]),
+		token:     s.podToken(pod),
 		access:    access,
 		prefix:    prefix,
 		pass:      pass,
@@ -652,7 +751,11 @@ func (s *Server) readyPod(ctx context.Context, cfg *config.Config, rt *route.Rou
 				if latest == nil || !latest.Serving() || len(latest.Mounts) == 0 {
 					return nil, errors.New("file server no longer served")
 				}
-				if err := s.checkRWOConflict(ctx, latest); err != nil {
+				// Other requests share this result, so it must not depend on the
+				// request that happens to compute it.
+				cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rwoCheckTimeout)
+				defer cancel()
+				if err := backend.CheckRWOConflict(cctx, s.APIReader, latest); err != nil {
 					return nil, err
 				}
 				return s.Backends.Ensure(context.WithoutCancel(ctx), cfg, latest)
@@ -714,18 +817,31 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		IdleTimeout:       5 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 	}
-	go s.flushLoop(ctx)
+	// Keep recording activity while draining, or the backends of long transfers
+	// are deleted as idle.
+	fctx, stopFlush := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopFlush()
+	go s.flushLoop(fctx)
 	go s.metricsLoop(ctx)
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
+	tcp, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	ln := &drainListener{Listener: tcp}
+	go func() { errc <- srv.Serve(ln) }()
 	select {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
 	}
-	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	sctx, cancel := context.WithTimeout(context.Background(), s.DrainTimeout)
 	defer cancel()
-	return srv.Shutdown(sctx)
+	ln.drain(s.DrainTimeout)
+	if err := srv.Shutdown(sctx); err != nil {
+		return err
+	}
+	return ln.wait(sctx)
 }
 
 func (s *Server) metricsLoop(ctx context.Context) {
@@ -747,7 +863,7 @@ func (s *Server) metricsLoop(ctx context.Context) {
 // flushLoop writes recent backend activity to the Pods' last-active
 // annotation, which the controller uses to delete idle Pods.
 func (s *Server) flushLoop(ctx context.Context) {
-	t := time.NewTicker(s.FlushInterval)
+	t := time.NewTicker(min(s.FlushInterval, activityTick))
 	defer t.Stop()
 	for {
 		select {
@@ -781,6 +897,9 @@ func (s *Server) flushOnce(ctx context.Context) {
 			}
 			continue
 		}
+		if now.Sub(time.Unix(0, flushed)) < time.Duration(act.interval.Load()) {
+			continue // written recently enough
+		}
 		jobs = append(jobs, flushJob{key: key, act: act})
 	}
 	s.actMu.Unlock()
@@ -801,7 +920,7 @@ func (s *Server) flushOnce(ctx context.Context) {
 			pctx, cancel := context.WithTimeout(ctx, flushPatchTimeout)
 			defer cancel()
 			ts := time.Now()
-			if err := s.touchPod(pctx, job.key, ts); err != nil {
+			if err := s.touchPod(pctx, job.key, ts); err != nil && !errors.Is(err, errPodGone) {
 				s.Log.V(1).Info("Cannot record backend activity", "fileserver", job.key.String(), "error", err.Error())
 				return
 			}
@@ -811,14 +930,17 @@ func (s *Server) flushOnce(ctx context.Context) {
 	wg.Wait()
 }
 
+// errPodGone means that the backend Pod is deleted or being deleted.
+var errPodGone = errors.New("backend pod is gone")
+
 func (s *Server) touchPod(ctx context.Context, key route.Key, now time.Time) error {
 	pk := backend.PodKey(key)
 	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, v1.AnnotationLastActive, now.UTC().Format(time.RFC3339))
 	pod := &corev1.Pod{}
 	pod.Name, pod.Namespace = pk.Name, pk.Namespace
 	err := s.Client.Patch(ctx, pod, client.RawPatch(types.MergePatchType, []byte(patch)))
-	if apierrors.IsNotFound(err) {
-		return nil
+	if apierrors.IsNotFound(err) || (err == nil && !pod.DeletionTimestamp.IsZero()) {
+		return errPodGone
 	}
 	return err
 }

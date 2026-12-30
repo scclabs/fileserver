@@ -419,6 +419,8 @@ type resumeState struct {
 	ModTimeNS  int64  `json:"modTimeNS"`
 	SHA256     string `json:"sha256,omitempty"`
 	RemotePath string `json:"remotePath"`
+	// ETag identifies the remote version a partial download comes from.
+	ETag string `json:"etag,omitempty"`
 }
 
 func (c *Client) resumeStateFile(dir, remotePath, localPath string) string {
@@ -719,8 +721,12 @@ func (c *Client) UploadDir(ctx context.Context, remoteDir, localDir string, over
 			if err != nil {
 				return err
 			}
-			_, cerr := io.Copy(tw, f)
+			// Send exactly the declared size even if the file is being appended to.
+			_, cerr := io.CopyN(tw, f, fi.Size())
 			_ = f.Close()
+			if errors.Is(cerr, io.EOF) {
+				cerr = io.ErrUnexpectedEOF
+			}
 			return cerr
 		})
 		if cerr := tw.Close(); err == nil {
@@ -763,33 +769,45 @@ func (c *Client) UploadDir(ctx context.Context, remoteDir, localDir string, over
 	return &out, nil
 }
 
-// DownloadFile downloads remotePath to localPath, optionally resuming from an
-// existing partial file via HTTP Range.
+// DownloadFile downloads remotePath to localPath. With resume it continues a
+// partial download of the same remote version, skips the transfer when the
+// local file already has the remote content, and otherwise starts over.
 func (c *Client) DownloadFile(ctx context.Context, remotePath, localPath string, resume bool) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
 		return 0, err
 	}
+	stateFile := c.resumeStateFile("", "download\x00"+remotePath, localPath)
 	var startOffset int64
+	etag := ""
 	if resume {
 		if fi, err := os.Stat(localPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
-			startOffset = fi.Size()
+			if st, err := loadResumeState(stateFile); err == nil && st.ETag != "" {
+				startOffset, etag = fi.Size(), st.ETag
+			} else if c.sameContent(ctx, remotePath, localPath, fi.Size()) {
+				return fi.Size(), nil
+			}
 		}
 	}
-	resp, err := c.doRetry(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint(remotePath, nil), nil)
-		if err != nil {
-			return nil, err
-		}
-		if startOffset > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", startOffset))
-		}
-		return req, nil
-	})
+	get := func() (*http.Response, error) {
+		return c.doRetry(ctx, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint(remotePath, nil), nil)
+			if err != nil {
+				return nil, err
+			}
+			if startOffset > 0 {
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", startOffset))
+				req.Header.Set("If-Range", etag)
+			}
+			return req, nil
+		})
+	}
+	resp, err := get()
+	if apiErr, ok := errors.AsType[*APIError](err); ok &&
+		startOffset > 0 && apiErr.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		startOffset = 0
+		resp, err = get()
+	}
 	if err != nil {
-		if apiErr, ok := errors.AsType[*APIError](err); ok &&
-			startOffset > 0 && apiErr.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-			return startOffset, nil
-		}
 		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -804,11 +822,42 @@ func (c *Client) DownloadFile(ctx context.Context, remotePath, localPath string,
 	if err != nil {
 		return 0, err
 	}
+	if written == 0 {
+		removeResumeState(stateFile)
+		if tag := resp.Header.Get("ETag"); tag != "" {
+			saveResumeState(stateFile, &resumeState{RemotePath: remotePath, ETag: tag})
+		}
+	}
 	n, cerr := io.Copy(f, resp.Body)
 	if err := f.Close(); cerr == nil {
 		cerr = err
 	}
+	if cerr == nil {
+		removeResumeState(stateFile)
+	}
 	return written + n, cerr
+}
+
+// sameContent reports whether the local file of the given size has the same
+// checksum as remotePath.
+func (c *Client) sameContent(ctx context.Context, remotePath, localPath string, size int64) bool {
+	st, err := c.Stat(ctx, remotePath, false)
+	if err != nil || st.IsDir || st.Size != size {
+		return false
+	}
+	if st, err = c.Stat(ctx, remotePath, true); err != nil || st.SHA256 == "" {
+		return false
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == st.SHA256
 }
 
 // DownloadDir streams remoteDir as tar.gz and safely extracts it into localDir.

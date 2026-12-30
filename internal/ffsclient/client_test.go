@@ -200,3 +200,89 @@ func TestCrossProcessResumableUpload(t *testing.T) {
 		t.Fatalf("expected resume state cleaned up, found %d files", len(ents))
 	}
 }
+
+// TestDownloadResumeChecksVersion checks that resuming never mixes two
+// versions of a remote file.
+func TestDownloadResumeChecksVersion(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("HOME", cache)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	dir := t.TempDir()
+	h, err := fileserve.New(fileserve.Options{Mounts: []fileserve.Mount{{Dir: dir}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+	var cut bool // drop the connection after 1000 bytes
+	var ranges []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ranges = append(ranges, r.Header.Get("Range"))
+		if cut {
+			w = &cutWriter{ResponseWriter: w, left: 1000}
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	cl := &Client{BaseURL: srv.URL, HTTPClient: srv.Client()}
+	ctx := context.Background()
+	remote, local := filepath.Join(dir, "f"), filepath.Join(t.TempDir(), "f")
+	v1, v2 := bytes.Repeat([]byte("1"), 5000), bytes.Repeat([]byte("2"), 5000)
+	write := func(b []byte) {
+		t.Helper()
+		if err := os.WriteFile(remote, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	interrupt := func() {
+		t.Helper()
+		cut = true
+		if n, err := cl.DownloadFile(ctx, "/f", local, false); err == nil || n == 0 || n >= 5000 {
+			t.Fatalf("interrupted download = %d, %v", n, err)
+		}
+		cut, ranges = false, nil
+	}
+	resume := func(want []byte) {
+		t.Helper()
+		if n, err := cl.DownloadFile(ctx, "/f", local, true); err != nil || n != int64(len(want)) {
+			t.Fatalf("resume = %d, %v", n, err)
+		}
+		if got, _ := os.ReadFile(local); !bytes.Equal(got, want) {
+			t.Fatal("resumed file differs from the remote file")
+		}
+	}
+
+	write(v1)
+	interrupt()
+	resume(v1)
+	if len(ranges) != 1 || ranges[0] == "" {
+		t.Errorf("same version not resumed: ranges = %q", ranges)
+	}
+
+	interrupt()
+	write(v2)
+	resume(v2)
+
+	// Without a recorded partial download the local file is compared, not extended.
+	ranges = nil
+	resume(v2)
+	if len(ranges) != 2 {
+		t.Errorf("identical file downloaded again: %d requests", len(ranges))
+	}
+	write(append(v1, "more"...))
+	resume(append(v1, "more"...))
+}
+
+type cutWriter struct {
+	http.ResponseWriter
+	left int
+}
+
+func (w *cutWriter) Write(b []byte) (int, error) {
+	if len(b) > w.left {
+		_, _ = w.ResponseWriter.Write(b[:w.left])
+		_ = http.NewResponseController(w.ResponseWriter).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	w.left -= len(b)
+	return w.ResponseWriter.Write(b)
+}

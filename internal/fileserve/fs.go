@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -86,11 +87,18 @@ func (m *mount) checkHidden(rel string) error {
 // so a symlink cannot bypass hidden patterns. Missing components are not an
 // error here; the subsequent operation reports them.
 func (m *mount) check(rel string) error {
+	_, err := m.realPath(rel)
+	return err
+}
+
+// realPath is check returning the symlink-free name of rel, up to and
+// including its first missing component.
+func (m *mount) realPath(rel string) (string, error) {
 	if err := m.checkHidden(rel); err != nil {
-		return err
+		return "", err
 	}
 	if rel == "." {
-		return nil
+		return rel, nil
 	}
 	const maxSteps = 4096
 	queue := strings.Split(rel, "/")
@@ -98,7 +106,7 @@ func (m *mount) check(rel string) error {
 	links := 0
 	for steps := 0; len(queue) > 0; steps++ {
 		if steps >= maxSteps {
-			return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+			return "", &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 		}
 		comp := queue[0]
 		queue = queue[1:]
@@ -107,13 +115,13 @@ func (m *mount) check(rel string) error {
 		}
 		if comp == ".." {
 			if len(stack) == 0 {
-				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+				return "", &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 			}
 			stack = stack[:len(stack)-1]
 			continue
 		}
 		if m.isHiddenName(comp) {
-			return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+			return "", &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 		}
 		next := comp
 		if len(stack) > 0 {
@@ -130,37 +138,37 @@ func (m *mount) check(rel string) error {
 					case "..":
 						depth--
 						if depth < 0 {
-							return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+							return "", &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 						}
 					default:
 						if m.isHiddenName(rem) {
-							return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+							return "", &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 						}
 						depth++
 					}
 				}
-				return nil
+				return next, nil
 			}
-			return err
+			return "", err
 		}
 		if fi.Mode()&fs.ModeSymlink != 0 {
 			if !m.caps.AllowSymlink {
-				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+				return "", &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 			}
 			links++
 			if links > maxSymlinkDepth {
-				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+				return "", &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 			}
 			target, err := m.root.Readlink(next)
 			if err != nil {
-				return mapErr(err)
+				return "", mapErr(err)
 			}
 			if strings.HasPrefix(target, "/") {
-				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+				return "", &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 			}
 			tParts := strings.Split(target, "/")
 			if len(tParts)+len(queue) > maxPathLen {
-				return &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
+				return "", &fs.PathError{Op: opCheck, Path: rel, Err: fs.ErrNotExist}
 			}
 			merged := make([]string, 0, len(tParts)+len(queue))
 			merged = append(merged, tParts...)
@@ -170,7 +178,10 @@ func (m *mount) check(rel string) error {
 		}
 		stack = append(stack, comp)
 	}
-	return nil
+	if len(stack) == 0 {
+		return ".", nil
+	}
+	return strings.Join(stack, "/"), nil
 }
 
 // visible filters a directory entry for listings. It returns the FileInfo to
@@ -277,8 +288,20 @@ func parseSHA256Hex(raw string) (string, error) {
 	return s, nil
 }
 
+// isSpecial reports whether fi is a FIFO, socket or device.
+func isSpecial(fi fs.FileInfo) bool { return !fi.IsDir() && !fi.Mode().IsRegular() }
+
+// open opens rel for reading. Special files are reported as missing instead of
+// opened, because open(2) on a FIFO blocks until a writer shows up.
+func (m *mount) open(rel string) (*os.File, error) {
+	if fi, err := m.root.Stat(rel); err == nil && isSpecial(fi) {
+		return nil, &fs.PathError{Op: "open", Path: rel, Err: fs.ErrNotExist}
+	}
+	return m.root.Open(rel)
+}
+
 func (m *mount) fileSHA256(rel string, maxBytes int64) (string, error) {
-	f, err := m.root.Open(rel)
+	f, err := m.open(rel)
 	if err != nil {
 		return "", mapErr(err)
 	}
@@ -309,10 +332,38 @@ var (
 
 type writerOnly struct{ io.Writer }
 
+// targetLock serializes the final precondition check and rename onto rel, so
+// that concurrent conditional writes have one winner.
+func (m *mount) targetLock(rel string) func() { return m.locks.lock("target:" + rel) }
+
+// setMode applies the mode a client asked for (required) or keeps the one of
+// the file being replaced.
+func setMode(f *os.File, perm fs.FileMode, required, replaced bool) error {
+	if required {
+		return f.Chmod(perm)
+	}
+	if replaced {
+		keepMode(f, perm)
+	}
+	return nil
+}
+
+// keepMode restores permission bits the umask cleared from a new file. It is
+// best effort: some network filesystems do not support chmod.
+func keepMode(f *os.File, perm fs.FileMode) {
+	if fi, err := f.Stat(); err == nil && fi.Mode().Perm() != perm {
+		_ = f.Chmod(perm)
+	}
+}
+
 // freshStat returns up-to-date metadata for rel. Opening before fstat triggers
 // NFS close-to-open attribute revalidation across multi-replica router Pods; if
 // Open fails with ErrPermission on an unreadable entry, it falls back to Stat.
+// Special files are never opened (see open).
 func (m *mount) freshStat(rel string) (fs.FileInfo, error) {
+	if fi, err := m.root.Stat(rel); err == nil && isSpecial(fi) {
+		return fi, nil
+	}
 	f, err := m.root.Open(rel)
 	if err == nil {
 		fi, serr := f.Stat()

@@ -615,3 +615,32 @@ func TestManagerEnsureReplacesTerminatedPod(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteUnchanged(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t)
+	rt := testRoute(cfg)
+	pod, _ := PodFor(cfg, rt)
+	var rv *string
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(pod).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			o := (&client.DeleteOptions{}).ApplyOptions(opts)
+			rv = nil
+			if o.Preconditions != nil {
+				rv = o.Preconditions.ResourceVersion
+			}
+			return apierrors.NewConflict(corev1.Resource("pods"), obj.GetName(), errors.New("changed"))
+		},
+	}).Build()
+	m := &Manager{Client: cl, Reader: cl}
+	pod.ResourceVersion = "7"
+	if err := m.DeleteUnchanged(context.Background(), pod); !apierrors.IsConflict(err) || rv == nil || *rv != "7" {
+		t.Errorf("DeleteUnchanged: err = %v, resourceVersion = %v", err, rv)
+	}
+	if err := m.Delete(context.Background(), pod); err != nil || rv != nil {
+		t.Errorf("Delete: err = %v, resourceVersion = %v", err, rv)
+	}
+}

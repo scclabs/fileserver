@@ -38,7 +38,6 @@ const (
 	uploadSweepMinInterval = 5 * time.Minute
 	uploadMetaFilename     = "meta.json"
 	uploadDataFilename     = "data"
-	maxUploadSweepPerCall  = 64
 	uploadIDBytes          = 16
 )
 
@@ -126,7 +125,7 @@ func (m *mount) writeUploadMeta(id string, meta *uploadMeta) error {
 	return mapErr(cerr)
 }
 
-func (m *mount) sweepExpiredUploads(now time.Time) {
+func (m *mount) sweepExpiredUploads(now time.Time, ttl time.Duration) {
 	last := m.lastSweep.Load()
 	if last != 0 && now.Sub(time.Unix(0, last)) < uploadSweepMinInterval {
 		return
@@ -138,17 +137,24 @@ func (m *mount) sweepExpiredUploads(now time.Time) {
 	if err != nil {
 		return
 	}
-	names, err := d.Readdirnames(maxUploadSweepPerCall)
+	names, err := d.Readdirnames(-1)
 	_ = d.Close()
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil {
 		return
 	}
 	for _, id := range names {
 		if !validUploadID(id) {
 			continue
 		}
-		meta, err := m.readUploadMeta(id)
-		if err != nil || (!meta.ExpiresAt.IsZero() && now.After(meta.ExpiresAt)) {
+		expired := false
+		if meta, err := m.readUploadMeta(id); err == nil {
+			expired = !meta.ExpiresAt.IsZero() && now.After(meta.ExpiresAt)
+		} else if fi, serr := m.root.Stat(uploadSessionDir(id)); serr == nil {
+			// Unreadable metadata may belong to a session that is just being
+			// created, so only its age makes it garbage.
+			expired = now.Sub(fi.ModTime()) > ttl
+		}
+		if expired {
 			_ = m.root.RemoveAll(uploadSessionDir(id))
 		}
 	}
@@ -220,7 +226,7 @@ func (h *Handler) serveUploadInit(w http.ResponseWriter, r *http.Request, m *mou
 	}
 
 	now := time.Now().UTC()
-	m.sweepExpiredUploads(now)
+	m.sweepExpiredUploads(now, h.effectiveUploadTTL())
 
 	if err := m.root.Mkdir(uploadDirName, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
 		httpError(w, err)
@@ -473,6 +479,7 @@ func (h *Handler) serveUploadComplete(w http.ResponseWriter, r *http.Request, m 
 			return
 		}
 	}
+	defer m.targetLock(rel)()
 	if err := m.checkPreconditions(rel, meta.IfMatch, meta.IfNoneMatch); err != nil {
 		if errors.Is(err, errPreconditionFailed) {
 			WriteError(w, http.StatusPreconditionFailed, CodePreconditionFailed, "precondition failed")

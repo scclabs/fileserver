@@ -154,10 +154,17 @@ func (r *BackendReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if reason == "" {
 		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
-	log.Info("Deleting backend pod", "pod", pod.Name, "reason", reason)
-	if err := r.Backends.Delete(ctx, pod); err != nil {
+	del := r.Backends.Delete
+	if reason == "idle" {
+		// A request may have renewed the activity since the Pod was cached.
+		del = r.Backends.DeleteUnchanged
+	}
+	if err := del(ctx, pod); apierrors.IsConflict(err) {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
+	log.Info("Deleted backend pod", "pod", pod.Name, "reason", reason)
 	if r.Metrics != nil {
 		r.Metrics.BackendPodsDeleted.WithLabelValues(reason).Inc()
 	}

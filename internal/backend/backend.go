@@ -79,6 +79,9 @@ const (
 	HeaderToken  = "X-Fileserver-Token"
 	HeaderAccess = "X-Fileserver-Access"
 	HeaderPrefix = "X-Forwarded-Prefix"
+	// HeaderControl marks a router request about the backend itself.
+	HeaderControl   = "X-Fileserver-Control"
+	ControlInflight = "inflight"
 
 	tokenKey  = "token"
 	container = "fileserver"
@@ -320,17 +323,65 @@ var errReplacing error = replacingError{}
 // IsReplacing reports whether Ensure found an outdated Pod still terminating.
 func IsReplacing(err error) bool { _, ok := err.(replacingError); return ok }
 
-// Delete deletes a backend Pod (only that exact Pod).
-func (m *Manager) Delete(ctx context.Context, pod *corev1.Pod) error {
-	opts := []client.DeleteOption{client.PropagationPolicy(metav1.DeletePropagationBackground)}
-	if uid := pod.UID; uid != "" {
-		opts = append(opts, client.Preconditions{UID: &uid})
-	}
-	err := m.Client.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}}, opts...)
-	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+// VolumeInUseError reports a ReadWriteOnce claim mounted by another Pod.
+type VolumeInUseError struct{ Claim, Pod string }
+
+func (e *VolumeInUseError) Error() string {
+	return fmt.Sprintf("RWO claim %s is currently mounted by pod %s", e.Claim, e.Pod)
+}
+
+// CheckRWOConflict returns a *VolumeInUseError when another active Pod mounts
+// a ReadWriteOnce claim of r. reader should be uncached.
+func CheckRWOConflict(ctx context.Context, reader client.Reader, r *route.Route) error {
+	if !r.HasRWO() || reader == nil {
 		return nil
 	}
-	return err
+	rwoClaims := map[string]bool{}
+	for _, m := range r.Mounts {
+		if m.RWO {
+			rwoClaims[m.ClaimName] = true
+		}
+	}
+	ownPod := PodKey(r.Key).Name
+	pods := &corev1.PodList{}
+	if err := reader.List(ctx, pods, client.InNamespace(r.Namespace)); err != nil {
+		return fmt.Errorf("check RWO claims: %w", err)
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Name == ownPod || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		for _, v := range p.Spec.Volumes {
+			if v.PersistentVolumeClaim != nil && rwoClaims[v.PersistentVolumeClaim.ClaimName] {
+				return &VolumeInUseError{Claim: v.PersistentVolumeClaim.ClaimName, Pod: p.Name}
+			}
+		}
+	}
+	return nil
+}
+
+// Delete deletes a backend Pod (only that exact Pod).
+func (m *Manager) Delete(ctx context.Context, pod *corev1.Pod) error {
+	if err := m.delete(ctx, pod, client.Preconditions{}); !apierrors.IsConflict(err) {
+		return err
+	}
+	return nil
+}
+
+// DeleteUnchanged deletes a backend Pod unless it was modified since it was
+// read, in which case it returns a conflict error.
+func (m *Manager) DeleteUnchanged(ctx context.Context, pod *corev1.Pod) error {
+	return m.delete(ctx, pod, client.Preconditions{ResourceVersion: &pod.ResourceVersion})
+}
+
+func (m *Manager) delete(ctx context.Context, pod *corev1.Pod, pre client.Preconditions) error {
+	if pod.UID != "" {
+		pre.UID = &pod.UID
+	}
+	return client.IgnoreNotFound(m.Client.Delete(ctx,
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}},
+		client.PropagationPolicy(metav1.DeletePropagationBackground), pre))
 }
 
 func companionName(pod, nonce string) string { return config.BoundedName(pod+"-"+nonce, 253) }

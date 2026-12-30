@@ -11,7 +11,7 @@
    - 文件字节流始终走原生 HTTP Body（读支持 `Range` 与 `sendfile(2)`，写支持原子临时文件 `Rename` 与无状态分片续传）；目录列表、元数据、操作结果与错误体统一为 JSON。
    - 彻底移除 `golang.org/x/net/webdav` 与单副本内存锁，消除多副本锁冲突（`412`）与 XML 协议负担。
 3. **URL 路径即资源路径**：
-   - 所有操作均作用在目标资源路径 `/<mount>/<relpath>`（或单卷 `mountAtRoot` 下的 `/<relpath>`），通过 `?op=...` 区分控制操作，使 `External` forward-auth 仅凭 `X-Forwarded-Uri` 即可实施子路径级鉴权。
+   - 所有操作均作用在目标资源路径 `/<mount>/<relpath>`（或单卷 `mountAtRoot` 下的 `/<relpath>`），通过 `?op=...` 区分控制操作，使 `External` forward-auth 仅凭 `X-Forwarded-Uri` 即可实施子路径级鉴权（`move`/`copy` 对源路径与目标路径各校验一次）。
 4. **守住安全与极简边界**：
    - 单 `HTTPRoute`、排除卷永不服务、`External` 鉴权 fail-closed、虚拟实例零对象、后端 Pod 非 root + 只读根文件系统 + `NetworkPolicy`、`os.Root` 沙箱全部不变；所有存储统一走按需隔离后端 Pod，不将任何存储卷挂载进路由器进程。
    - 移除冗余的 PVC 注解心跳唤醒控制器（`VirtualWakeReconciler`），统一由路由器首个 HTTP 请求透明唤醒。
@@ -45,7 +45,7 @@
 
 ### 2.3 统一错误体与状态码
 
-所有 API 错误返回 `{"error":{"code":"...","message":"..."}}`（不泄露宿主机路径）：`400 INVALID_ARGUMENT`、`401 UNAUTHORIZED`、`403 FORBIDDEN`、`404 NOT_FOUND`、`409 ALREADY_EXISTS|DIR_NOT_EMPTY|OFFSET_MISMATCH|VOLUME_IN_USE|BUSY`、`412 PRECONDITION_FAILED`、`413 LIMIT_EXCEEDED|FILE_TOO_LARGE`、`422 CHECKSUM_MISMATCH`、`429 RATE_LIMITED`、`503`/`504`（含 `Retry-After`）、`507 INSUFFICIENT_STORAGE`（`ENOSPC`/`EDQUOT`）。
+所有 API 错误返回 `{"error":{"code":"...","message":"..."}}`（不泄露宿主机路径）：`400 INVALID_ARGUMENT`、`401 UNAUTHORIZED`、`403 FORBIDDEN`、`404 NOT_FOUND`、`409 ALREADY_EXISTS|DIR_NOT_EMPTY|OFFSET_MISMATCH|VOLUME_IN_USE|BUSY`、`412 PRECONDITION_FAILED`、`413 LIMIT_EXCEEDED|FILE_TOO_LARGE`、`422 CHECKSUM_MISMATCH`、`429 RATE_LIMITED`、`502 BACKEND_UNAVAILABLE`、`503`/`504`（含 `Retry-After`）、`507 INSUFFICIENT_STORAGE`（`ENOSPC`/`EDQUOT`）。
 
 ## 3. 平台与数据面增强
 

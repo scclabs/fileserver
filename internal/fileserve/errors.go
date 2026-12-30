@@ -46,6 +46,7 @@ const (
 	CodeCrossMountUnsupported = "CROSS_MOUNT_UNSUPPORTED"
 	CodeInsufficientStorage   = "INSUFFICIENT_STORAGE"
 	CodeBackendStarting       = "BACKEND_STARTING"
+	CodeBackendUnavailable    = "BACKEND_UNAVAILABLE"
 	CodeAuthUnavailable       = "AUTH_UNAVAILABLE"
 	CodeSuspended             = "SUSPENDED"
 	CodeWakeTimeout           = "WAKE_TIMEOUT"
@@ -102,11 +103,15 @@ func mapErr(err error) error {
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrExist) {
 		return err
 	}
+	op, name, cause := "", "", error(nil)
 	if pe, ok := errors.AsType[*fs.PathError](err); ok {
-		if errors.Is(pe.Err, syscall.ENOTDIR) || errors.Is(pe.Err, syscall.ELOOP) ||
-			strings.Contains(pe.Err.Error(), "escapes from parent") {
-			return &fs.PathError{Op: pe.Op, Path: pe.Path, Err: fs.ErrNotExist}
-		}
+		op, name, cause = pe.Op, pe.Path, pe.Err
+	} else if le, ok := errors.AsType[*os.LinkError](err); ok {
+		op, name, cause = le.Op, le.New, le.Err
+	}
+	if cause != nil && (errors.Is(cause, syscall.ENOTDIR) || errors.Is(cause, syscall.ELOOP) ||
+		strings.Contains(cause.Error(), "escapes from parent")) {
+		return &fs.PathError{Op: op, Path: name, Err: fs.ErrNotExist}
 	}
 	return err
 }
@@ -122,11 +127,11 @@ func httpError(w http.ResponseWriter, err error) {
 		WriteError(w, http.StatusConflict, CodeDirNotEmpty, "directory is not empty")
 	case errors.Is(err, os.ErrNotExist):
 		WriteError(w, http.StatusNotFound, CodeNotFound, "not found")
-	case errors.Is(err, os.ErrPermission):
+	case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EROFS):
 		WriteError(w, http.StatusForbidden, CodeForbidden, "forbidden")
 	case errors.Is(err, os.ErrExist):
 		WriteError(w, http.StatusConflict, CodeAlreadyExists, "already exists")
-	case errors.Is(err, os.ErrInvalid), errors.Is(err, syscall.EISDIR):
+	case errors.Is(err, os.ErrInvalid), errors.Is(err, syscall.EISDIR), errors.Is(err, syscall.ENAMETOOLONG):
 		WriteError(w, http.StatusBadRequest, CodeInvalidArgument, "invalid path or operation")
 	default:
 		WriteError(w, http.StatusInternalServerError, CodeInternalError, "internal server error")

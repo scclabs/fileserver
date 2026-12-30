@@ -148,6 +148,7 @@ func main() {
 		LeaderElection:                enableLeaderElection,
 		LeaderElectionID:              leaseID,
 		LeaderElectionReleaseOnCancel: true,
+		GracefulShutdownTimeout:       new(shutdownTimeout),
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to create manager")
@@ -219,6 +220,13 @@ func main() {
 
 var _ manager.Runnable = routerRunnable{}
 
+// The router drains requests in flight for drainTimeout; both fit the chart's
+// default terminationGracePeriodSeconds of 60.
+const (
+	drainTimeout    = 55 * time.Second
+	shutdownTimeout = 58 * time.Second
+)
+
 type routerOptions struct {
 	loader          *config.Loader
 	backends        *backend.Manager
@@ -249,7 +257,7 @@ func setupRouter(ctx context.Context, mgr ctrl.Manager, o routerOptions) (health
 		}
 		return s.Namespace + "/" + s.Name, s
 	}
-	if _, err := inf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+	reg, err := inf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
 		AddFunc: func(o any) {
 			if k, s := key(o); k != "" {
 				creds.Set(k, s)
@@ -265,7 +273,8 @@ func setupRouter(ctx context.Context, mgr ctrl.Manager, o routerOptions) (health
 				creds.Set(k, nil)
 			}
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("watch credentials secrets: %w", err)
 	}
 	compiler := &router.Compiler{Client: mgr.GetClient(), Config: loader, Index: index, ConfigNamespace: configNamespace}
@@ -275,12 +284,16 @@ func setupRouter(ctx context.Context, mgr ctrl.Manager, o routerOptions) (health
 	srv := &router.Server{
 		Index: index, Config: loader, Reader: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Client: mgr.GetClient(),
 		Backends: backends, Credentials: creds, Metrics: collector,
-		Log: ctrl.Log.WithName("router"), WakeTimeout: wakeTimeout,
+		Log: ctrl.Log.WithName("router"), WakeTimeout: wakeTimeout, DrainTimeout: drainTimeout,
 	}
 	srv.Init()
 	if err := mgr.Add(routerRunnable{run: func(ctx context.Context) error {
 		if !mgr.GetCache().WaitForCacheSync(ctx) {
 			return fmt.Errorf("cache did not sync")
+		}
+		// The cache syncs before its handlers have seen the initial Secrets.
+		if !toolscache.WaitForCacheSync(ctx.Done(), reg.HasSynced) {
+			return fmt.Errorf("credentials did not sync")
 		}
 		if err := compiler.CompileAll(ctx); err != nil {
 			return fmt.Errorf("compile routes: %w", err)

@@ -96,7 +96,7 @@ kubectl get ffs -A
 | `podSecurityContext` | `runAsNonRoot: true`, `seccompProfile: RuntimeDefault` | 算子 Pod 安全上下文 |
 | `extraArgs` | `[]` | 追加的算子命令行参数（如 `--shard-count`） |
 | `resources` | requests `50m`/`128Mi`，limits `512Mi` 内存 | 算子资源 |
-| `terminationGracePeriodSeconds` | `60` | 算子 Pod 优雅退出宽限期（用于排空路由器在途传输） |
+| `terminationGracePeriodSeconds` | `60` | 算子 Pod 优雅退出宽限期（路由器最多用 55 秒排空在途传输） |
 | `lifecycle` | `{}` | 可选容器生命周期钩子（默认 distroless 镜像不含 shell） |
 | `imagePullSecrets`、`priorityClassName`、`nodeSelector`、`tolerations`、`affinity`、`topologySpreadConstraints`、`podAnnotations`、`podLabels` | 空 | 算子调度与元数据 |
 

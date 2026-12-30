@@ -119,6 +119,8 @@ const (
 	maxNameLength = 253
 	opArchive     = "archive"
 	opExtract     = "extract"
+	opMove        = "move"
+	opCopy        = "copy"
 )
 
 var mountNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
@@ -409,9 +411,9 @@ func (h *Handler) serveMountPost(w http.ResponseWriter, r *http.Request, m *moun
 		h.serveArchivePost(w, r, m, sub)
 	case "mkdir":
 		h.serveMkdir(w, r, m, sub)
-	case "move":
+	case opMove:
 		h.serveMove(w, r, m, sub, base)
-	case "copy":
+	case opCopy:
 		h.serveCopy(w, r, m, sub, base)
 	case opExtract:
 		h.serveExtract(w, r, m, sub)
@@ -490,7 +492,7 @@ func (h *Handler) authorizeWrite(r *http.Request, m *mount, op string) (int, str
 		if !c.AllowDelete {
 			return http.StatusForbidden, CodeForbidden, "delete is disabled"
 		}
-	case r.Method == http.MethodPost && op == "move":
+	case r.Method == http.MethodPost && op == opMove:
 		if !c.AllowUpload || !c.AllowDelete {
 			return http.StatusForbidden, CodeForbidden, "move requires upload and delete capabilities"
 		}

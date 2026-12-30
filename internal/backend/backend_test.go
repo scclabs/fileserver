@@ -62,11 +62,10 @@ func testConfig(t *testing.T) *config.Config {
 
 func testRoute(cfg *config.Config) *route.Route {
 	r := &route.Route{
-		Key:  route.Key{Namespace: "team", Name: "docs"},
-		UID:  "uid-docs",
-		Mode: v1.ExecutionModeIsolatedPod,
+		Key: route.Key{Namespace: "team", Name: "docs"},
+		UID: "uid-docs",
 		Mounts: []route.Mount{
-			{Name: "data", ClaimName: "data", SubPath: "sub/dir", Pool: "nfs", Dir: "/pools/nfs/x/sub/dir"},
+			{Name: "data", ClaimName: "data", SubPath: "sub/dir", Dir: "/ignored/sub/dir"},
 			{Name: "data-ro", ClaimName: "data", ReadOnly: true},
 			{Name: "logs", ClaimName: "logs"},
 		},
@@ -185,7 +184,7 @@ func TestPodFor(t *testing.T) {
 		}
 	}
 
-	// The spec env lists local dirs without subPath or pool.
+	// The spec env lists local dirs without subPath.
 	env := findEnv(c, EnvSpec)
 	if env == nil {
 		t.Fatal("no spec env")
@@ -198,7 +197,7 @@ func TestPodFor(t *testing.T) {
 		t.Fatalf("spec mounts = %+v", spec.Mounts)
 	}
 	for _, m := range spec.Mounts {
-		if m.Dir != DataDir+"/"+m.Name || m.SubPath != "" || m.Pool != "" {
+		if m.Dir != DataDir+"/"+m.Name || m.SubPath != "" {
 			t.Errorf("spec mount %+v", m)
 		}
 	}
@@ -207,7 +206,7 @@ func TestPodFor(t *testing.T) {
 	}
 
 	// PodFor must not mutate the route.
-	if r.Mounts[0].Dir != "/pools/nfs/x/sub/dir" || r.Mounts[0].SubPath != "sub/dir" {
+	if r.Mounts[0].Dir != "/ignored/sub/dir" || r.Mounts[0].SubPath != "sub/dir" {
 		t.Errorf("route mutated: %+v", r.Mounts[0])
 	}
 }

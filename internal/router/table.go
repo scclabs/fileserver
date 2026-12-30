@@ -15,9 +15,8 @@ limitations under the License.
 */
 
 // Package router is the single data-plane entry point: the platform routes
-// every file server host (or path) to it, it authenticates requests, serves
-// shared-pool volumes in-process and proxies the rest to on-demand isolated
-// backend Pods.
+// every file server host (or path) to it, it authenticates requests, and
+// proxies them to on-demand isolated backend Pods.
 package router
 
 import (
@@ -29,7 +28,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/route"
 )
 
@@ -157,7 +155,7 @@ type Index struct {
 	mu     sync.Mutex
 	byNS   map[string]map[route.Key]*route.Route
 	claims map[claimKey]map[route.Key]*route.Route
-	counts map[v1.ExecutionMode]int
+	count  int
 	// OnRemove is called (outside the lock) for routes that disappeared or changed.
 	OnRemove func(old *route.Route, removed bool)
 }
@@ -167,7 +165,6 @@ func NewIndex() *Index {
 	return &Index{
 		byNS:   map[string]map[route.Key]*route.Route{},
 		claims: map[claimKey]map[route.Key]*route.Route{},
-		counts: map[v1.ExecutionMode]int{},
 	}
 }
 
@@ -195,17 +192,11 @@ func (ix *Index) Namespaces() []string {
 	return slices.Collect(maps.Keys(ix.byNS))
 }
 
-// Counts returns the number of routes per execution mode in O(1).
-func (ix *Index) Counts() map[string]int {
+// Count returns the total number of compiled routes in O(1).
+func (ix *Index) Count() int {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	out := make(map[string]int, len(ix.counts))
-	for m, n := range ix.counts {
-		if n > 0 {
-			out[string(m)] = n
-		}
-	}
-	return out
+	return ix.count
 }
 
 // Replace sets the routes of namespace ns.
@@ -225,7 +216,7 @@ func (ix *Index) Replace(ns string, routes []*route.Route) {
 			next[k] = o // keep the identical old pointer
 			continue
 		}
-		ix.counts[o.Mode]--
+		ix.count--
 		if lk := lookupKey(o); lk.valid() {
 			delete(ix.claims[lk], k)
 			if len(ix.claims[lk]) == 0 {
@@ -243,7 +234,7 @@ func (ix *Index) Replace(ns string, routes []*route.Route) {
 		if o, ok := old[k]; ok && o == n {
 			continue
 		}
-		ix.counts[n.Mode]++
+		ix.count++
 		if lk := lookupKey(n); lk.valid() {
 			if ix.claims[lk] == nil {
 				ix.claims[lk] = map[route.Key]*route.Route{}

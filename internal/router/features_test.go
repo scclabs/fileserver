@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,7 +60,7 @@ fileServer:
   image: example.com/fs:1
 `
 	h := newHarness(t, cfg)
-	rt := h.sharedRoute("docs")
+	rt := h.servedRoute("docs")
 	rt.Host = testDomain
 	rt.PathPrefix = "/files/" + teamNS + "/docs"
 	h.s.Index.Replace(teamNS, []*route.Route{rt})
@@ -89,7 +90,7 @@ fileServer:
   image: example.com/fs:1
 `
 	hw := newHarness(t, cfgWild)
-	rtw := hw.sharedRoute("docs")
+	rtw := hw.servedRoute("docs")
 	rtw.Host = testDomain
 	rtw.PathPrefix = "/files/" + teamNS + "/docs"
 	hw.s.Index.Replace(teamNS, []*route.Route{rtw})
@@ -114,7 +115,9 @@ func TestKubernetesAuthMode(t *testing.T) {
 	}
 	var trCalls, sarCalls atomic.Int32
 	var forceErr atomic.Bool
-	c := fake.NewClientBuilder().WithScheme(sch).WithObjects(cm).WithInterceptorFuncs(interceptor.Funcs{
+	podName := config.WorkloadName("docs")
+	pod := readyPod(podName, "docs", "hash-kube", "nonce-kube")
+	c := fake.NewClientBuilder().WithScheme(sch).WithObjects(cm, pod).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
 			if forceErr.Load() {
 				return errors.New("apiserver down")
@@ -166,19 +169,37 @@ func TestKubernetesAuthMode(t *testing.T) {
 	s.MarkReady()
 	dir := t.TempDir()
 	rt := &route.Route{
-		Key:      route.Key{Namespace: teamNS, Name: "docs"},
-		Host:     sharedHost,
-		AuthMode: v1.AuthModeKubernetes,
-		Mode:     v1.ExecutionModeShared,
-		Mounts:   []route.Mount{{Name: "data", ClaimName: "data", Dir: dir}},
-		Caps:     route.Capabilities{AllowUpload: true, AllowDelete: true, AllowSearch: true, AllowArchive: true},
-		Digest:   "d-kube",
+		Key:         route.Key{Namespace: teamNS, Name: "docs"},
+		Host:        docsHost,
+		AuthMode:    v1.AuthModeKubernetes,
+		Mounts:      []route.Mount{{Name: "data", ClaimName: "data", Dir: dir}},
+		Caps:        route.Capabilities{AllowUpload: true, AllowDelete: true, AllowSearch: true, AllowArchive: true},
+		BackendHash: "hash-kube",
+		Digest:      "d-kube",
 	}
+	fh, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps, rt.CORS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := backend.Token(testSeed, teamNS, podName, "nonce-kube")
+	beSrv := httptest.NewServer(backend.Handler(tok, fh))
+	d := &net.Dialer{Timeout: 2 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return d.DialContext(ctx, network, beSrv.Listener.Addr().String())
+		},
+	}
+	s.proxy.Transport = tr
+	t.Cleanup(func() {
+		tr.CloseIdleConnections()
+		beSrv.Close()
+		_ = fh.Close()
+	})
 	s.Index.Replace(teamNS, []*route.Route{rt})
 
 	doReq := func(method, path, body, tok string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, "http://"+sharedHost+path, strings.NewReader(body))
-		r.Host = sharedHost
+		r := httptest.NewRequest(method, "http://"+docsHost+path, strings.NewReader(body))
+		r.Host = docsHost
 		if tok != "" {
 			r.Header.Set("Authorization", "Bearer "+tok)
 		}
@@ -197,8 +218,8 @@ func TestKubernetesAuthMode(t *testing.T) {
 	}
 	// RO agent can GET via X-Fileserver-Authorization (apiserver-proxy fallback).
 	{
-		r := httptest.NewRequest(http.MethodGet, "http://"+sharedHost+"/data/?format=json", nil)
-		r.Host = sharedHost
+		r := httptest.NewRequest(http.MethodGet, "http://"+docsHost+"/data/?format=json", nil)
+		r.Host = docsHost
 		r.Header.Set(fileserve.HeaderProxyAuthorization, "Bearer ro-tok")
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)
@@ -251,7 +272,6 @@ func TestRWOConflictCheckAndRelease(t *testing.T) {
 		Host:              "rwofs." + testDomain,
 		AuthMode:          v1.AuthModeBasic,
 		CredentialsSecret: credsSecret,
-		Mode:              v1.ExecutionModeIsolatedPod,
 		Mounts:            []route.Mount{{Name: "rwo-data", ClaimName: "rwo-data", RWO: true}},
 		Caps:              route.Capabilities{AllowUpload: true, AllowDelete: true},
 		Digest:            "d-rwo",

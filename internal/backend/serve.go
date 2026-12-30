@@ -51,12 +51,7 @@ func FileserveOptions(mounts []route.Mount, atRoot bool, caps route.Capabilities
 		if atRoot && len(mounts) == 1 {
 			name = ""
 		}
-		fm := fileserve.Mount{Name: name, Dir: m.Dir, ReadOnly: m.ReadOnly}
-		if m.PoolRoot != "" {
-			fm.PoolRoot = m.PoolRoot
-			fm.PVRel = m.PVRel
-			fm.SubPath = m.SubPath
-		}
+		fm := fileserve.Mount{Name: name, Dir: m.Dir, SubPath: m.SubPath, ReadOnly: m.ReadOnly}
 		opts.Mounts = append(opts.Mounts, fm)
 	}
 	return opts

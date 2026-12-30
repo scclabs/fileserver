@@ -15,9 +15,9 @@ limitations under the License.
 */
 
 // Package backend builds and manages the isolated backend Pods that serve a
-// file server whose volumes the router cannot reach itself. A backend Pod is
-// a bare Pod (no Deployment or Service): the router creates it on demand,
-// proxies to its IP with an HMAC token, and the controller deletes it when idle.
+// file server on demand. A backend Pod is a bare Pod (no Deployment or
+// Service): the router creates it on the first request, proxies to its IP with
+// an HMAC token, and the controller deletes it when idle.
 package backend
 
 import (

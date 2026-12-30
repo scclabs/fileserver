@@ -85,7 +85,6 @@ type Config struct {
 	FileServer     FileServer          `json:"fileServer"`
 	AutoProvision  AutoProvisionConfig `json:"autoProvision,omitzero"`
 	VolumeFilter   VolumeFilter        `json:"volumeFilter,omitzero"`
-	DataPlane      DataPlane           `json:"dataPlane,omitzero"`
 	ExternalAuth   ExternalAuth        `json:"externalAuth,omitzero"`
 	KubernetesAuth KubernetesAuth      `json:"kubernetesAuth,omitzero"`
 	NetworkPolicy  NetworkPolicyConfig `json:"networkPolicy,omitzero"`
@@ -120,10 +119,9 @@ type AutoProvisionConfig struct {
 // AutoProvisionTemplate holds the initial FileServerSpec fields applied when
 // creating an auto-provisioned FileServer.
 type AutoProvisionTemplate struct {
-	AuthMode      v1.FileServerAuthMode `json:"authMode,omitempty"`
-	ExecutionMode v1.ExecutionMode      `json:"executionMode,omitempty"`
-	IdleTimeout   *metav1.Duration      `json:"idleTimeout,omitempty"`
-	MountAtRoot   *bool                 `json:"mountAtRoot,omitempty"`
+	AuthMode    v1.FileServerAuthMode `json:"authMode,omitempty"`
+	IdleTimeout *metav1.Duration      `json:"idleTimeout,omitempty"`
+	MountAtRoot *bool                 `json:"mountAtRoot,omitempty"`
 }
 
 // Lazy reports whether provisioning waits until an AutoServable PVC exists.
@@ -166,9 +164,8 @@ func (a AutoProvisionConfig) BuildSpec(cfg *Config) v1.FileServerSpec {
 		authMode = v1.FileServerAuthMode(cfg.FileServer.DefaultAuthMode)
 	}
 	spec := v1.FileServerSpec{
-		AuthMode:      authMode,
-		ExecutionMode: a.Template.ExecutionMode,
-		MountAtRoot:   a.Template.MountAtRoot,
+		AuthMode:    authMode,
+		MountAtRoot: a.Template.MountAtRoot,
 	}
 	if a.Template.IdleTimeout != nil && a.Template.IdleTimeout.Duration > 0 {
 		d := *a.Template.IdleTimeout
@@ -290,37 +287,6 @@ func anyLabelMatch(labels, sel map[string]string) bool {
 	return false
 }
 
-// DataPlane configures where file servers are served.
-type DataPlane struct {
-	// DefaultExecutionMode applies to file servers without spec.executionMode
-	// and to virtual per-claim file servers: Auto (default), Shared or IsolatedPod.
-	DefaultExecutionMode v1.ExecutionMode `json:"defaultExecutionMode,omitempty"`
-	// SharedPools are storage backends the router has mounted itself, so it
-	// can serve their volumes in-process without starting a Pod.
-	SharedPools []SharedPool `json:"sharedPools,omitempty"`
-}
-
-// SharedPool maps the PersistentVolumes of one storage backend into a
-// directory mounted into the router Pods.
-type SharedPool struct {
-	// Name identifies the pool in logs and metrics.
-	Name string `json:"name"`
-	// CSIDriver matches spec.csi.driver of the PersistentVolume.
-	CSIDriver string `json:"csiDriver"`
-	// VolumeAttributes must all be equal in spec.csi.volumeAttributes of the
-	// PersistentVolume, e.g. the NFS server and export.
-	VolumeAttributes map[string]string `json:"volumeAttributes,omitempty"`
-	// PathAttribute names the volumeAttribute holding the volume's directory
-	// relative to MountPath (e.g. "subdir" or "subvolumePath"). Empty uses the
-	// PersistentVolume name.
-	PathAttribute string `json:"pathAttribute,omitempty"`
-	// StripPathPrefix optionally strips a leading absolute prefix from the
-	// PathAttribute value (e.g. "/volumes/csi" for CephFS subvolumes).
-	StripPathPrefix string `json:"stripPathPrefix,omitempty"`
-	// MountPath is where the router Pods mount the root of the pool.
-	MountPath string `json:"mountPath"`
-}
-
 // ExternalAuth configures the HTTP forward-auth contract used for
 // authMode: External. The router sends a GET to VerifyURL+VerifyPath with the
 // ForwardHeaders of the client request and the templated RequestHeaders;
@@ -372,7 +338,7 @@ func Parse(data []byte) (*Config, error) {
 	}
 	for _, fn := range []func(*Config) error{
 		validateGateway, validateCORS, validateFileServer, validateAutoProvision, validateVolumeFilter,
-		validateDataPlane, validateExternalAuth, validateKubernetesAuth, validateNetworkPolicy,
+		validateExternalAuth, validateKubernetesAuth, validateNetworkPolicy,
 	} {
 		if err := fn(c); err != nil {
 			return nil, err
@@ -555,11 +521,6 @@ func validateAutoProvision(c *Config) error {
 	default:
 		return fmt.Errorf("parse config: autoProvision.template.authMode %q must be Basic, External, or Kubernetes", a.Template.AuthMode)
 	}
-	switch a.Template.ExecutionMode {
-	case "", v1.ExecutionModeAuto, v1.ExecutionModeShared, v1.ExecutionModeIsolatedPod:
-	default:
-		return fmt.Errorf("parse config: autoProvision.template.executionMode %q must be Auto, Shared, or IsolatedPod", a.Template.ExecutionMode)
-	}
 	if a.Template.IdleTimeout != nil && a.Template.IdleTimeout.Duration <= 0 {
 		return fmt.Errorf("parse config: autoProvision.template.idleTimeout must be positive")
 	}
@@ -608,38 +569,6 @@ func validateVolumeFilter(c *Config) error {
 		return err
 	}
 	return validateLabelMap("volumeFilter.autoExcludeLabels", c.VolumeFilter.AutoExcludeLabels)
-}
-
-func validateDataPlane(c *Config) error {
-	d := &c.DataPlane
-	switch d.DefaultExecutionMode {
-	case "":
-		d.DefaultExecutionMode = v1.ExecutionModeAuto
-	case v1.ExecutionModeAuto, v1.ExecutionModeShared, v1.ExecutionModeIsolatedPod:
-	default:
-		return fmt.Errorf("parse config: dataPlane.defaultExecutionMode %q must be Auto, Shared or IsolatedPod", d.DefaultExecutionMode)
-	}
-	names := map[string]bool{}
-	for i := range d.SharedPools {
-		p := &d.SharedPools[i]
-		field := fmt.Sprintf("dataPlane.sharedPools[%d]", i)
-		if p.Name == "" || names[p.Name] {
-			return fmt.Errorf("parse config: %s.name must be set and unique", field)
-		}
-		names[p.Name] = true
-		if p.CSIDriver == "" {
-			return fmt.Errorf("parse config: %s.csiDriver must be set", field)
-		}
-		if !path.IsAbs(p.MountPath) || path.Clean(p.MountPath) != p.MountPath || p.MountPath == "/" {
-			return fmt.Errorf("parse config: %s.mountPath %q must be a clean absolute path other than /", field, p.MountPath)
-		}
-		if p.StripPathPrefix != "" && p.StripPathPrefix != "/" {
-			if err := ValidatePathPrefix(field+".stripPathPrefix", p.StripPathPrefix); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // DefaultForwardHeaders are the client headers sent to the auth service by default.

@@ -70,7 +70,7 @@ const (
 // +kubebuilder:rbac:groups=fileserver.scclabs.dev,resources=fileservers/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims;persistentvolumes;namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=create
@@ -185,12 +185,10 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	now := r.now()
 	pod := &corev1.Pod{}
 	hasPod := false
-	if rt.Mode == v1.ExecutionModeIsolatedPod {
-		if err := r.Get(ctx, backend.PodKey(rt.Key), pod); err == nil {
-			hasPod = pod.Annotations[backend.AnnotationOwner] == rt.Name
-		} else if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
+	if err := r.Get(ctx, backend.PodKey(rt.Key), pod); err == nil {
+		hasPod = pod.Annotations[backend.AnnotationOwner] == rt.Name
+	} else if !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
 	}
 	result, err := r.wakeBackend(ctx, cfg, fs, rt, pod, &hasPod, now)
 	if err != nil {
@@ -218,7 +216,7 @@ func (r *FileServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 // server a heartbeat or alwaysOn asks for; pod is updated in place.
 func (r *FileServerReconciler) wakeBackend(ctx context.Context, cfg *config.Config, fs *v1.FileServer,
 	rt *route.Route, pod *corev1.Pod, hasPod *bool, now time.Time) (ctrl.Result, error) {
-	if !rt.Serving() || rt.Mode != v1.ExecutionModeIsolatedPod || len(rt.Mounts) == 0 {
+	if !rt.Serving() || len(rt.Mounts) == 0 {
 		return ctrl.Result{}, nil
 	}
 	if !wantsBackend(rt, now) {
@@ -424,7 +422,6 @@ func CreateCredentials(ctx context.Context, c client.Client, apiReader client.Re
 func (r *FileServerReconciler) computeStatus(fs *v1.FileServer, rt *route.Route, secret string, hasPod bool, pod *corev1.Pod) {
 	st := &fs.Status
 	st.ObservedGeneration = fs.Generation
-	st.ExecutionMode = rt.Mode
 	st.Secret = secret
 	st.SkippedVolumes = rt.Skipped
 	st.Volumes = nil
@@ -467,9 +464,6 @@ func (r *FileServerReconciler) computeStatus(fs *v1.FileServer, rt *route.Route,
 	case len(rt.Mounts) == 0:
 		st.Phase = v1.FileServerIdle
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "NoVolumes", "no volume is served"
-	case rt.Mode == v1.ExecutionModeShared:
-		st.Phase = v1.FileServerReady
-		cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "Serving", "served by the shared router"
 	case !hasPod:
 		st.Phase = v1.FileServerIdle
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "Idle", "a backend pod starts on the first request"
@@ -515,7 +509,6 @@ func (r *FileServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Secret{}, secretHandler(c), builder.WithPredicates(shard)).
 		Watches(&corev1.Pod{}, podHandler(), builder.WithPredicates(shard, podChanged())).
 		Watches(&corev1.PersistentVolumeClaim{}, pvcHandler(c), builder.WithPredicates(shard, pvcSpecChanged())).
-		Watches(&corev1.PersistentVolume{}, r.pvHandler(c)).
 		Watches(&corev1.ConfigMap{}, r.configHandler(c)).
 		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Complete(r)
@@ -612,34 +605,6 @@ func pvcHandler(c client.Client) handler.EventHandler {
 	})
 }
 
-func (r *FileServerReconciler) pvHandler(c client.Client) handler.EventHandler {
-	enqueueRef := func(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], ref *corev1.ObjectReference) {
-		if ref == nil || ref.Namespace == "" || !r.Shard.Owns(ref.Namespace) {
-			return
-		}
-		for _, req := range fileServersByClaim(ctx, c, ref.Namespace, ref.Name) {
-			q.Add(req)
-		}
-	}
-	return handler.TypedFuncs[client.Object, reconcile.Request]{
-		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueueRef(ctx, q, e.Object.(*corev1.PersistentVolume).Spec.ClaimRef)
-		},
-		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			o, ok1 := e.ObjectOld.(*corev1.PersistentVolume)
-			n, ok2 := e.ObjectNew.(*corev1.PersistentVolume)
-			if !ok1 || !ok2 || !pvChanged(o, n) {
-				return
-			}
-			enqueueRef(ctx, q, o.Spec.ClaimRef)
-			enqueueRef(ctx, q, n.Spec.ClaimRef)
-		},
-		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueueRef(ctx, q, e.Object.(*corev1.PersistentVolume).Spec.ClaimRef)
-		},
-	}
-}
-
 func (r *FileServerReconciler) hostnameHandler(c client.Client) handler.EventHandler {
 	contenders := func(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], hosts ...string) {
 		for _, h := range hosts {
@@ -713,16 +678,6 @@ func pvcSpecChanged() predicate.Predicate {
 				o.Annotations[v1.AnnotationAllowRWO] != n.Annotations[v1.AnnotationAllowRWO]
 		},
 	}
-}
-
-func pvChanged(o, n *corev1.PersistentVolume) bool {
-	if o.DeletionTimestamp.IsZero() != n.DeletionTimestamp.IsZero() || o.Status.Phase != n.Status.Phase {
-		return true
-	}
-	if !equality.Semantic.DeepEqual(o.Spec.ClaimRef, n.Spec.ClaimRef) {
-		return true
-	}
-	return !equality.Semantic.DeepEqual(o.Spec.CSI, n.Spec.CSI)
 }
 
 // podChanged passes backend Pod events that change status or activity.

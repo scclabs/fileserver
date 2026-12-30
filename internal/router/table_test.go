@@ -25,7 +25,6 @@ import (
 
 	"go.uber.org/goleak"
 
-	v1 "github.com/scclabs/fileserver/api/v1alpha1"
 	"github.com/scclabs/fileserver/internal/route"
 )
 
@@ -41,7 +40,6 @@ func mkRoute(ns, name, host string, created time.Duration, digest string) *route
 		Host:    host,
 		Created: t0.Add(created),
 		Digest:  digest,
-		Mode:    v1.ExecutionModeShared,
 	}
 }
 
@@ -90,8 +88,8 @@ func TestIndexReplaceAndLookup(t *testing.T) {
 	if ix.Get(unpub.Key) != unpub {
 		t.Error("Get must return unpublished routes")
 	}
-	if c := ix.Counts(); c[string(v1.ExecutionModeShared)] != 4 {
-		t.Errorf("counts = %v", c)
+	if c := ix.Count(); c != 4 {
+		t.Errorf("count = %d, want 4", c)
 	}
 	if !slices.Equal(ix.Namespaces(), []string{"ns1"}) {
 		t.Errorf("namespaces = %v", ix.Namespaces())

@@ -102,7 +102,6 @@ var _ = Describe("FileServer controller", func() {
 		Eventually(func(g Gomega) {
 			fs := getFS(ns, "files")
 			g.Expect(fs.Status.Phase).To(Equal(v1.FileServerIdle))
-			g.Expect(fs.Status.ExecutionMode).To(Equal(v1.ExecutionModeIsolatedPod))
 			g.Expect(fs.Status.Volumes).To(Equal([]string{"data"}))
 			g.Expect(fs.Status.URL).To(HavePrefix("https://files-files-" + ns + "-"))
 			g.Expect(fs.Status.URL).To(HaveSuffix(".example.com:7443/"))

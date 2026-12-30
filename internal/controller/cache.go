@@ -51,7 +51,6 @@ func CacheOptions(configNamespace string) cache.Options {
 				Transform: secretCacheTransform,
 			},
 			&corev1.PersistentVolumeClaim{}: {Transform: pvcCacheTransform},
-			&corev1.PersistentVolume{}:      {Transform: pvCacheTransform},
 			&corev1.Namespace{}:             {Transform: namespaceCacheTransform},
 			&corev1.ConfigMap{}: {
 				Namespaces: map[string]cache.Config{configNamespace: {}},
@@ -130,30 +129,6 @@ func pvcCacheTransform(obj any) (any, error) {
 	pvc.Spec = corev1.PersistentVolumeClaimSpec{AccessModes: pvc.Spec.AccessModes, VolumeName: pvc.Spec.VolumeName}
 	pvc.Status = corev1.PersistentVolumeClaimStatus{Phase: pvc.Status.Phase}
 	return pvc, nil
-}
-
-func pvCacheTransform(obj any) (any, error) {
-	_, _ = stripCommonMetadata(obj)
-	pv, ok := obj.(*corev1.PersistentVolume)
-	if !ok {
-		return obj, nil
-	}
-	pv.Annotations = nil
-	pv.Labels = nil
-	pv.Finalizers = nil
-	pv.OwnerReferences = nil
-	spec := corev1.PersistentVolumeSpec{}
-	if ref := pv.Spec.ClaimRef; ref != nil {
-		spec.ClaimRef = &corev1.ObjectReference{Namespace: ref.Namespace, Name: ref.Name, UID: ref.UID}
-	}
-	if csi := pv.Spec.CSI; csi != nil {
-		spec.CSI = &corev1.CSIPersistentVolumeSource{
-			Driver: csi.Driver, VolumeAttributes: csi.VolumeAttributes,
-		}
-	}
-	pv.Spec = spec
-	pv.Status = corev1.PersistentVolumeStatus{Phase: pv.Status.Phase}
-	return pv, nil
 }
 
 func secretCacheTransform(obj any) (any, error) {

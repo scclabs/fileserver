@@ -18,8 +18,7 @@ limitations under the License.
 //
 // Every filesystem access goes through an *os.Root opened per mount, so "..",
 // absolute symlinks and symlink races cannot escape a mount directory. The
-// handler is used both in-process by the shared router and inside per-instance
-// backend Pods.
+// handler runs inside each per-instance isolated backend Pod.
 package fileserve
 
 import (
@@ -47,16 +46,11 @@ type Mount struct {
 	// Name is the path segment under the instance root. "" means the mount is
 	// served at "/" and is only allowed when it is the only mount.
 	Name string
-	// Dir is the absolute local directory, opened with os.OpenRoot when
-	// PoolRoot is empty.
+	// Dir is the absolute local directory, opened with os.OpenRoot.
 	Dir string
-	// PoolRoot, PVRel and SubPath enable hierarchical os.Root containment for
-	// shared storage pools: os.OpenRoot(PoolRoot) -> OpenRoot(PVRel) ->
-	// OpenRoot(SubPath), preventing symlinks in SubPath from escaping the PV
-	// or pool. When PoolRoot is empty, Dir (and optional SubPath) is used.
-	PoolRoot string
-	PVRel    string
-	SubPath  string
+	// SubPath optionally opens a clean relative subdirectory under Dir via a
+	// nested os.Root, preventing symlinks in SubPath from escaping Dir.
+	SubPath string
 	// ReadOnly forbids every write method on this mount.
 	ReadOnly bool
 }
@@ -249,32 +243,6 @@ func openMountRoot(i int, m Mount) (*os.Root, error) {
 		if err := validateRelSubdir(m.SubPath); err != nil {
 			return nil, fmt.Errorf("fileserve: mount %q: subPath: %w", m.Name, err)
 		}
-	}
-	if m.PoolRoot != "" {
-		if !filepath.IsAbs(m.PoolRoot) {
-			return nil, fmt.Errorf("fileserve: mount %d: poolRoot must be absolute", i)
-		}
-		if err := validateRelSubdir(m.PVRel); err != nil {
-			return nil, fmt.Errorf("fileserve: mount %q: pvRel: %w", m.Name, err)
-		}
-		poolRoot, err := os.OpenRoot(m.PoolRoot)
-		if err != nil {
-			return nil, fmt.Errorf("fileserve: mount %q: open pool root: %w", m.Name, err)
-		}
-		pvRoot, err := poolRoot.OpenRoot(m.PVRel)
-		_ = poolRoot.Close()
-		if err != nil {
-			return nil, fmt.Errorf("fileserve: mount %q: open pv root: %w", m.Name, err)
-		}
-		if m.SubPath == "" {
-			return pvRoot, nil
-		}
-		subRoot, err := pvRoot.OpenRoot(m.SubPath)
-		_ = pvRoot.Close()
-		if err != nil {
-			return nil, fmt.Errorf("fileserve: mount %q: open subPath root: %w", m.Name, err)
-		}
-		return subRoot, nil
 	}
 	if !filepath.IsAbs(m.Dir) {
 		return nil, fmt.Errorf("fileserve: mount %d: directory must be absolute", i)

@@ -49,7 +49,7 @@ const (
 	testDomain   = "files.example.com"
 	opNamespace  = "fs-system"
 	teamNS       = "team"
-	sharedHost   = "docs." + testDomain
+	docsHost     = "docs." + testDomain
 	rwUser       = "alice"
 	rwPass       = "rw-secret"
 	roUser       = "bob"
@@ -62,10 +62,15 @@ const (
 var testSeed = []byte("0123456789abcdef0123456789abcdef")
 
 type harness struct {
+	t   testing.TB
 	s   *Server
 	c   client.Client
 	cfg *config.Config
 	dir string
+
+	beMu   sync.Mutex
+	beSrv  *httptest.Server
+	beByTk map[string]http.Handler
 }
 
 func newHarness(t testing.TB, cfgYAML string, objs ...client.Object) *harness {
@@ -100,32 +105,71 @@ func newHarness(t testing.TB, cfgYAML string, objs ...client.Object) *harness {
 	}
 	s.Init()
 	s.MarkReady()
+	h := &harness{t: t, s: s, c: c, cfg: cfg, beByTk: map[string]http.Handler{}}
 	t.Cleanup(func() {
 		s.auth.client.CloseIdleConnections()
 		if tr, ok := s.proxy.Transport.(*http.Transport); ok {
 			tr.CloseIdleConnections()
 		}
-		s.shared.closeAll()
+		if h.beSrv != nil {
+			h.beSrv.Close()
+		}
 	})
 
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello world"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return &harness{s: s, c: c, cfg: cfg, dir: dir}
+	h.dir = dir
+	return h
 }
 
-func (h *harness) sharedRoute(name string) *route.Route {
-	return &route.Route{
+// servedRoute returns a route backed by a real in-process fileserve backend
+// behind backend.Handler token verification and a matching ready Pod.
+func (h *harness) servedRoute(name string) *route.Route {
+	h.t.Helper()
+	podName := config.WorkloadName(name)
+	hash := "hash-" + name
+	nonce := "nonce-" + name
+	rt := &route.Route{
 		Key:               route.Key{Namespace: teamNS, Name: name},
+		UID:               types.UID("uid-" + name),
 		Host:              name + "." + testDomain,
 		AuthMode:          v1.AuthModeBasic,
 		CredentialsSecret: credsSecret,
-		Mode:              v1.ExecutionModeShared,
 		Mounts:            []route.Mount{{Name: "data", ClaimName: "data", Dir: h.dir}},
 		Caps:              route.Capabilities{AllowUpload: true, AllowDelete: true, AllowSearch: true, AllowArchive: true, EnableCORS: true},
+		BackendHash:       hash,
 		Digest:            "d-" + name,
 	}
+	pod := readyPod(podName, name, hash, nonce)
+	if err := h.c.Create(context.Background(), pod); err != nil {
+		h.t.Fatalf("create ready pod %s: %v", podName, err)
+	}
+	fh, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps, rt.CORS))
+	if err != nil {
+		h.t.Fatalf("fileserve.New: %v", err)
+	}
+	h.t.Cleanup(func() { _ = fh.Close() })
+	tok := backend.Token(testSeed, teamNS, podName, nonce)
+
+	h.beMu.Lock()
+	h.beByTk[tok] = backend.Handler(tok, fh)
+	if h.beSrv == nil {
+		h.beSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.beMu.Lock()
+			handler := h.beByTk[r.Header.Get(backend.HeaderToken)]
+			h.beMu.Unlock()
+			if handler == nil {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		h.routeProxyTo(h.beSrv.Listener.Addr().String())
+	}
+	h.beMu.Unlock()
+	return rt
 }
 
 type reqOpt func(*http.Request)
@@ -153,19 +197,19 @@ func (h *harness) do(method, host, target, body string, opts ...reqOpt) *httptes
 	return w
 }
 
-func TestServerShared(t *testing.T) {
+func TestServerBasicAndFileOps(t *testing.T) {
 	h := newHarness(t, subdomainCfg)
-	rt := h.sharedRoute("docs")
+	rt := h.servedRoute("docs")
 	h.s.Index.Replace(teamNS, []*route.Route{rt})
 
 	t.Run("no credentials", func(t *testing.T) {
-		w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "")
+		w := h.do(http.MethodGet, docsHost, "/data/hello.txt", "")
 		if w.Code != http.StatusUnauthorized || !strings.HasPrefix(w.Header().Get("WWW-Authenticate"), "Basic ") {
 			t.Errorf("status=%d www-auth=%q", w.Code, w.Header().Get("WWW-Authenticate"))
 		}
 	})
 	t.Run("rw GET", func(t *testing.T) {
-		w := h.do(http.MethodGet, sharedHost+":443", "/data/hello.txt", "", auth(rwUser, rwPass))
+		w := h.do(http.MethodGet, docsHost+":443", "/data/hello.txt", "", auth(rwUser, rwPass))
 		if w.Code != http.StatusOK || w.Body.String() != "hello world" {
 			t.Errorf("status=%d body=%q", w.Code, w.Body.String())
 		}
@@ -177,7 +221,7 @@ func TestServerShared(t *testing.T) {
 		}
 	})
 	t.Run("rw PUT", func(t *testing.T) {
-		w := h.do(http.MethodPut, sharedHost, "/data/new.txt", "new", auth(rwUser, rwPass))
+		w := h.do(http.MethodPut, docsHost, "/data/new.txt", "new", auth(rwUser, rwPass))
 		if w.Code/100 != 2 {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
@@ -186,7 +230,7 @@ func TestServerShared(t *testing.T) {
 		}
 	})
 	t.Run("ro PUT forbidden", func(t *testing.T) {
-		w := h.do(http.MethodPut, sharedHost, "/data/ro.txt", "x", auth(roUser, roPass))
+		w := h.do(http.MethodPut, docsHost, "/data/ro.txt", "x", auth(roUser, roPass))
 		if w.Code != http.StatusForbidden {
 			t.Errorf("status=%d", w.Code)
 		}
@@ -194,23 +238,23 @@ func TestServerShared(t *testing.T) {
 			t.Error("read-only user wrote a file")
 		}
 		for _, m := range []string{http.MethodDelete, http.MethodPatch, http.MethodPost} {
-			if w := h.do(m, sharedHost, "/data/hello.txt", "", auth(roUser, roPass)); w.Code != http.StatusForbidden {
+			if w := h.do(m, docsHost, "/data/hello.txt", "", auth(roUser, roPass)); w.Code != http.StatusForbidden {
 				t.Errorf("%s by ro user: status=%d", m, w.Code)
 			}
 		}
 		// Multi-select POST ?op=archive is read-only and allowed for ro users.
-		if w := h.do(http.MethodPost, sharedHost, "/data/?op=archive", `{"paths":["hello.txt"]}`, auth(roUser, roPass)); w.Code != http.StatusOK {
+		if w := h.do(http.MethodPost, docsHost, "/data/?op=archive", `{"paths":["hello.txt"]}`, auth(roUser, roPass)); w.Code != http.StatusOK {
 			t.Errorf("POST ?op=archive by ro user: status=%d body=%s", w.Code, w.Body.String())
 		}
 	})
 	t.Run("ro GET", func(t *testing.T) {
-		w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(roUser, roPass))
+		w := h.do(http.MethodGet, docsHost, "/data/hello.txt", "", auth(roUser, roPass))
 		if w.Code != http.StatusOK || w.Body.String() != "hello world" {
 			t.Errorf("status=%d", w.Code)
 		}
 	})
 	t.Run("range", func(t *testing.T) {
-		w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(roUser, roPass), header("Range", "bytes=6-10"))
+		w := h.do(http.MethodGet, docsHost, "/data/hello.txt", "", auth(roUser, roPass), header("Range", "bytes=6-10"))
 		if w.Code != http.StatusPartialContent || w.Body.String() != "world" {
 			t.Errorf("status=%d body=%q", w.Code, w.Body.String())
 		}
@@ -221,14 +265,14 @@ func TestServerShared(t *testing.T) {
 		}
 	})
 	t.Run("CORS preflight without auth", func(t *testing.T) {
-		w := h.do(http.MethodOptions, sharedHost, "/data/hello.txt", "",
+		w := h.do(http.MethodOptions, docsHost, "/data/hello.txt", "",
 			header("Origin", "https://app.example.com"), header("Access-Control-Request-Method", "PUT"))
 		if w.Code/100 != 2 || w.Header().Get("Access-Control-Allow-Origin") == "" || w.Header().Get("Access-Control-Allow-Methods") == "" {
 			t.Errorf("status=%d headers=%v", w.Code, w.Header())
 		}
 	})
 	t.Run("wrong password", func(t *testing.T) {
-		if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, "nope"), remote("10.9.9.9:1")); w.Code != http.StatusUnauthorized {
+		if w := h.do(http.MethodGet, docsHost, "/data/hello.txt", "", auth(rwUser, "nope"), remote("10.9.9.9:1")); w.Code != http.StatusUnauthorized {
 			t.Errorf("status=%d", w.Code)
 		}
 	})
@@ -236,10 +280,10 @@ func TestServerShared(t *testing.T) {
 
 func TestServerCORSDisabledRequiresAuth(t *testing.T) {
 	h := newHarness(t, subdomainCfg)
-	rt := h.sharedRoute("docs")
+	rt := isolatedRoute("docs", docsHost, "")
 	rt.Caps.EnableCORS = false
 	h.s.Index.Replace(teamNS, []*route.Route{rt})
-	w := h.do(http.MethodOptions, sharedHost, "/data/hello.txt", "",
+	w := h.do(http.MethodOptions, docsHost, "/data/hello.txt", "",
 		header("Origin", "https://app.example.com"), header("Access-Control-Request-Method", "PUT"))
 	if w.Code != http.StatusUnauthorized {
 		t.Errorf("status=%d", w.Code)
@@ -248,11 +292,11 @@ func TestServerCORSDisabledRequiresAuth(t *testing.T) {
 
 func TestServerNotServing(t *testing.T) {
 	h := newHarness(t, subdomainCfg)
-	sus := h.sharedRoute("sus")
+	sus := isolatedRoute("sus", "sus."+testDomain, "")
 	sus.Suspended = true
-	failed := h.sharedRoute("bad")
+	failed := isolatedRoute("bad", "bad."+testDomain, "")
 	failed.Failure = &route.Failure{Reason: "X", Message: "broken spec"}
-	empty := h.sharedRoute("empty")
+	empty := isolatedRoute("empty", "empty."+testDomain, "")
 	empty.Mounts = nil
 	h.s.Index.Replace(teamNS, []*route.Route{sus, failed, empty})
 
@@ -278,7 +322,7 @@ func TestServerNotReady(t *testing.T) {
 	if err := h.s.Ready(nil); err == nil {
 		t.Error("Ready() = nil before MarkReady")
 	}
-	if w := h.do(http.MethodGet, sharedHost, "/", ""); w.Code != http.StatusServiceUnavailable {
+	if w := h.do(http.MethodGet, docsHost, "/", ""); w.Code != http.StatusServiceUnavailable {
 		t.Errorf("status=%d", w.Code)
 	}
 	h.s.MarkReady()
@@ -289,43 +333,43 @@ func TestServerNotReady(t *testing.T) {
 
 func TestServerMissingCredentialsSecret(t *testing.T) {
 	h := newHarness(t, subdomainCfg)
-	rt := h.sharedRoute("docs")
+	rt := isolatedRoute("docs", docsHost, "")
 	rt.CredentialsSecret = "missing"
 	h.s.Index.Replace(teamNS, []*route.Route{rt})
-	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusUnauthorized {
+	if w := h.do(http.MethodGet, docsHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusUnauthorized {
 		t.Errorf("status=%d", w.Code)
 	}
 }
 
 func TestServerThrottlesFailures(t *testing.T) {
 	h := newHarness(t, subdomainCfg)
-	h.s.Index.Replace(teamNS, []*route.Route{h.sharedRoute("docs")})
+	h.s.Index.Replace(teamNS, []*route.Route{h.servedRoute("docs")})
 	const attacker = "10.1.1.1:5555"
 	for i := range 10 {
-		if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, "wrong"), remote(attacker)); w.Code != http.StatusUnauthorized {
+		if w := h.do(http.MethodGet, docsHost, "/data/hello.txt", "", auth(rwUser, "wrong"), remote(attacker)); w.Code != http.StatusUnauthorized {
 			t.Fatalf("attempt %d: status=%d", i, w.Code)
 		}
 	}
-	w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass), remote(attacker))
+	w := h.do(http.MethodGet, docsHost, "/data/hello.txt", "", auth(rwUser, rwPass), remote(attacker))
 	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
 		t.Errorf("status=%d retry-after=%q", w.Code, w.Header().Get("Retry-After"))
 	}
 	// Other clients are unaffected.
-	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass), remote("10.2.2.2:1")); w.Code != http.StatusOK {
+	if w := h.do(http.MethodGet, docsHost, "/data/hello.txt", "", auth(rwUser, rwPass), remote("10.2.2.2:1")); w.Code != http.StatusOK {
 		t.Errorf("other client: status=%d", w.Code)
 	}
 	// Requests without credentials never count as failures.
 	for range 20 {
-		h.do(http.MethodGet, sharedHost, "/", "", remote("10.3.3.3:1"))
+		h.do(http.MethodGet, docsHost, "/", "", remote("10.3.3.3:1"))
 	}
-	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass), remote("10.3.3.3:1")); w.Code != http.StatusOK {
+	if w := h.do(http.MethodGet, docsHost, "/data/hello.txt", "", auth(rwUser, rwPass), remote("10.3.3.3:1")); w.Code != http.StatusOK {
 		t.Errorf("anonymous probes throttled: status=%d", w.Code)
 	}
 }
 
 func TestServerPathMode(t *testing.T) {
 	h := newHarness(t, pathCfg)
-	rt := h.sharedRoute("docs")
+	rt := h.servedRoute("docs")
 	rt.Host = testDomain
 	rt.PathPrefix = "/files/" + teamNS + "/docs"
 	h.s.Index.Replace(teamNS, []*route.Route{rt})
@@ -416,7 +460,6 @@ func isolatedRoute(name, host, prefix string) *route.Route {
 		PathPrefix:        prefix,
 		AuthMode:          v1.AuthModeBasic,
 		CredentialsSecret: credsSecret,
-		Mode:              v1.ExecutionModeIsolatedPod,
 		Mounts:            []route.Mount{{Name: "data", ClaimName: "data"}},
 		BackendHash:       "hash-1",
 		Digest:            "d-" + name,
@@ -618,81 +661,6 @@ func TestServerExternalAuth(t *testing.T) {
 	}
 }
 
-func TestOnRemoveClosesSharedHandler(t *testing.T) {
-	h := newHarness(t, subdomainCfg)
-	rt := h.sharedRoute("docs")
-	h.s.Index.Replace(teamNS, []*route.Route{rt})
-	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
-		t.Fatalf("status=%d", w.Code)
-	}
-	if !h.s.shared.has(rt.Key) {
-		t.Fatal("shared handler not cached")
-	}
-	// Same digest reuses the handler.
-	e1, err := h.s.acquireSharedHandler(rt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e2, err := h.s.acquireSharedHandler(rt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if e1.h != e2.h {
-		t.Error("handler not reused for the same digest")
-	}
-	e1.release()
-	e2.release()
-	// A changed route drops the cached handler.
-	changed := h.sharedRoute("docs")
-	changed.Digest = "new"
-	h.s.Index.Replace(teamNS, []*route.Route{changed})
-	if h.s.shared.has(rt.Key) {
-		t.Error("handler of a changed route still cached")
-	}
-	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
-		t.Fatalf("status=%d", w.Code)
-	}
-	h.s.Index.Replace(teamNS, nil)
-	if h.s.shared.has(rt.Key) {
-		t.Error("handler of a removed route still cached")
-	}
-}
-
-func TestSharedCacheLRUEvictionAndRefCount(t *testing.T) {
-	h := newHarness(t, subdomainCfg)
-	h.s.shared = newSharedCache(2)
-	r1 := h.sharedRoute("a")
-	r2 := h.sharedRoute("b")
-	r3 := h.sharedRoute("c")
-	h.s.Index.Replace(teamNS, []*route.Route{r1, r2, r3})
-
-	// Hold a reference on r1 while evicting it via r2 and r3.
-	e1, err := h.s.acquireSharedHandler(r1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if w := h.do(http.MethodGet, r2.Host, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
-		t.Fatalf("r2 status=%d", w.Code)
-	}
-	if w := h.do(http.MethodGet, r3.Host, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
-		t.Fatalf("r3 status=%d", w.Code)
-	}
-	if h.s.shared.has(r1.Key) {
-		t.Error("r1 should have been evicted by LRU cap")
-	}
-	// Evicted handler remains usable while referenced, then closes on release.
-	req := httptest.NewRequest(http.MethodGet, "/data/hello.txt", nil)
-	rec := httptest.NewRecorder()
-	e1.h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Errorf("in-flight evicted handler failed: status=%d", rec.Code)
-	}
-	e1.release()
-	if !e1.dead.Load() || e1.refs.Load() != 0 {
-		t.Errorf("unexpected refcount state: dead=%v refs=%d", e1.dead.Load(), e1.refs.Load())
-	}
-}
-
 func TestExternalAuthPassHeadersSurviveConnectionSmuggling(t *testing.T) {
 	svc := newFakeAuthService(t)
 	cfgYAML := subdomainCfg + "externalAuth:\n  verifyURL: " + svc.srv.URL + "\n  cacheTTL: 0s\n  passResponseHeaders: [X-User]\n"
@@ -733,20 +701,6 @@ func TestPathModeEncodedPrefixRawPath(t *testing.T) {
 }
 
 func TestCompilerPredicates(t *testing.T) {
-	pvOld := &corev1.PersistentVolume{
-		Spec:   corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{Namespace: "ns-a", Name: "pvc-1", UID: "u1"}},
-		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
-	}
-	pvSame := pvOld.DeepCopy()
-	if pvChanged(pvOld, pvSame) {
-		t.Error("identical PV should not trigger update")
-	}
-	pvUnbound := pvOld.DeepCopy()
-	pvUnbound.Spec.ClaimRef = nil
-	if !pvChanged(pvOld, pvUnbound) {
-		t.Error("unbound PV must trigger update")
-	}
-
 	pvcOld := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.AnnotationLastActive: "t1"}},
 		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-1"},
@@ -773,16 +727,6 @@ func TestCompilerPredicates(t *testing.T) {
 	nsTerm.DeletionTimestamp = &now
 	if !namespaceChanged(nsOld, nsTerm) {
 		t.Error("terminating namespace must trigger route recompilation")
-	}
-}
-
-func TestSharedHandlerOpenError(t *testing.T) {
-	h := newHarness(t, subdomainCfg)
-	rt := h.sharedRoute("docs")
-	rt.Mounts[0].Dir = filepath.Join(h.dir, "does-not-exist")
-	h.s.Index.Replace(teamNS, []*route.Route{rt})
-	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusServiceUnavailable {
-		t.Errorf("status=%d", w.Code)
 	}
 }
 
@@ -827,13 +771,14 @@ func TestReadyPodFailsFastOnRouteChange(t *testing.T) {
 	rt.BackendHash = rt.Backend(h.cfg).Hash()
 	h.s.Index.Replace(teamNS, []*route.Route{rt})
 
-	// Switch the route to Shared shortly after the wakeup begins; readyPod must
-	// return 503 promptly instead of spinning for the full 5s WakeTimeout.
+	// Suspend the route shortly after wakeup begins; readyPod must return 503
+	// promptly instead of spinning for the full 5s WakeTimeout.
 	go func() {
 		time.Sleep(150 * time.Millisecond)
-		shared := h.sharedRoute("iso")
-		shared.Digest = "d-iso-shared"
-		h.s.Index.Replace(teamNS, []*route.Route{shared})
+		updated := isolatedRoute("iso", "iso."+testDomain, "")
+		updated.Suspended = true
+		updated.Digest = "d-iso-suspended"
+		h.s.Index.Replace(teamNS, []*route.Route{updated})
 	}()
 	start := time.Now()
 	w := h.do(http.MethodGet, rt.Host, "/", "", auth(rwUser, rwPass))
@@ -886,38 +831,8 @@ func TestActivityFlushRaceSafe(t *testing.T) {
 	wg.Wait()
 }
 
-func TestAcquireSharedHandlerUnderLRUChurn(t *testing.T) {
+func TestServerRunShutdown(t *testing.T) {
 	h := newHarness(t, subdomainCfg)
-	h.s.shared = newSharedCache(1)
-	routes := []*route.Route{h.sharedRoute("a"), h.sharedRoute("b"), h.sharedRoute("c"), h.sharedRoute("d")}
-	h.s.Index.Replace(teamNS, routes)
-
-	var wg sync.WaitGroup
-	for _, rt := range routes {
-		wg.Go(func() {
-			for range 25 {
-				e, err := h.s.acquireSharedHandler(rt)
-				if err != nil {
-					t.Errorf("acquireSharedHandler(%s) failed under LRU churn: %v", rt.Name, err)
-					return
-				}
-				e.release()
-			}
-		})
-	}
-	wg.Wait()
-}
-
-func TestServerRunClosesSharedHandlersOnShutdown(t *testing.T) {
-	h := newHarness(t, subdomainCfg)
-	rt := h.sharedRoute("docs")
-	h.s.Index.Replace(teamNS, []*route.Route{rt})
-	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
-		t.Fatalf("status=%d", w.Code)
-	}
-	if !h.s.shared.has(rt.Key) {
-		t.Fatal("expected cached shared handler")
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- h.s.Run(ctx, "127.0.0.1:0") }()
@@ -925,29 +840,5 @@ func TestServerRunClosesSharedHandlersOnShutdown(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Run() error = %v", err)
-	}
-	if h.s.shared.has(rt.Key) {
-		t.Error("shared handler not closed on Run shutdown")
-	}
-}
-
-func BenchmarkSharedServe(b *testing.B) {
-	h := newHarness(b, subdomainCfg)
-	rt := h.sharedRoute("docs")
-	h.s.Index.Replace(teamNS, []*route.Route{rt})
-	// Warm the shared handler cache.
-	if w := h.do(http.MethodGet, sharedHost, "/data/hello.txt", "", auth(rwUser, rwPass)); w.Code != http.StatusOK {
-		b.Fatalf("warmup status=%d", w.Code)
-	}
-	req := httptest.NewRequest(http.MethodGet, "/data/hello.txt", nil)
-	req.Host = sharedHost
-	req.SetBasicAuth(rwUser, rwPass)
-	b.ReportAllocs()
-	for b.Loop() {
-		w := httptest.NewRecorder()
-		h.s.ServeHTTP(w, req)
-		if w.Code != http.StatusOK {
-			b.Fatalf("status=%d", w.Code)
-		}
 	}
 }

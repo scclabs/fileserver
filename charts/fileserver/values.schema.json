@@ -450,15 +450,6 @@
                     "Kubernetes"
                   ]
                 },
-                "executionMode": {
-                  "type": "string",
-                  "enum": [
-                    "",
-                    "Auto",
-                    "Shared",
-                    "IsolatedPod"
-                  ]
-                },
                 "idleTimeout": {
                   "type": [
                     "string",
@@ -493,59 +484,6 @@
               "type": "object",
               "additionalProperties": {
                 "type": "string"
-              }
-            }
-          }
-        },
-        "dataPlane": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "defaultExecutionMode": {
-              "type": "string",
-              "enum": [
-                "Auto",
-                "Shared",
-                "IsolatedPod"
-              ]
-            },
-            "sharedPools": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "name",
-                  "csiDriver",
-                  "mountPath"
-                ],
-                "properties": {
-                  "name": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "csiDriver": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "volumeAttributes": {
-                    "type": "object",
-                    "additionalProperties": {
-                      "type": "string"
-                    }
-                  },
-                  "pathAttribute": {
-                    "type": "string"
-                  },
-                  "stripPathPrefix": {
-                    "type": "string",
-                    "pattern": "^(/.*)?$"
-                  },
-                  "mountPath": {
-                    "type": "string",
-                    "pattern": "^/.+"
-                  }
-                }
               }
             }
           }
@@ -664,12 +602,6 @@
               }
             }
           }
-        },
-        "extraVolumes": {
-          "type": "array"
-        },
-        "extraVolumeMounts": {
-          "type": "array"
         }
       }
     },

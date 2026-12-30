@@ -13,7 +13,7 @@
 3. **URL 路径即资源路径**：
    - 所有操作均作用在目标资源路径 `/<mount>/<relpath>`（或单卷 `mountAtRoot` 下的 `/<relpath>`），通过 `?op=...` 区分控制操作，使 `External` forward-auth 仅凭 `X-Forwarded-Uri` 即可实施子路径级鉴权。
 4. **守住安全与极简边界**：
-   - 单 `HTTPRoute`、排除卷永不服务、`External` 鉴权 fail-closed、虚拟实例零对象、后端 Pod 非 root + 只读根文件系统 + `NetworkPolicy`、`os.Root` 沙箱与共享池 PV `claimRef` 双向 UID 校验全部不变。
+   - 单 `HTTPRoute`、排除卷永不服务、`External` 鉴权 fail-closed、虚拟实例零对象、后端 Pod 非 root + 只读根文件系统 + `NetworkPolicy`、`os.Root` 沙箱全部不变；所有存储统一走按需隔离后端 Pod，不将任何存储卷挂载进路由器进程。
    - 移除冗余的 PVC 注解心跳唤醒控制器（`VirtualWakeReconciler`），统一由路由器首个 HTTP 请求透明唤醒。
 
 ## 2. HTTP + JSON File API 契约
@@ -41,7 +41,7 @@
 | 删除 | `DELETE /<path>[?recursive=1]` | 删除非空目录必须显式传 `recursive=1`，否则返 `409 DIR_NOT_EMPTY` |
 | 流式归档解压 | `POST /<dir>/?op=extract&archive=tar\|tar.gz\|zip` | 支持 `strip`、`overwrite`、`preserveMode`；全程经 `os.Root`，严格拦截路径穿越、隐藏文件、特殊文件、越界符号链接及文件数/字节/深度超限（`413`） |
 | 分片断点续传 | `POST ?op=upload-init` → `PUT ?op=upload-part&id=&offset=` → `GET ?op=upload-status&id=` → `POST ?op=upload-complete&id=` / `DELETE ?op=upload-abort&id=` | 会话落盘在同卷隐藏目录 `.fileserve-uploads/<id>/`，多副本路由器天然无状态共享，支持每片 SHA-256 校验与错误回滚截断、完成时原子 `Rename`、过期会话惰性清理 |
-| 显式释放后端 | `POST /?op=release[&force=1]` | 仅作用于 `IsolatedPod`，无在途请求时立即删除后端 Pod 释放卷锁（有在途请求返 `409 BUSY`） |
+| 显式释放后端 | `POST /?op=release[&force=1]` | 无在途请求时立即删除后端 Pod 释放卷锁（有在途请求返 `409 BUSY`） |
 
 ### 2.3 统一错误体与状态码
 
@@ -50,9 +50,8 @@
 ## 3. 平台与数据面增强
 
 - **精细化 CORS（`config.cors`）**：支持 `allowedOrigins`（精确来源或单级通配符子域 `https://*.example.com`）、`allowCredentials: true`（校验不得与 `*` 或空列表并用）以及完整允许头（含 `X-Api-Key`、`X-Destination`、`X-File-Mode`、`X-Checksum-SHA256`、`X-Expected-Offset`）。
-- **共享池路径前缀剥离（`config.dataPlane.sharedPools[].stripPathPrefix`）**：兼容 CephFS CSI 等在 `volumeAttributes` 中写入绝对路径（如 `/volumes/csi/csi-vol-xxx/...`）的驱动；未配置时仍严格拒绝绝对路径。
 - **`Path` 模式集群内路由（`config.gateway.internalHosts`）与代理鉴权头**：Chart 在 `Path` 模式下默认注入 `internalHosts: ["*"]`，使集群内 Service 直连、`kubectl port-forward` 与 Kubernetes API Server Service Proxy 开箱可用；经 `apiserver-proxy` 转发时 `kubectl-ffs` 通过 `X-Fileserver-Authorization` 传递文件服务凭据，避免与 kubeconfig 鉴权冲突或被 API Server 剥离。
-- **RWO PVC 安全协作**：虚拟实例仅在 PVC 显式标注 `fileserver.scclabs.dev/allow-rwo: "true"` 时纳入 RWO 卷；拉起 `IsolatedPod` 前通过非缓存 `APIReader` 预检同命名空间活跃 Pod，若已被占用立即返回 `409 VOLUME_IN_USE`；配合 `POST /?op=release` 实现传完即放锁。
+- **RWO PVC 安全协作**：虚拟实例仅在 PVC 显式标注 `fileserver.scclabs.dev/allow-rwo: "true"` 时纳入 RWO 卷；拉起后端 Pod 前通过非缓存 `APIReader` 预检同命名空间活跃 Pod，若已被占用立即返回 `409 VOLUME_IN_USE`；配合 `POST /?op=release` 实现传完即放锁。
 - **原生 `Kubernetes` 鉴权模式（`authMode: Kubernetes`）**：验证 `Authorization: Bearer <token>` 的 `TokenReview` + 对各挂载 PVC 的 `SubjectAccessReview`（读查 `get`、写查 `update`），短 TTL 缓存并 fail-closed。
 
 ## 4. `kubectl-ffs` CLI（面向 Agent 与开发者）

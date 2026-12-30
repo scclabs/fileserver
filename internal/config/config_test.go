@@ -57,8 +57,13 @@ func TestParseDefaults(t *testing.T) {
 }
 
 func TestParseRejectsUnknownFields(t *testing.T) {
-	if _, err := Parse([]byte("activator: {enabled: true}")); err == nil {
-		t.Fatal("Parse() accepted a removed field")
+	for _, raw := range []string{
+		"activator: {enabled: true}",
+		"dataPlane: {defaultExecutionMode: Shared}",
+	} {
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Fatalf("Parse(%q) accepted a removed field", raw)
+		}
 	}
 }
 
@@ -109,7 +114,6 @@ autoProvision:
         operator: Exists
   template:
     authMode: Kubernetes
-    executionMode: Auto
     idleTimeout: 15m
     mountAtRoot: false
 `))
@@ -138,7 +142,7 @@ autoProvision:
 		t.Fatal("terminating namespace must not match")
 	}
 	spec := customCfg.AutoProvision.BuildSpec(customCfg)
-	if spec.AuthMode != v1.AuthModeKubernetes || spec.ExecutionMode != v1.ExecutionModeAuto ||
+	if spec.AuthMode != v1.AuthModeKubernetes ||
 		spec.IdleTimeout == nil || spec.IdleTimeout.Duration != 15*time.Minute ||
 		spec.MountAtRoot == nil || *spec.MountAtRoot {
 		t.Fatalf("unexpected BuildSpec(): %+v", spec)
@@ -155,7 +159,6 @@ autoProvision:
   onlyWhenPVCsExist: true
   template:
     authMode: ""
-    executionMode: ""
     idleTimeout: null
     mountAtRoot: null
 `))
@@ -277,10 +280,6 @@ func TestParseValidationRejectsUnsafeValues(t *testing.T) {
 		`fileServer: {capabilities: {hidden: ["["]}}`,
 		`fileServer: {pod: {securityContext: {runAsUser: -1}}}`,
 		`fileServer: {pod: {terminationGracePeriodSeconds: -5}}`,
-		`dataPlane: {defaultExecutionMode: Lambda}`,
-		`dataPlane: {sharedPools: [{name: a, mountPath: /mnt/a}]}`,
-		`dataPlane: {sharedPools: [{name: a, csiDriver: x, mountPath: /}]}`,
-		`dataPlane: {sharedPools: [{name: a, csiDriver: x, mountPath: /a}, {name: a, csiDriver: y, mountPath: /b}]}`,
 		`externalAuth: {verifyURL: "ftp://bad.local"}`,
 		`externalAuth: {verifyURL: "http:///nohost"}`,
 		`externalAuth: {verifyPath: "relative/path"}`,
@@ -303,7 +302,7 @@ func TestParseValidationRejectsUnsafeValues(t *testing.T) {
 }
 
 func FuzzConfigParse(f *testing.F) {
-	for _, s := range []string{"", "gateway: {domain: a.b}", "dataPlane: {sharedPools: [{name: a, csiDriver: x, mountPath: /a}]}",
+	for _, s := range []string{"", "gateway: {domain: a.b}",
 		"externalAuth: {verifyURL: http://a, requestHeaders: {X-A: '${namespace}'}}"} {
 		f.Add(s)
 	}
@@ -385,13 +384,6 @@ fileServer:
   defaultAuthMode: Kubernetes
 kubernetesAuth:
   cacheTTL: 30s
-dataPlane:
-  sharedPools:
-    - name: ceph
-      csiDriver: cephfs.csi.ceph.com
-      pathAttribute: subvolumePath
-      stripPathPrefix: /volumes/csi
-      mountPath: /pools/ceph
 `
 	cfg, err := Parse([]byte(okCfg))
 	if err != nil {
@@ -412,7 +404,6 @@ dataPlane:
 		"credentials with wildcard":   "cors:\n  allowCredentials: true\n  allowedOrigins: ['*']\n",
 		"origin with path":            "cors:\n  allowedOrigins: ['https://a.com/x']\n",
 		"bad internal host":           "gateway:\n  internalHosts: ['not valid host']\n",
-		"bad strip prefix":            "dataPlane:\n  sharedPools:\n    - name: p\n      csiDriver: d\n      mountPath: /m\n      stripPathPrefix: rel\n",
 		"kube auth ttl too high":      "kubernetesAuth:\n  cacheTTL: 10m\n",
 	} {
 		t.Run(name, func(t *testing.T) {

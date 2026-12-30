@@ -40,22 +40,11 @@ import (
 
 const (
 	testNS     = "team-a"
-	nfsDriver  = "nfs.csi.k8s.io"
-	poolMount  = "/pools/nfs"
 	baseConfig = `
 gateway:
   domain: files.example.com
 fileServer:
   image: example.com/fileserver:test
-dataPlane:
-  sharedPools:
-  - name: nfs
-    csiDriver: nfs.csi.k8s.io
-    volumeAttributes:
-      server: nfs1
-      share: /export
-    pathAttribute: subdir
-    mountPath: /pools/nfs
 volumeFilter:
   denyLabels:
     trash: "true"
@@ -106,10 +95,6 @@ func withAnnotations(kv ...string) pvcOpt {
 	}
 }
 
-func withVolume(pv string) pvcOpt {
-	return func(p *corev1.PersistentVolumeClaim) { p.Spec.VolumeName = pv }
-}
-
 func rwo() pvcOpt {
 	return func(p *corev1.PersistentVolumeClaim) {
 		p.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
@@ -139,27 +124,6 @@ func pvc(name string, opts ...pvcOpt) *corev1.PersistentVolumeClaim {
 		o(p)
 	}
 	return p
-}
-
-// pv returns a PersistentVolume on the NFS pool bound to claim (or to boundTo when set).
-func pv(name, claimNS, claim, driver string, attrs map[string]string) *corev1.PersistentVolume {
-	v := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec: corev1.PersistentVolumeSpec{
-			PersistentVolumeSource: corev1.PersistentVolumeSource{
-				CSI: &corev1.CSIPersistentVolumeSource{Driver: driver, VolumeHandle: name, VolumeAttributes: attrs},
-			},
-		},
-	}
-	if claim != "" {
-		v.Spec.ClaimRef = &corev1.ObjectReference{Namespace: claimNS, Name: claim, UID: types.UID("uid-" + claim)}
-		v.Status.Phase = corev1.VolumeBound
-	}
-	return v
-}
-
-func poolAttrs(subdir string) map[string]string {
-	return map[string]string{"server": "nfs1", "share": "/export", "subdir": subdir}
 }
 
 func newReader(t testing.TB, objs ...client.Object) client.Client {
@@ -203,30 +167,14 @@ func failureReason(r *Route) string {
 
 func TestCompileExplicitMounts(t *testing.T) {
 	objs := []client.Object{
-		pvc("data", withVolume("pv-data")),
-		pv("pv-data", testNS, "data", nfsDriver, poolAttrs("vols/data")),
-		pvc("logs", withVolume("pv-logs"), withAnnotations(v1.AnnotationReadOnly, "true", v1.AnnotationSubPath, "app/logs")),
-		pv("pv-logs", testNS, "logs", nfsDriver, poolAttrs("vols/logs")),
-		pvc("local", withVolume("pv-local")),
-		pv("pv-local", testNS, "local", "ebs.csi.aws.com", nil),
+		pvc("data"),
+		pvc("logs", withAnnotations(v1.AnnotationReadOnly, "true", v1.AnnotationSubPath, "app/logs")),
+		pvc("local"),
 		pvc("trash", withLabels("trash", "true")),
 		pvc("excluded", withLabels(v1.LabelExclude, "true")),
-		pvc("autoexcluded", withLabels(v1.LabelAutoExpose, "false"), withVolume("pv-ae")),
-		pv("pv-ae", testNS, "autoexcluded", nfsDriver, poolAttrs("vols/ae")),
+		pvc("autoexcluded", withLabels(v1.LabelAutoExpose, "false")),
 		pvc("dying", terminating()),
-		pvc("single", rwo(), withVolume("pv-single")),
-		pv("pv-single", testNS, "single", nfsDriver, poolAttrs("vols/single")),
-		// stolen: the PV is bound to another claim, so it is not served from a pool.
-		pvc("stolen", withVolume("pv-stolen")),
-		pv("pv-stolen", "other-ns", "stolen", nfsDriver, poolAttrs("vols/stolen")),
-		// unbound PV claimRef
-		pvc("unbound", withVolume("pv-unbound")),
-		pv("pv-unbound", "", "", nfsDriver, poolAttrs("vols/unbound")),
-		// attribute mismatch
-		pvc("otherexport", withVolume("pv-otherexport")),
-		pv("pv-otherexport", testNS, "otherexport", nfsDriver, map[string]string{"server": "nfs2", "share": "/export", "subdir": "x"}),
-		// missing PV object
-		pvc("ghostpv", withVolume("pv-ghost")),
+		pvc("single", rwo()),
 	}
 	rd := newReader(t, objs...)
 	cfg := mustConfig(t, "")
@@ -236,18 +184,16 @@ func TestCompileExplicitMounts(t *testing.T) {
 		spec        v1.FileServerSpec
 		wantMounts  []string
 		wantSkipped []v1.SkippedVolume
-		wantMode    v1.ExecutionMode
 		wantFailure string
 		check       func(t *testing.T, r *Route)
 	}{
 		{
-			name:       "pool claim served Shared in Auto mode",
+			name:       "basic explicit claim",
 			spec:       v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "data"}}},
 			wantMounts: []string{"data"},
-			wantMode:   v1.ExecutionModeShared,
 			check: func(t *testing.T, r *Route) {
 				m := r.Mounts[0]
-				if m.Pool != "nfs" || m.PoolRoot != poolMount || m.PVRel != "vols/data" || m.Dir != poolMount+"/vols/data" || m.ReadOnly || m.SubPath != "" {
+				if m.ClaimName != "data" || m.ReadOnly || m.RWO || m.SubPath != "" || m.Dir != "" {
 					t.Errorf("mount = %+v", m)
 				}
 			},
@@ -256,10 +202,9 @@ func TestCompileExplicitMounts(t *testing.T) {
 			name:       "annotations make mount read-only with subPath",
 			spec:       v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "logs", Name: "l"}}},
 			wantMounts: []string{"l"},
-			wantMode:   v1.ExecutionModeShared,
 			check: func(t *testing.T, r *Route) {
 				m := r.Mounts[0]
-				if !m.ReadOnly || m.SubPath != "app/logs" || m.Dir != poolMount+"/vols/logs/app/logs" || m.ClaimName != "logs" {
+				if !m.ReadOnly || m.SubPath != "app/logs" || m.ClaimName != "logs" {
 					t.Errorf("mount = %+v", m)
 				}
 				if !r.ReadOnly() {
@@ -273,7 +218,7 @@ func TestCompileExplicitMounts(t *testing.T) {
 			wantMounts: []string{"data"},
 			check: func(t *testing.T, r *Route) {
 				m := r.Mounts[0]
-				if !m.ReadOnly || m.SubPath != "a/b" || m.Dir != poolMount+"/vols/data/a/b" {
+				if !m.ReadOnly || m.SubPath != "a/b" {
 					t.Errorf("mount = %+v", m)
 				}
 			},
@@ -308,67 +253,21 @@ func TestCompileExplicitMounts(t *testing.T) {
 				{Name: "nope", Reason: v1.SkippedReasonNotFound},
 				{Name: "trash", Reason: v1.SkippedReasonExcluded},
 			},
-			wantMode: v1.ExecutionModeShared,
 		},
 		{
 			name:       "auto-excluded and ReadWriteOnce claims may be listed explicitly",
 			spec:       v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "autoexcluded"}, {ClaimName: "single"}}},
 			wantMounts: []string{"autoexcluded", "single"},
-			wantMode:   v1.ExecutionModeShared,
-		},
-		{
-			name:       "claim of a PV bound elsewhere is not on a pool",
-			spec:       v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "stolen"}}},
-			wantMounts: []string{"stolen"},
-			wantMode:   v1.ExecutionModeIsolatedPod,
 			check: func(t *testing.T, r *Route) {
-				if r.Mounts[0].Dir != "" || r.Mounts[0].Pool != "" {
-					t.Errorf("claimRef mismatch must not resolve a pool dir: %+v", r.Mounts[0])
+				if !r.HasRWO() {
+					t.Error("expected HasRWO=true when RWO claim is mounted")
 				}
 			},
 		},
 		{
-			name:       "PV without claimRef is not on a pool",
-			spec:       v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "unbound"}}},
-			wantMounts: []string{"unbound"},
-			wantMode:   v1.ExecutionModeIsolatedPod,
-		},
-		{
-			name:       "volume attribute mismatch is not on a pool",
-			spec:       v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "otherexport"}}},
-			wantMounts: []string{"otherexport"},
-			wantMode:   v1.ExecutionModeIsolatedPod,
-		},
-		{
-			name:       "missing PV is not on a pool",
-			spec:       v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "ghostpv"}}},
-			wantMounts: []string{"ghostpv"},
-			wantMode:   v1.ExecutionModeIsolatedPod,
-		},
-		{
-			name:       "mixed pool and non-pool claims resolve IsolatedPod in Auto",
-			spec:       v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "data"}, {ClaimName: "local"}}},
+			name:       "multiple mounts are sorted by name",
+			spec:       v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "local"}, {ClaimName: "data"}}},
 			wantMounts: []string{"data", "local"},
-			wantMode:   v1.ExecutionModeIsolatedPod,
-		},
-		{
-			name:        "Shared with a non-pool claim fails",
-			spec:        v1.FileServerSpec{ExecutionMode: v1.ExecutionModeShared, Mounts: []v1.FileServerMount{{ClaimName: "local"}}},
-			wantMounts:  []string{"local"},
-			wantMode:    v1.ExecutionModeShared,
-			wantFailure: "NotOnSharedPool",
-		},
-		{
-			name:       "IsolatedPod is honored for pool claims",
-			spec:       v1.FileServerSpec{ExecutionMode: v1.ExecutionModeIsolatedPod, Mounts: []v1.FileServerMount{{ClaimName: "data"}}},
-			wantMounts: []string{"data"},
-			wantMode:   v1.ExecutionModeIsolatedPod,
-		},
-		{
-			name:       "explicit Auto behaves like the default",
-			spec:       v1.FileServerSpec{ExecutionMode: v1.ExecutionModeAuto, Mounts: []v1.FileServerMount{{ClaimName: "data"}}},
-			wantMounts: []string{"data"},
-			wantMode:   v1.ExecutionModeShared,
 		},
 	}
 	for _, tc := range tests {
@@ -383,16 +282,13 @@ func TestCompileExplicitMounts(t *testing.T) {
 			if !sameList(r.Skipped, tc.wantSkipped) {
 				t.Errorf("skipped = %v, want %v", r.Skipped, tc.wantSkipped)
 			}
-			if tc.wantMode != "" && r.Mode != tc.wantMode {
-				t.Errorf("mode = %q, want %q", r.Mode, tc.wantMode)
-			}
 			if got := failureReason(r); got != tc.wantFailure {
 				t.Errorf("failure = %q (%v), want %q", got, r.Failure, tc.wantFailure)
 			}
 			if r.Serving() != (tc.wantFailure == "") {
 				t.Errorf("Serving() = %v with failure %q", r.Serving(), tc.wantFailure)
 			}
-			if r.Digest == "" || (r.Mode == v1.ExecutionModeIsolatedPod && r.BackendHash == "") {
+			if r.Digest == "" || r.BackendHash == "" {
 				t.Error("route is not sealed")
 			}
 			if tc.check != nil && len(r.Mounts) > 0 {
@@ -406,10 +302,8 @@ func TestCompileDiscovery(t *testing.T) {
 	other := pvc("other")
 	other.Namespace = "elsewhere"
 	objs := []client.Object{
-		pvc("a", withLabels("tier", "gold"), withVolume("pv-a")),
-		pv("pv-a", testNS, "a", nfsDriver, poolAttrs("a")),
-		pvc("b", withLabels("tier", "silver"), withVolume("pv-b")),
-		pv("pv-b", testNS, "b", nfsDriver, poolAttrs("b")),
+		pvc("a", withLabels("tier", "gold")),
+		pvc("b", withLabels("tier", "silver")),
 		pvc("c-rwo", rwo()),
 		pvc("d-trash", withLabels("trash", "true")),
 		pvc("e-excluded", withLabels(v1.LabelExclude, "true")),
@@ -426,14 +320,13 @@ func TestCompileDiscovery(t *testing.T) {
 		name        string
 		sel         *metav1.LabelSelector
 		wantMounts  []string
-		wantMode    v1.ExecutionMode
 		wantFailure string
 	}{
-		{name: "all eligible", wantMounts: []string{"a", "b", "i-gold-local"}, wantMode: v1.ExecutionModeIsolatedPod},
+		{name: "all eligible", wantMounts: []string{"a", "b", "i-gold-local"}},
 		{
 			name:       "selector narrows",
 			sel:        &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "silver"}},
-			wantMounts: []string{"b"}, wantMode: v1.ExecutionModeShared,
+			wantMounts: []string{"b"},
 		},
 		{
 			name: "selector cannot select excluded claims",
@@ -462,9 +355,6 @@ func TestCompileDiscovery(t *testing.T) {
 			if len(r.Skipped) != 0 {
 				t.Errorf("discovery must not report skipped claims: %v", r.Skipped)
 			}
-			if tc.wantMode != "" && r.Mode != tc.wantMode {
-				t.Errorf("mode = %q, want %q", r.Mode, tc.wantMode)
-			}
 			if got := failureReason(r); got != tc.wantFailure {
 				t.Errorf("failure = %q, want %q", got, tc.wantFailure)
 			}
@@ -476,10 +366,10 @@ func TestCompileReaderErrors(t *testing.T) {
 	boom := errors.New("boom")
 	s := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(s)
-	rd := fake.NewClientBuilder().WithScheme(s).WithObjects(pvc("data", withVolume("pv-data"))).
+	rd := fake.NewClientBuilder().WithScheme(s).WithObjects(pvc("data")).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, ok := obj.(*corev1.PersistentVolume); ok {
+				if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
 					return boom
 				}
 				return c.Get(ctx, key, obj, opts...)
@@ -497,8 +387,8 @@ func TestCompileReaderErrors(t *testing.T) {
 
 func TestCompileSettings(t *testing.T) {
 	rd := newReader(t,
-		pvc("data", withVolume("pv-data")), pv("pv-data", testNS, "data", nfsDriver, poolAttrs("d")),
-		pvc("logs", withVolume("pv-logs")), pv("pv-logs", testNS, "logs", nfsDriver, poolAttrs("l")),
+		pvc("data"),
+		pvc("logs"),
 	)
 	one := []v1.FileServerMount{{ClaimName: "data"}}
 	two := []v1.FileServerMount{{ClaimName: "data"}, {ClaimName: "logs"}}
@@ -753,9 +643,9 @@ func TestCompileBackendImage(t *testing.T) {
 }
 
 func TestCompileDigestStability(t *testing.T) {
-	rd := newReader(t, pvc("data", withVolume("pv-data")), pv("pv-data", testNS, "data", nfsDriver, poolAttrs("d")))
+	rd := newReader(t, pvc("data"))
 	cfg := mustConfig(t, "")
-	spec := v1.FileServerSpec{ExecutionMode: v1.ExecutionModeIsolatedPod, Mounts: []v1.FileServerMount{{ClaimName: "data"}}}
+	spec := v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "data"}}}
 	a, _ := Compile(context.Background(), cfg, rd, fileServer("fs", spec))
 	b, _ := Compile(context.Background(), cfg, rd, fileServer("fs", spec))
 	if a.Digest != b.Digest || a.BackendHash != b.BackendHash {
@@ -766,15 +656,11 @@ func TestCompileDigestStability(t *testing.T) {
 	if c.Digest == a.Digest || c.BackendHash == a.BackendHash {
 		t.Error("read-only change must change digest and backend hash")
 	}
-	// Backend hash ignores pool locations; only the backend spec counts.
 	be := a.Backend(cfg)
 	for _, m := range be.Mounts {
-		if m.Pool != "" || m.PoolRoot != "" || m.PVRel != "" || m.Dir != "" {
-			t.Errorf("backend spec leaks pool location: %+v", m)
+		if m.Dir != "" {
+			t.Errorf("backend spec leaks dir: %+v", m)
 		}
-	}
-	if a.Mounts[0].Dir == "" {
-		t.Error("Backend must not mutate the route's mounts")
 	}
 	sus := fileServer("fs", v1.FileServerSpec{Mounts: []v1.FileServerMount{{ClaimName: "data"}}, Suspend: true})
 	d, _ := Compile(context.Background(), cfg, rd, sus)
@@ -785,17 +671,16 @@ func TestCompileDigestStability(t *testing.T) {
 
 func TestCompileVirtual(t *testing.T) {
 	cfg := mustConfig(t, "")
-	bound := pv("pv-v", testNS, "vol", nfsDriver, poolAttrs("vols/v"))
 
-	r := CompileVirtual(cfg, pvc("vol", withVolume("pv-v")), bound)
+	r := CompileVirtual(cfg, pvc("vol"))
 	if r == nil {
 		t.Fatal("eligible claim produced no route")
 	}
 	if !r.Virtual || r.Name != "pvc-vol" || r.Namespace != testNS || r.UID != "uid-vol" {
 		t.Errorf("route = %+v", r.Key)
 	}
-	if r.Mode != v1.ExecutionModeShared || r.Mounts[0].Dir != poolMount+"/vols/v" || r.Mounts[0].Name != "vol" {
-		t.Errorf("mode=%s mounts=%+v", r.Mode, r.Mounts)
+	if r.Mounts[0].Name != "vol" || r.BackendHash == "" {
+		t.Errorf("mounts=%+v backendHash=%q", r.Mounts, r.BackendHash)
 	}
 	if r.AuthMode != v1.AuthModeBasic || r.CredentialsSecret != config.SecretName("pvc-vol") || !r.ManagedCredentials {
 		t.Errorf("auth = %s %q", r.AuthMode, r.CredentialsSecret)
@@ -803,23 +688,16 @@ func TestCompileVirtual(t *testing.T) {
 	if r.Host == "" || r.Failure != nil || r.Digest == "" {
 		t.Errorf("host=%q failure=%v", r.Host, r.Failure)
 	}
-	if r.Mounts[0].PoolRoot != poolMount || r.Mounts[0].PVRel != "vols/v" {
-		t.Errorf("pool fields = %+v", r.Mounts[0])
-	}
-
-	if r := CompileVirtual(cfg, pvc("vol"), nil); r == nil || r.Mode != v1.ExecutionModeIsolatedPod || r.BackendHash == "" {
-		t.Errorf("unbound claim should be IsolatedPod with BackendHash: %+v", r)
-	}
 
 	// Unpublished gateway fails virtual routes cleanly.
 	unpub := mustConfigRaw(t, strings.Replace(baseConfig, "  domain: files.example.com\n", "", 1))
-	if r := CompileVirtual(unpub, pvc("vol"), nil); failureReason(r) != "GatewayUnconfigured" {
+	if r := CompileVirtual(unpub, pvc("vol")); failureReason(r) != "GatewayUnconfigured" {
 		t.Errorf("unpublished virtual: failure=%v", r.Failure)
 	}
 	// Empty DefaultAuthMode defaults to Basic.
 	emptyAuth := mustConfig(t, "")
 	emptyAuth.FileServer.DefaultAuthMode = ""
-	if r := CompileVirtual(emptyAuth, pvc("vol"), nil); r.AuthMode != v1.AuthModeBasic || r.CredentialsSecret == "" {
+	if r := CompileVirtual(emptyAuth, pvc("vol")); r.AuthMode != v1.AuthModeBasic || r.CredentialsSecret == "" {
 		t.Errorf("empty DefaultAuthMode: auth=%s secret=%q", r.AuthMode, r.CredentialsSecret)
 	}
 
@@ -831,7 +709,7 @@ func TestCompileVirtual(t *testing.T) {
 		"autoExcluded": pvc("x", withLabels("scratch", "true")),
 		"autoExpose":   pvc("x", withLabels(v1.LabelAutoExpose, "false")),
 	} {
-		if CompileVirtual(cfg, p, nil) != nil {
+		if CompileVirtual(cfg, p) != nil {
 			t.Errorf("%s: ineligible claim produced a route", name)
 		}
 		if AutoServable(cfg, p) {
@@ -841,83 +719,25 @@ func TestCompileVirtual(t *testing.T) {
 
 	ext := mustConfig(t, "")
 	ext.FileServer.DefaultAuthMode = string(v1.AuthModeExternal)
-	r = CompileVirtual(ext, pvc("vol"), nil)
+	r = CompileVirtual(ext, pvc("vol"))
 	if failureReason(r) != "ExternalAuthUnconfigured" || r.CredentialsSecret != "" {
 		t.Errorf("External virtual: failure=%v secret=%q", r.Failure, r.CredentialsSecret)
 	}
 
 	bad := pvc("vol", withAnnotations(v1.AnnotationSubPath, "/abs"))
-	if r := CompileVirtual(cfg, bad, nil); failureReason(r) != "InvalidMount" {
+	if r := CompileVirtual(cfg, bad); failureReason(r) != "InvalidMount" {
 		t.Errorf("bad annotation subPath: failure=%v", r.Failure)
 	}
 	ro := pvc("vol", withAnnotations(v1.AnnotationReadOnly, "true"))
-	if r := CompileVirtual(cfg, ro, nil); !r.ReadOnly() {
+	if r := CompileVirtual(cfg, ro); !r.ReadOnly() {
 		t.Error("read-only annotation ignored")
-	}
-}
-
-func TestCompileVirtualSharedPoolEdgeCases(t *testing.T) {
-	cfg := mustConfig(t, "")
-	tests := []struct {
-		name    string
-		pv      *corev1.PersistentVolume
-		wantDir string
-	}{
-		{"matching", pv("p", testNS, "vol", nfsDriver, poolAttrs("a/b")), poolMount + "/a/b"},
-		{"other driver", pv("p", testNS, "vol", "other", poolAttrs("a")), ""},
-		{"missing path attribute", pv("p", testNS, "vol", nfsDriver, map[string]string{"server": "nfs1", "share": "/export"}), ""},
-		{"escaping path attribute", pv("p", testNS, "vol", nfsDriver, poolAttrs("../../etc")), ""},
-		{"absolute path attribute", pv("p", testNS, "vol", nfsDriver, poolAttrs("/etc")), ""},
-		{"no csi", &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "p"}}, ""},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			r := CompileVirtual(cfg, pvc("vol"), tc.pv)
-			if got := r.Mounts[0].Dir; got != tc.wantDir {
-				t.Errorf("dir = %q, want %q", got, tc.wantDir)
-			}
-		})
-	}
-
-	// Without pathAttribute the PV name is the directory.
-	noAttr := mustConfigRaw(t, strings.Replace(baseConfig, "    pathAttribute: subdir\n", "", 1))
-	r := CompileVirtual(noAttr, pvc("vol"), pv("pvc-1234", testNS, "vol", nfsDriver, poolAttrs("")))
-	if r.Mounts[0].Dir != poolMount+"/pvc-1234" {
-		t.Errorf("dir = %q", r.Mounts[0].Dir)
-	}
-
-	// CephFS-style stripPathPrefix matches /volumes/csi/<subvol> and rejects paths outside prefix.
-	cephCfg := mustConfigRaw(t, `
-gateway:
-  domain: files.example.com
-dataPlane:
-  sharedPools:
-  - name: cephfs
-    csiDriver: cephfs.csi.ceph.com
-    volumeAttributes:
-      fsName: cephfs
-    pathAttribute: subvolumePath
-    stripPathPrefix: /volumes/csi
-    mountPath: /pools/cephfs
-`)
-	cephPV := pv("p-ceph", testNS, "vol", "cephfs.csi.ceph.com", map[string]string{
-		"fsName": "cephfs", "subvolumePath": "/volumes/csi/csi-vol-1/uuid",
-	})
-	if r := CompileVirtual(cephCfg, pvc("vol"), cephPV); r.Mounts[0].Dir != "/pools/cephfs/csi-vol-1/uuid" || r.Mode != v1.ExecutionModeShared {
-		t.Errorf("cephfs stripPathPrefix: mode=%s dir=%q", r.Mode, r.Mounts[0].Dir)
-	}
-	outsidePV := pv("p-out", testNS, "vol", "cephfs.csi.ceph.com", map[string]string{
-		"fsName": "cephfs", "subvolumePath": "/etc/passwd",
-	})
-	if r := CompileVirtual(cephCfg, pvc("vol"), outsidePV); r.Mounts[0].Dir != "" {
-		t.Errorf("cephfs outside prefix matched: dir=%q", r.Mounts[0].Dir)
 	}
 
 	// RWO claims are skipped by virtual compilation unless opted in via allow-rwo=true.
-	if r := CompileVirtual(cfg, pvc("rwo-no", rwo()), nil); r != nil {
+	if r := CompileVirtual(cfg, pvc("rwo-no", rwo())); r != nil {
 		t.Errorf("unannotated RWO should not compile virtually, got %+v", r)
 	}
-	rwoYes := CompileVirtual(cfg, pvc("rwo-yes", rwo(), withAnnotations(v1.AnnotationAllowRWO, "true")), nil)
+	rwoYes := CompileVirtual(cfg, pvc("rwo-yes", rwo(), withAnnotations(v1.AnnotationAllowRWO, "true")))
 	if rwoYes == nil || !rwoYes.HasRWO() {
 		t.Fatalf("opted-in RWO should compile virtually with HasRWO=true, got %+v", rwoYes)
 	}
@@ -1048,56 +868,6 @@ func TestResolvePodMerge(t *testing.T) {
 	}
 	if got := cfg.FileServer.Pod.Resources.Requests.Cpu().String(); got != "100m" {
 		t.Errorf("resolvePod mutated platform cpu request to %s", got)
-	}
-}
-
-func TestBoundPVValidation(t *testing.T) {
-	pvcBound := pvc("data", withVolume("pv-data"))
-	pvcBound.Status.Phase = corev1.ClaimBound
-	pvUIDMatch := pv("pv-data", testNS, "data", nfsDriver, poolAttrs("vols/data"))
-	pvUIDMatch.Spec.ClaimRef.UID = pvcBound.UID
-
-	pvUIDMismatch := pv("pv-stale", testNS, "data", nfsDriver, poolAttrs("vols/stale"))
-	pvUIDMismatch.Spec.ClaimRef.UID = "old-pvc-uid"
-
-	pvReleased := pv("pv-released", testNS, "data", nfsDriver, poolAttrs("vols/rel"))
-	pvReleased.Spec.ClaimRef.UID = pvcBound.UID
-	pvReleased.Status.Phase = corev1.VolumeReleased
-
-	pvEmptyUID := pv("pv-nouid", testNS, "data", nfsDriver, poolAttrs("vols/nouid"))
-	pvEmptyUID.Spec.ClaimRef.UID = ""
-
-	pvcPending := pvc("pending", withVolume("pv-pending"))
-	pvcPending.Status.Phase = corev1.ClaimPending
-	pvPending := pv("pv-pending", testNS, "pending", nfsDriver, poolAttrs("vols/pending"))
-	pvPending.Spec.ClaimRef.UID = pvcPending.UID
-
-	pvcEmptyPhase := pvc("empty-phase", withVolume("pv-empty-phase"))
-	pvcEmptyPhase.Status.Phase = ""
-	pvEmptyPhase := pv("pv-empty-phase", testNS, "empty-phase", nfsDriver, poolAttrs("vols/ep"))
-	pvEmptyPhase.Spec.ClaimRef.UID = pvcEmptyPhase.UID
-
-	rd := newReader(t, pvcBound, pvcPending, pvcEmptyPhase, pvUIDMatch, pvUIDMismatch, pvReleased, pvEmptyUID, pvPending, pvEmptyPhase)
-	if got, err := BoundPV(context.Background(), rd, pvcBound); err != nil || got == nil {
-		t.Fatalf("expected matching bound PV, got (%v, %v)", got, err)
-	}
-	if got, err := BoundPV(context.Background(), rd, pvcPending); err != nil || got != nil {
-		t.Fatalf("expected nil PV for pending PVC, got (%v, %v)", got, err)
-	}
-	if got, err := BoundPV(context.Background(), rd, pvcEmptyPhase); err != nil || got != nil {
-		t.Fatalf("expected nil PV for empty-phase PVC, got (%v, %v)", got, err)
-	}
-	pvcWrongUID := pvc("data", withVolume("pv-stale"))
-	if got, err := BoundPV(context.Background(), rd, pvcWrongUID); err != nil || got != nil {
-		t.Fatalf("expected nil PV on claimRef.UID mismatch, got (%v, %v)", got, err)
-	}
-	pvcRel := pvc("data", withVolume("pv-released"))
-	if got, err := BoundPV(context.Background(), rd, pvcRel); err != nil || got != nil {
-		t.Fatalf("expected nil PV for Released PV, got (%v, %v)", got, err)
-	}
-	pvcNoUID := pvc("data", withVolume("pv-nouid"))
-	if got, err := BoundPV(context.Background(), rd, pvcNoUID); err != nil || got != nil {
-		t.Fatalf("expected nil PV for empty claimRef.UID, got (%v, %v)", got, err)
 	}
 }
 

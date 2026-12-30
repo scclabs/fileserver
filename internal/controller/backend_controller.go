@@ -24,7 +24,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -99,11 +98,7 @@ func Resolve(ctx context.Context, c client.Reader, cfg *config.Config, k route.K
 	if err := c.Get(ctx, types.NamespacedName{Namespace: k.Namespace, Name: claim}, pvc); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	pv, err := route.BoundPV(ctx, c, pvc)
-	if err != nil {
-		return nil, err
-	}
-	return route.CompileVirtual(cfg, pvc, pv), nil
+	return route.CompileVirtual(cfg, pvc), nil
 }
 
 // Reconcile implements reconcile.Reconciler.
@@ -136,8 +131,8 @@ func (r *BackendReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		reason = "orphaned"
 	case !rt.Serving():
 		reason = "stopped"
-	case rt.Mode != v1.ExecutionModeIsolatedPod || len(rt.Mounts) == 0:
-		reason = "mode"
+	case len(rt.Mounts) == 0:
+		reason = "no_volumes"
 	case pod.Annotations[backend.AnnotationConfigHash] != rt.BackendHash:
 		reason = "outdated"
 	case pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded:
@@ -233,7 +228,6 @@ func (r *BackendReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&corev1.Pod{}, builder.WithPredicates(shard, backendPodChanged())).
 		Watches(&v1.FileServer{}, byFS, builder.WithPredicates(shard, backendFSChanged())).
 		Watches(&corev1.PersistentVolumeClaim{}, byNS, builder.WithPredicates(shard, pvcSpecChanged())).
-		Watches(&corev1.PersistentVolume{}, r.backendPVHandler(podsInNS)).
 		Watches(&corev1.Namespace{}, byNS, builder.WithPredicates(nsAutoChanged)).
 		Watches(&corev1.ConfigMap{}, byConfig).
 		WithOptions(ctrlpkg.Options{MaxConcurrentReconciles: maxConcurrent}).
@@ -268,34 +262,6 @@ func backendFSChanged() predicate.Predicate {
 				o.Annotations[v1.AnnotationLastActive] != n.Annotations[v1.AnnotationLastActive] ||
 				o.DeletionTimestamp.IsZero() != n.DeletionTimestamp.IsZero() ||
 				(n.Status.Phase == v1.FileServerFailed && o.Status.Phase != v1.FileServerFailed)
-		},
-	}
-}
-
-func (r *BackendReconciler) backendPVHandler(podsInNS func(context.Context, string) []reconcile.Request) handler.EventHandler {
-	enqueue := func(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], ref *corev1.ObjectReference) {
-		if ref == nil || ref.Namespace == "" || !r.Shard.Owns(ref.Namespace) {
-			return
-		}
-		for _, req := range podsInNS(ctx, ref.Namespace) {
-			q.Add(req)
-		}
-	}
-	return handler.TypedFuncs[client.Object, reconcile.Request]{
-		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(ctx, q, e.Object.(*corev1.PersistentVolume).Spec.ClaimRef)
-		},
-		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			o, ok1 := e.ObjectOld.(*corev1.PersistentVolume)
-			n, ok2 := e.ObjectNew.(*corev1.PersistentVolume)
-			if !ok1 || !ok2 || !pvChanged(o, n) {
-				return
-			}
-			enqueue(ctx, q, o.Spec.ClaimRef)
-			enqueue(ctx, q, n.Spec.ClaimRef)
-		},
-		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(ctx, q, e.Object.(*corev1.PersistentVolume).Spec.ClaimRef)
 		},
 	}
 }

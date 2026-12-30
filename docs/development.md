@@ -3,7 +3,7 @@
 ## 常用运维操作
 
 ```bash
-# 查看全部文件服务（含 Mode 列）
+# 查看全部文件服务
 kubectl get ffs -A
 
 # 列出命名空间下所有 FileServer 与虚拟 PVC 实例（JSON 输出）
@@ -76,7 +76,6 @@ kubectl ffs -n my-project rm shared /tmp/old -r
 | `Failed` | `InvalidVolumeSelector` | 修正 `spec.volumeSelector` |
 | `Failed` | `InvalidCapabilities` / `InvalidPodSpec` | 检查 `capabilities`（如未经平台允许开启 `allowSymlink`）或 `pod`（如 `system-*` 优先级、平台不允许的 root 身份） |
 | `Failed` | `CustomHostnameNotAllowed` / `HostnameConflict` | 开启 `config.gateway.allowCustomHostname`；`spec.hostname` 不能位于 `gateway.domain` 之下；或更换已被更早实例占用的主机名 |
-| `Failed` | `NotOnSharedPool` | `executionMode: Shared` 的卷不在任何 `config.dataPlane.sharedPools` 上（或 PV `claimRef` 未回指该 PVC）；改用 `Auto` 或补充存储池配置 |
 | `Failed` | `BackendImageUnconfigured` | 设置 `config.fileServer.image` 或确保算子带 `OPERATOR_IMAGE` 环境变量 |
 | `Idle` | `NoVolumes` / `Suspended` | 检查 `spec.suspend`、PVC 访问模式、`exclude`/`auto-expose` 及 `volumeFilter` 标签、`volumeSelector`，并查看 `status.skippedVolumes` |
 | 一直 `Starting` | `Starting`（message 为 `unschedulable: ...` 或容器等待原因） | `kubectl -n <ns> describe pod fileserver-files-<name>` |
@@ -98,7 +97,7 @@ cmd/main.go                  Manager 入口（路由器 + 控制器）与 serve 
 cmd/kubectl-ffs/             kubectl-ffs CLI
 api/v1alpha1/                FileServer 类型、标签/注解常量、CEL 校验、生成的 DeepCopy
 internal/config/             算子配置解析、默认值与缓存；主机名/URL/对象命名
-internal/route/              FileServer 与虚拟实例的路由编译、卷解析、共享存储池匹配
+internal/route/              FileServer 与虚拟实例的路由编译与卷解析
 internal/router/             路由表、路由编译控制器、HTTP 路由器、Basic/External/Kubernetes 鉴权
 internal/backend/            隔离后端 Pod、令牌 Secret、NetworkPolicy 与 serve 运行时
 internal/fileserve/          基于 os.Root 的 HTTP + JSON 文件服务引擎（含流式归档与分片断点续传）

@@ -7,8 +7,7 @@
 3. **External 鉴权 fail-closed**：`authMode: External` 在没有 `externalAuth.verifyURL` 时必须进入 `Failed` 并由路由器返回 503，绝不放行；鉴权服务出错或超时同样 503。
 4. **算子不创建 Gateway API 对象**：只经 Helm Chart 渲染的唯一 `HTTPRoute` 指向路由器 Service 暴露，不引入 Ingress，不依赖网关厂商 CRD。
 5. **虚拟实例零对象**：`pvc-<claim>` 在被使用前不创建任何对象；凭据 Secret 惰性创建且属主为 PVC；同名显式 `FileServer` 优先。
-6. **后端 Pod 隔离**：隔离后端 Pod 必须保持非 root 与只读根文件系统、校验路由器令牌，`networkPolicy.enabled` 时只允许路由器 Pod 访问。
-7. **共享存储池只服务回绑卷**：仅当 PV 的 `claimRef` 回指该 PVC 时才可从共享池服务，且所有文件访问必须经过 `os.Root`。
+6. **后端 Pod 隔离与沙箱**：隔离后端 Pod 必须保持非 root 与只读根文件系统、校验路由器令牌，所有文件访问必须经过 `os.Root`，`networkPolicy.enabled` 时只允许路由器 Pod 访问。
 
 提交前：
 

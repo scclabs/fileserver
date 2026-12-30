@@ -1026,7 +1026,6 @@ func (c *Client) Delete(ctx context.Context, remotePath string, recursive bool) 
 // ReleaseResponse is returned by POST /?op=release.
 type ReleaseResponse struct {
 	Released bool   `json:"released"`
-	Mode     string `json:"mode,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 }
 

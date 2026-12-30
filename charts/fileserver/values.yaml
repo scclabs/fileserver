@@ -52,10 +52,6 @@ router:
     type: ClusterIP
     port: 80
     annotations: {}
-  # Volumes and mounts of the router container, e.g. the NFS shares of
-  # config.dataPlane.sharedPools (mounted at each pool's mountPath).
-  extraVolumes: []
-  extraVolumeMounts: []
 
 # The HTTPRoute that sends every file server host (Subdomain mode) or the
 # domain (Path mode) to the router.
@@ -87,8 +83,7 @@ resources:
   limits:
     memory: 512Mi
 
-# Pod security context. Pin runAsUser/runAsGroup/fsGroup when the shared
-# pools need a specific identity to read and write files (e.g. NFS).
+# Operator Pod security context.
 podSecurityContext:
   runAsNonRoot: true
   seccompProfile:
@@ -189,7 +184,6 @@ config:
     # Initial FileServer spec applied on creation (empty inherits global defaults).
     template:
       authMode: ""
-      executionMode: ""
       idleTimeout: null
       mountAtRoot: null
   volumeFilter:
@@ -202,19 +196,6 @@ config:
     # always applies).
     autoExcludeLabels: {}
     #  example.com/auto-expose: "false"
-  dataPlane:
-    # Auto (Shared when the volume is on a shared pool, else IsolatedPod),
-    # Shared or IsolatedPod.
-    defaultExecutionMode: Auto
-    # Storage backends mounted into the router (router.extraVolumes) so their
-    # volumes are served in-process without a Pod.
-    sharedPools: []
-    #  - name: nfs
-    #    csiDriver: nfs.csi.k8s.io
-    #    volumeAttributes: {server: nfs.example.com, share: /exports}
-    #    pathAttribute: subdir
-    #    stripPathPrefix: ""
-    #    mountPath: /pools/nfs
   externalAuth:
     # Forward-auth service for authMode: External. Empty fails closed (503).
     verifyURL: ""

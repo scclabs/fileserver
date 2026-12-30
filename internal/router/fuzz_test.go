@@ -34,7 +34,7 @@ import (
 // matcher and the full request path in both routing modes.
 func FuzzRouteResolution(f *testing.F) {
 	seeds := []struct{ host, path string }{
-		{sharedHost, "/data/hello.txt"},
+		{docsHost, "/data/hello.txt"},
 		{"DOCS.files.example.com.:443", "/"},
 		{testDomain, "/files/team/docs"},
 		{testDomain, "/files/team/docs/data/hello.txt"},
@@ -52,13 +52,13 @@ func FuzzRouteResolution(f *testing.F) {
 	hs := newHarness(f, subdomainCfg)
 	hp := newHarness(f, pathCfg)
 
-	sub := hs.sharedRoute("docs")
+	sub := hs.servedRoute("docs")
 	hs.s.Index.Replace(teamNS, []*route.Route{sub})
-	pr := hp.sharedRoute("docs")
+	pr := hp.servedRoute("docs")
 	pr.Host, pr.PathPrefix = testDomain, "/files/"+teamNS+"/docs"
-	pr2 := hp.sharedRoute("other")
+	pr2 := hp.servedRoute("other")
 	pr2.Host, pr2.PathPrefix = testDomain, "/files/"+teamNS+"/other"
-	custom := hp.sharedRoute("custom")
+	custom := hp.servedRoute("custom")
 	custom.Host = "custom.example.org"
 	hp.s.Index.Replace(teamNS, []*route.Route{pr, pr2, custom})
 

@@ -2,7 +2,7 @@
 
 ## FileServer 资源
 
-`FileServer`（API Group `fileserver.scclabs.dev/v1alpha1`，简称 `ffs`，类别 `fileserver`）声明一个命名空间级文件服务实例。空闲时它不持有任何子对象，只有 `IsolatedPod` 模式在使用期间存在一个后端 Pod。
+`FileServer`（API Group `fileserver.scclabs.dev/v1alpha1`，简称 `ffs`，类别 `fileserver`）声明一个命名空间级文件服务实例。空闲时它不持有任何子对象，仅在使用期间按需运行一个隔离后端 Pod。
 
 ```yaml
 apiVersion: fileserver.scclabs.dev/v1alpha1
@@ -11,7 +11,7 @@ metadata:
   name: data
   namespace: my-project
   annotations:
-    fileserver.scclabs.dev/last-active: "2026-12-08T08:00:00Z"  # 客户端心跳（IsolatedPod 时拉起后端 Pod）
+    fileserver.scclabs.dev/last-active: "2026-12-08T08:00:00Z"  # 客户端心跳（提前拉起后端 Pod）
 spec:
   mounts:                # 为空时自动发现命名空间内可服务的 ReadWriteMany PVC
     - claimName: shared            # 服务于 /shared/
@@ -21,7 +21,6 @@ spec:
       readOnly: true
   volumeSelector: {}     # 仅自动发现时生效
   authMode: Basic        # Basic | External | Kubernetes
-  executionMode: Auto    # Auto | Shared | IsolatedPod；缺省取平台配置
   idleTimeout: 30m
   suspend: false         # true 时停止服务并阻止唤醒
   alwaysOn: false        # true 时后端 Pod 常驻（与 suspend 互斥）
@@ -37,7 +36,7 @@ spec:
     allowSymlink: false
     enableCORS: true
     hidden: []
-  pod:                   # 仅作用于 IsolatedPod 后端 Pod
+  pod:                   # 定制隔离后端 Pod
     resources: {}
     securityContext: {}
     nodeSelector: {}
@@ -55,15 +54,14 @@ spec:
 | `mounts[]` | 列表（最多 64 项） | 显式挂载：`claimName`（必填）、`name`（路径段，缺省为 `claimName`，小写 DNS 子域名）、`subPath`（相对目录）、`readOnly`。为空时自动发现 |
 | `volumeSelector` | `LabelSelector` | 自动发现时按 PVC 标签过滤；设置了 `mounts` 时忽略 |
 | `authMode` | `Basic`（默认）/ `External` / `Kubernetes` | 鉴权模式，见[鉴权](architecture.md#鉴权) |
-| `executionMode` | `Auto` / `Shared` / `IsolatedPod` | 数据面，缺省取 `config.dataPlane.defaultExecutionMode`，见[执行模式](architecture.md#执行模式) |
 | `idleTimeout` | duration | 后端 Pod 空闲多久后删除，覆盖 `config.fileServer.idleTimeout`（必须为正数） |
 | `suspend` | `bool` | 立即停止服务（路由器返回 503）并删除后端 Pod |
-| `alwaysOn` | `bool` | 后端 Pod 常驻，忽略 `idleTimeout`（`Shared` 模式无影响） |
+| `alwaysOn` | `bool` | 后端 Pod 常驻，忽略 `idleTimeout` |
 | `hostname` | `string` | 在该主机名上服务（需 `config.gateway.allowCustomHostname: true` 并加入 Chart `httpRoute.extraHostnames`）；不得为 `gateway.domain` 本身或其子域名（生成主机名所在域，防止劫持）；冲突时最早创建者生效 |
 | `mountAtRoot` | `*bool` | 单卷直接位于 `/`；缺省取 `config.fileServer.mountAtRoot`，仅在恰好服务 1 个卷时生效 |
 | `credentialsSecretRef` | `LocalObjectReference` | 仅 `Basic` 模式：引用同命名空间已有的 `kubernetes.io/basic-auth` Secret（必须带标签 `fileserver.scclabs.dev/allow-credentials=true`），替代自动生成的 `fileserver-credentials-<name>` |
 | `capabilities` | 对象 | `allowUpload`、`allowDelete`、`allowSearch`、`allowArchive`、`allowSymlink`（需平台 `config.fileServer.capabilities.allowSymlink: true`）、`enableCORS`、`hidden`（与平台默认合并，最多 64 条，每条为不含 `/` 的单段通配） |
-| `pod` | 对象 | 覆盖 `IsolatedPod` 后端 Pod 的 `resources`、`securityContext`（`runAsUser`/`runAsGroup`/`fsGroup`/`fsGroupChangePolicy`/`runAsNonRoot`）、`nodeSelector`、`tolerations`（最多 32）、`affinity`、`priorityClassName`（禁止 `system-*`）、`imagePullSecrets`（最多 16）、`terminationGracePeriodSeconds`（0–3600）；与平台默认合并，`tolerations` 与 `imagePullSecrets` 追加 |
+| `pod` | 对象 | 覆盖隔离后端 Pod 的 `resources`、`securityContext`（`runAsUser`/`runAsGroup`/`fsGroup`/`fsGroupChangePolicy`/`runAsNonRoot`）、`nodeSelector`、`tolerations`（最多 32）、`affinity`、`priorityClassName`（禁止 `system-*`）、`imagePullSecrets`（最多 16）、`terminationGracePeriodSeconds`（0–3600）；与平台默认合并，`tolerations` 与 `imagePullSecrets` 追加 |
 
 CRD 内置 CEL 准入校验，在 `kubectl apply` 阶段拦截：
 
@@ -82,7 +80,6 @@ CRD 内置 CEL 准入校验，在 `kubectl apply` 阶段拦截：
 |---|---|
 | `observedGeneration` | 状态对应的 spec 代数 |
 | `phase` | `Idle`（可路由但无运行中的后端）/ `Starting`（后端 Pod 启动中）/ `Ready`（正在服务）/ `Failed`（平台配置或 spec 无效，等待无用） |
-| `executionMode` | 实际数据面：`Shared` 或 `IsolatedPod` |
 | `url` | 对外地址（带尾部 `/`）；失败时为空 |
 | `secret` | `Basic` 凭据 Secret 名；`External` / `Kubernetes` 模式为空 |
 | `volumes` | 当前服务的路径名列表 |
@@ -90,7 +87,7 @@ CRD 内置 CEL 准入校验，在 `kubectl apply` 阶段拦截：
 | `lastActiveTime` | 最近活跃时间（客户端心跳精确记录；后端 Pod 活跃度至多每分钟更新一次） |
 | `conditions[type=Ready]` | `reason` 为 `Serving`、`Idle`、`Starting`（message 含调度失败或容器等待原因）、`Suspended`、`NoVolumes` 或[失败原因](development.md#常见状态与处理) |
 
-`kubectl get ffs` 显示 `Phase`、`Mode`、`URL`、`Last Active` 四列。`Shared` 实例只要有卷即为 `Ready`；`IsolatedPod` 实例无 Pod 时为 `Idle`（`Ready` 条件为 `True`，首个请求即拉起）。
+`kubectl get ffs` 显示 `Phase`、`URL`、`Last Active` 三列。实例有可服务卷且无运行中 Pod 时为 `Idle`（`Ready` 条件为 `True`，首个请求即拉起后端 Pod）。
 
 ## 标签与注解约定
 
@@ -132,9 +129,9 @@ kubectl label namespace my-project fileserver.scclabs.dev/enabled=true
 
 该命名空间内每个满足自动发现条件（未删除、`ReadWriteMany` 或带 `allow-rwo: "true"` 注解、未被 deny 或 auto-exclude）的 PVC 都可通过虚拟实例 `pvc-<claim>` 访问：
 
-- **不创建任何对象**：路由器直接由 PVC 编译路由，没有 `FileServer` CR；`authMode` 取 `config.fileServer.defaultAuthMode`，执行模式取 `config.dataPlane.defaultExecutionMode`，其余取平台默认。
+- **不创建任何对象**：路由器直接由 PVC 编译路由，没有 `FileServer` CR；`authMode` 取 `config.fileServer.defaultAuthMode`，其余取平台默认。
 - **凭据惰性创建**：`Basic` 模式的 `fileserver-credentials-pvc-<claim>` Secret 在首次执行 `kubectl ffs wake|creds|open` 或文件操作命令时创建，属主为该 PVC（随 PVC 删除）；`External` 与 `Kubernetes` 模式不创建 Secret。
 - **唤醒与释放**：直接发 HTTP 请求（或 `kubectl ffs` 命令）即可按需拉起后端 Pod，属主为 PVC；RWO 卷传输完毕后可调用 `POST /?op=release` 或 `kubectl ffs release` 立即删除后端 Pod 释放卷锁。
 - **显式实例优先**：同命名空间若存在同名 `FileServer/pvc-<claim>`，虚拟实例让位，由该 `FileServer` 生效。
 - PVC 被删除、命中 deny/auto-exclude 标签，或命名空间去掉标签后，虚拟实例立即消失，其后端 Pod 被删除（`orphaned`）。
-- 虚拟实例没有 `status`，可用 `kubectl ffs list` 查看（`MODE` 列显示 `virtual`）；需要 `suspend`、自定义能力等设置时，创建同名 `FileServer` 覆盖。
+- 虚拟实例没有 `status`，可用 `kubectl ffs list` 查看（`TYPE` 列显示 `virtual`）；需要 `suspend`、自定义能力等设置时，创建同名 `FileServer` 覆盖。

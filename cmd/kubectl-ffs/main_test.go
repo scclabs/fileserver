@@ -344,7 +344,7 @@ func TestCLIFileOperationsAndExitCodes(t *testing.T) {
 		if r.Method == http.MethodPost && r.URL.Query().Get("op") == "release" {
 			released = true
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"released":true,"mode":"IsolatedPod"}`))
+			_, _ = w.Write([]byte(`{"released":true}`))
 			return
 		}
 		fh.ServeHTTP(w, r.WithContext(fileserve.WithAccess(r.Context(), fileserve.AccessReadWrite)))

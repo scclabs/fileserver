@@ -22,9 +22,6 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
-    - jsonPath: .status.executionMode
-      name: Mode
-      type: string
     - jsonPath: .status.url
       name: URL
       type: string
@@ -131,16 +128,6 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
-              executionMode:
-                description: |-
-                  executionMode selects the data plane: Auto (default from the platform
-                  config), Shared (in-process in the router) or IsolatedPod (one Pod per
-                  file server while in use).
-                enum:
-                - Auto
-                - Shared
-                - IsolatedPod
-                type: string
               hostname:
                 description: |-
                   hostname serves the file server on this exact host (it must be routed to
@@ -1438,14 +1425,6 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              executionMode:
-                description: executionMode is the data plane actually serving the
-                  file server.
-                enum:
-                - Auto
-                - Shared
-                - IsolatedPod
-                type: string
               lastActiveTime:
                 description: lastActiveTime is the latest activity seen (client heartbeat
                   or request).

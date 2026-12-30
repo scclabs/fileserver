@@ -4,8 +4,7 @@
 
 - Kubernetes 集群，已安装 Gateway API CRD（`gateway.networking.k8s.io/v1` `HTTPRoute`）及其实现；
 - 一个 `Gateway`：为 `*.<domain>`（`Subdomain` 模式）或 `<domain>`（`Path` 模式）终结 TLS，并允许 Release 命名空间的路由挂载；
-- 使用 `authMode: External` 时，需要一个实现 forward-auth 约定的 HTTP 服务（见 `config.externalAuth`）；
-- 使用共享数据面时，路由器 Pod 能挂载存储池根目录（如 NFS 导出）。
+- 使用 `authMode: External` 时，需要一个实现 forward-auth 约定的 HTTP 服务（见 `config.externalAuth`）。
 
 算子本身不创建任何 Gateway API 对象，也不依赖任何网关厂商的 CRD；唯一的 `HTTPRoute` 由 Chart 渲染。
 
@@ -32,32 +31,6 @@ Chart 内置 `values.schema.json` 校验，安装 `FileServer` CRD、ClusterRole
 ```bash
 kubectl -n fileserver-system get deploy,svc,httproute
 kubectl get ffs -A
-```
-
-### 共享存储池示例
-
-```yaml
-router:
-  extraVolumes:
-    - name: pool-nfs
-      nfs: {server: nfs.example.com, path: /exports}
-  extraVolumeMounts:
-    - name: pool-nfs
-      mountPath: /pools/nfs
-podSecurityContext:          # 按存储需要固定读写身份
-  runAsNonRoot: true
-  runAsUser: 1000
-  runAsGroup: 1000
-  fsGroup: 1000
-  seccompProfile: {type: RuntimeDefault}
-config:
-  dataPlane:
-    sharedPools:
-      - name: nfs
-        csiDriver: nfs.csi.k8s.io
-        volumeAttributes: {server: nfs.example.com, share: /exports}
-        pathAttribute: subdir
-        mountPath: /pools/nfs
 ```
 
 ## 算子配置（`config`）
@@ -87,11 +60,9 @@ config:
 | `autoProvision.namespaceSelector` | `null`（默认匹配 `fileserver.scclabs.dev/auto-provision=true`） | 标准 Kubernetes `LabelSelector`（`matchLabels` / `matchExpressions`）；设为 `{}` 匹配所有非系统、非排除命名空间；带 `fileserver.scclabs.dev/auto-provision=false` 的命名空间始终退出 |
 | `autoProvision.excludeNamespaces` | `[]` | 额外排除的命名空间列表（`kube-system`、`kube-public`、`kube-node-lease` 及算子命名空间始终内置排除） |
 | `autoProvision.onlyWhenPVCsExist` | `true` | 惰性创建：仅当命名空间出现至少一个可自动发现的 PVC 时才创建 `FileServer` |
-| `autoProvision.template.*` | 空（继承全局默认） | 首次创建时写入的初始 `authMode`、`executionMode`、`idleTimeout`、`mountAtRoot`（仅可为 `false` 或 `null`） |
+| `autoProvision.template.*` | 空（继承全局默认） | 首次创建时写入的初始 `authMode`、`idleTimeout`、`mountAtRoot`（仅可为 `false` 或 `null`） |
 | `volumeFilter.denyLabels` | `{}` | 命中任一键值的 PVC 永不服务（另外 `fileserver.scclabs.dev/exclude=true` 始终生效） |
 | `volumeFilter.autoExcludeLabels` | `{}` | 命中任一键值的 PVC 不参与自动发现与虚拟实例（另外 `fileserver.scclabs.dev/auto-expose=false` 始终生效） |
-| `dataPlane.defaultExecutionMode` | `Auto` | 未设置 `spec.executionMode` 的实例及虚拟实例的执行模式：`Auto` / `Shared` / `IsolatedPod` |
-| `dataPlane.sharedPools[]` | `[]` | 共享存储池：`name`（唯一）、`csiDriver`（匹配 PV `spec.csi.driver`）、`volumeAttributes`（须全部相等）、`pathAttribute`（存放卷目录的属性名，为空用 PV 名）、`stripPathPrefix`（可选，剥离如 CephFS `/volumes/csi` 的前导绝对路径前缀）、`mountPath`（路由器内的挂载点，绝对路径且非 `/`） |
 | `externalAuth.verifyURL` | `""` | forward-auth 服务基址（http/https，无查询串）；为空时 `External` 实例 fail-closed |
 | `externalAuth.verifyPath` | `/` | 追加到 `verifyURL` 的路径 |
 | `externalAuth.timeout` | `5s` | 单次校验超时，超时返回 503 |
@@ -117,13 +88,12 @@ config:
 | `router.port` | `8082` | 路由器容器端口（`--router-bind-address`） |
 | `router.wakeTimeout` | `90s` | 请求等待后端 Pod 就绪的时间（`--wake-timeout`） |
 | `router.service.*` | `type: ClusterIP`, `port: 80`, `annotations: {}` | 路由器 Service |
-| `router.extraVolumes` / `extraVolumeMounts` | `[]` | 挂载到算子容器的共享存储池（多副本挂载 NFSv3 共享池时，建议通过带 `mountOptions: [lookupcache=positive]` 的 PV 挂载以避免新建目录在跨副本读时的负缓存延迟） |
 | `httpRoute.enabled` | `true` | 是否渲染 `HTTPRoute`（需同时设置 `config.gateway.domain`） |
 | `httpRoute.parentRefs` | `[]` | 父 `Gateway` 引用（`name`、`namespace`、`sectionName`） |
 | `httpRoute.extraHostnames` | `[]` | 额外主机名，如允许的 `spec.hostname` |
 | `httpRoute.timeouts` | `request: 0s` | 规则超时 |
 | `httpRoute.labels` / `annotations` | `{}` | 附加到 `HTTPRoute` 的元数据（如让网关侧策略选中） |
-| `podSecurityContext` | `runAsNonRoot: true`, `seccompProfile: RuntimeDefault` | 算子 Pod 安全上下文；共享存储池需特定身份时固定 `runAsUser`/`runAsGroup`/`fsGroup` |
+| `podSecurityContext` | `runAsNonRoot: true`, `seccompProfile: RuntimeDefault` | 算子 Pod 安全上下文 |
 | `extraArgs` | `[]` | 追加的算子命令行参数（如 `--shard-count`） |
 | `resources` | requests `50m`/`128Mi`，limits `512Mi` 内存 | 算子资源 |
 | `terminationGracePeriodSeconds` | `60` | 算子 Pod 优雅退出宽限期（用于排空路由器在途传输） |
@@ -154,7 +124,7 @@ ClusterRole 遵循最小权限：
 
 | 资源 | 权限 |
 |---|---|
-| `namespaces`、`persistentvolumeclaims`、`persistentvolumes` | `get/list/watch` |
+| `namespaces`、`persistentvolumeclaims` | `get/list/watch` |
 | `pods` | `get/list/watch/create/delete/patch`（后端 Pod 与活跃度注解） |
 | `secrets` | `get/list/watch/create`（凭据、后端令牌与种子 Secret） |
 | `networkpolicies` | `create` |
@@ -169,12 +139,12 @@ ClusterRole 遵循最小权限：
 | 指标 | 说明 |
 |---|---|
 | `fileserver_instances{phase}` | 各阶段 `FileServer` 数（控制器） |
-| `fileserver_routes{mode}` | 本路由器各执行模式的路由数 |
-| `fileserver_requests_total{mode,code}` | 路由器请求数（按执行模式与状态码类别，如 `2xx`） |
+| `fileserver_routes` | 本路由器托管的路由数 |
+| `fileserver_requests_total{code}` | 路由器请求数（按状态码类别，如 `2xx`） |
 | `fileserver_inflight_requests` | 本路由器在途请求数 |
 | `fileserver_auth_failures_total{auth,reason}` | 被拒请求（`invalid`、`throttled`、`read-only` 或鉴权服务返回的状态码） |
 | `fileserver_wakeups_total{result}` | 后端 Pod 唤醒结果（`success` / `timeout` / `error`） |
 | `fileserver_wake_duration_seconds` | 请求等待后端 Pod 就绪的耗时直方图 |
-| `fileserver_backend_pods_deleted_total{reason}` | 控制器删除后端 Pod 的次数（`idle` / `outdated` / `orphaned` / `stopped` / `mode` / `terminated`） |
+| `fileserver_backend_pods_deleted_total{reason}` | 控制器删除后端 Pod 的次数（`idle` / `outdated` / `orphaned` / `stopped` / `no_volumes` / `terminated` / `released`） |
 
-算子缓存只保留带 `app.kubernetes.io/managed-by=fileserver,app.kubernetes.io/component=backend` 的 Pod、带 `fileserver.scclabs.dev/allow-credentials=true` 的 Secret（仅保留凭据字段）、算子命名空间的 ConfigMap，并裁剪 PVC、PV、Namespace 与 Pod 的无关字段。
+算子缓存只保留带 `app.kubernetes.io/managed-by=fileserver,app.kubernetes.io/component=backend` 的 Pod、带 `fileserver.scclabs.dev/allow-credentials=true` 的 Secret（仅保留凭据字段）、算子命名空间的 ConfigMap，并裁剪 PVC、Namespace 与 Pod 的无关字段。

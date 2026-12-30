@@ -38,22 +38,6 @@ const (
 	AuthModeKubernetes FileServerAuthMode = "Kubernetes"
 )
 
-// ExecutionMode selects the data plane that serves a file server.
-// +kubebuilder:validation:Enum=Auto;Shared;IsolatedPod
-type ExecutionMode string
-
-const (
-	// ExecutionModeAuto serves from the shared router when every mounted volume
-	// lives on a configured shared storage pool, and from an isolated Pod otherwise.
-	ExecutionModeAuto ExecutionMode = "Auto"
-	// ExecutionModeShared serves the volumes in-process from the shared router.
-	// Every volume must live on a configured shared storage pool.
-	ExecutionModeShared ExecutionMode = "Shared"
-	// ExecutionModeIsolatedPod starts one bare Pod mounting the volumes while
-	// the file server is in use and deletes it after idleTimeout.
-	ExecutionModeIsolatedPod ExecutionMode = "IsolatedPod"
-)
-
 // FileServerMount serves one PersistentVolumeClaim of the namespace.
 // +kubebuilder:validation:XValidation:rule="!has(self.subPath) || size(self.subPath) == 0 || (self.subPath == self.subPath.trim() && !self.subPath.startsWith('/') && !self.subPath.contains('\\\\') && !self.subPath.split('/').exists(s, s == '.' || s == '..'))",message="subPath must be a clean relative path without leading/trailing whitespace, dot segments, or backslashes"
 type FileServerMount struct {
@@ -138,8 +122,7 @@ type FileServerSecurityContext struct {
 	RunAsNonRoot *bool `json:"runAsNonRoot,omitempty"`
 }
 
-// FileServerPodSpec customizes the isolated backend Pod (executionMode IsolatedPod).
-// It has no effect on file servers served by the shared router.
+// FileServerPodSpec customizes the isolated backend Pod.
 type FileServerPodSpec struct {
 	// resources overrides CPU/memory requests and limits of the backend container.
 	// +optional
@@ -197,11 +180,6 @@ type FileServerSpec struct {
 	// +optional
 	// +kubebuilder:default=Basic
 	AuthMode FileServerAuthMode `json:"authMode,omitempty"`
-	// executionMode selects the data plane: Auto (default from the platform
-	// config), Shared (in-process in the router) or IsolatedPod (one Pod per
-	// file server while in use).
-	// +optional
-	ExecutionMode ExecutionMode `json:"executionMode,omitempty"`
 	// idleTimeout releases the isolated backend Pod after no activity for this
 	// long. Defaults to the platform setting.
 	// +optional
@@ -282,9 +260,6 @@ type FileServerStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// +optional
 	Phase FileServerPhase `json:"phase,omitempty"`
-	// executionMode is the data plane actually serving the file server.
-	// +optional
-	ExecutionMode ExecutionMode `json:"executionMode,omitempty"`
 	// url is the external URL of the server.
 	// +optional
 	URL string `json:"url,omitempty"`
@@ -310,7 +285,6 @@ type FileServerStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=ffs,categories=fileserver
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
-// +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.status.executionMode`
 // +kubebuilder:printcolumn:name="URL",type=string,JSONPath=`.status.url`
 // +kubebuilder:printcolumn:name="Last Active",type=date,JSONPath=`.status.lastActiveTime`
 

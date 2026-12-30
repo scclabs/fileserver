@@ -9,7 +9,6 @@ rules:
   resources:
   - namespaces
   - persistentvolumeclaims
-  - persistentvolumes
   verbs:
   - get
   - list

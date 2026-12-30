@@ -17,12 +17,10 @@ limitations under the License.
 package router
 
 import (
-	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -49,11 +47,10 @@ import (
 )
 
 const (
-	defaultMaxSharedHandlers = 2048
-	flushWorkers             = 8
-	flushPatchTimeout        = 5 * time.Second
-	maxCachedTokens          = 4096
-	proxyBufSize             = 64 << 10
+	flushWorkers      = 8
+	flushPatchTimeout = 5 * time.Second
+	maxCachedTokens   = 4096
+	proxyBufSize      = 64 << 10
 )
 
 // Server serves file server requests.
@@ -71,11 +68,8 @@ type Server struct {
 	WakeTimeout time.Duration
 	// FlushInterval is how often backend activity is written to Pods.
 	FlushInterval time.Duration
-	// MaxSharedHandlers caps open shared-pool handlers (defaults to 2048).
-	MaxSharedHandlers int
 
 	ready    atomic.Bool
-	shared   *sharedCache
 	actMu    sync.Mutex
 	activity map[route.Key]*activity
 	tokens   *tokenCache
@@ -84,145 +78,6 @@ type Server struct {
 	auth     *forwardAuth
 	kauth    *kubeAuth
 	proxy    *httputil.ReverseProxy
-}
-
-type sharedEntry struct {
-	key       route.Key
-	digest    string
-	h         *fileserve.Handler
-	elem      *list.Element
-	refs      atomic.Int32
-	dead      atomic.Bool
-	closeOnce sync.Once
-}
-
-func (e *sharedEntry) close() {
-	e.closeOnce.Do(func() { _ = e.h.Close() })
-}
-
-func (e *sharedEntry) release() {
-	if e.refs.Add(-1) == 0 && e.dead.Load() {
-		e.close()
-	}
-}
-
-type sharedCache struct {
-	mu    sync.Mutex
-	max   int
-	lru   *list.List
-	byKey map[route.Key]*sharedEntry
-}
-
-func newSharedCache(maxEntries int) *sharedCache {
-	if maxEntries <= 0 {
-		maxEntries = defaultMaxSharedHandlers
-	}
-	return &sharedCache{
-		max:   maxEntries,
-		lru:   list.New(),
-		byKey: make(map[route.Key]*sharedEntry),
-	}
-}
-
-func (c *sharedCache) acquire(k route.Key, digest string) (*sharedEntry, bool) {
-	c.mu.Lock()
-	e := c.byKey[k]
-	if e != nil && e.digest == digest && !e.dead.Load() {
-		e.refs.Add(1)
-		c.lru.MoveToFront(e.elem)
-		c.mu.Unlock()
-		return e, true
-	}
-	c.mu.Unlock()
-	return nil, false
-}
-
-func (c *sharedCache) put(rt *route.Route, h *fileserve.Handler, isCurrent func() bool) (*sharedEntry, bool) {
-	var toClose []*sharedEntry
-	c.mu.Lock()
-	if e := c.byKey[rt.Key]; e != nil && e.digest == rt.Digest && !e.dead.Load() {
-		e.refs.Add(1)
-		c.lru.MoveToFront(e.elem)
-		c.mu.Unlock()
-		_ = h.Close()
-		return e, true
-	}
-	if !isCurrent() {
-		c.mu.Unlock()
-		_ = h.Close()
-		return nil, false
-	}
-	if old := c.byKey[rt.Key]; old != nil {
-		c.lru.Remove(old.elem)
-		delete(c.byKey, rt.Key)
-		old.dead.Store(true)
-		if old.refs.Load() == 0 {
-			toClose = append(toClose, old)
-		}
-	}
-	e := &sharedEntry{key: rt.Key, digest: rt.Digest, h: h}
-	e.refs.Store(1)
-	e.elem = c.lru.PushFront(e)
-	c.byKey[rt.Key] = e
-	for len(c.byKey) > c.max {
-		back := c.lru.Back()
-		if back == nil {
-			break
-		}
-		ev := back.Value.(*sharedEntry)
-		c.lru.Remove(back)
-		delete(c.byKey, ev.key)
-		ev.dead.Store(true)
-		if ev.refs.Load() == 0 {
-			toClose = append(toClose, ev)
-		}
-	}
-	c.mu.Unlock()
-	for _, x := range toClose {
-		x.close()
-	}
-	return e, true
-}
-
-func (c *sharedCache) remove(k route.Key, digest string, removed bool) {
-	var closeMe *sharedEntry
-	c.mu.Lock()
-	if e := c.byKey[k]; e != nil && (removed || e.digest == digest) {
-		c.lru.Remove(e.elem)
-		delete(c.byKey, k)
-		e.dead.Store(true)
-		if e.refs.Load() == 0 {
-			closeMe = e
-		}
-	}
-	c.mu.Unlock()
-	if closeMe != nil {
-		closeMe.close()
-	}
-}
-
-func (c *sharedCache) has(k route.Key) bool {
-	c.mu.Lock()
-	_, ok := c.byKey[k]
-	c.mu.Unlock()
-	return ok
-}
-
-func (c *sharedCache) closeAll() {
-	c.mu.Lock()
-	var toClose []*sharedEntry
-	for k, e := range c.byKey {
-		c.lru.Remove(e.elem)
-		delete(c.byKey, k)
-		e.dead.Store(true)
-		if e.refs.Load() == 0 {
-			toClose = append(toClose, e)
-		}
-	}
-	c.mu.Unlock()
-	for _, e := range toClose {
-		e.close()
-	}
 }
 
 type tokenCacheKey struct {
@@ -306,7 +161,6 @@ var strippedHeaders = []string{backend.HeaderToken, backend.HeaderAccess, backen
 
 // Init prepares the server; it must run before serving.
 func (s *Server) Init() {
-	s.shared = newSharedCache(s.MaxSharedHandlers)
 	s.activity = make(map[route.Key]*activity)
 	s.tokens = newTokenCache()
 	s.limiter = newFailureLimiter(10, time.Minute)
@@ -385,9 +239,6 @@ func (s *Server) Ready(_ *http.Request) error {
 }
 
 func (s *Server) onRemove(old *route.Route, removed bool) {
-	if s.shared != nil {
-		s.shared.remove(old.Key, old.Digest, removed)
-	}
 	if removed {
 		s.deleteActivity(old.Key)
 	}
@@ -450,18 +301,6 @@ func (w *statusRecorder) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-// ReadFrom delegates to the underlying ResponseWriter so sendfile(2) zero-copy
-// remains active when serving files in Shared mode.
-func (w *statusRecorder) ReadFrom(src io.Reader) (int64, error) {
-	if w.code == 0 {
-		w.code = http.StatusOK
-	}
-	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
-		return rf.ReadFrom(src)
-	}
-	return io.Copy(w.ResponseWriter, src)
-}
-
 func (w *statusRecorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *statusRecorder) Flush() {
@@ -490,7 +329,6 @@ func statusClass(code int) string {
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rec := &statusRecorder{ResponseWriter: w}
-	mode := "none"
 	if s.Metrics != nil {
 		s.Metrics.InFlight.Inc()
 		defer func() {
@@ -499,7 +337,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if code == 0 {
 				code = http.StatusOK
 			}
-			s.Metrics.Requests.WithLabelValues(mode, statusClass(code)).Inc()
+			s.Metrics.Requests.WithLabelValues(statusClass(code)).Inc()
 		}()
 	}
 	if !s.ready.Load() {
@@ -516,7 +354,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fileserve.WriteError(rec, http.StatusNotFound, fileserve.CodeNotFound, "file server not found")
 		return
 	}
-	mode = string(rt.Mode)
 	if prefix != "" && r.URL.Path == prefix {
 		u := *r.URL
 		u.Path += "/"
@@ -561,10 +398,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if rt.Mode == v1.ExecutionModeShared {
-		s.serveShared(rec, r, rt, access, prefix)
-		return
-	}
 	s.serveIsolated(rec, r, cfg, rt, access, prefix, pass)
 }
 
@@ -646,81 +479,6 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, cfg *confi
 	return access, nil, true
 }
 
-func (s *Server) serveShared(w http.ResponseWriter, r *http.Request, rt *route.Route, access, prefix string) {
-	entry, err := s.acquireSharedHandler(rt)
-	if err != nil {
-		s.Log.Error(err, "Cannot open shared volumes", "fileserver", rt.String())
-		http.Error(w, "volumes unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	defer entry.release()
-	if prefix != "" {
-		r2 := *r
-		u := *r.URL
-		u.Path = strings.TrimPrefix(r.URL.Path, prefix)
-		if rest, ok := strings.CutPrefix(r.URL.RawPath, prefix); ok {
-			u.RawPath = rest
-		} else {
-			u.RawPath = ""
-		}
-		r2.URL = &u
-		r = &r2
-	}
-	a := fileserve.AccessReadOnly
-	if access == accessRW {
-		a = fileserve.AccessReadWrite
-	}
-	ctx := fileserve.WithBasePath(fileserve.WithAccess(r.Context(), a), prefix)
-	entry.h.ServeHTTP(w, r.WithContext(ctx))
-}
-
-func (s *Server) acquireSharedHandler(rt *route.Route) (*sharedEntry, error) {
-	if e, ok := s.shared.acquire(rt.Key, rt.Digest); ok {
-		return e, nil
-	}
-	for range 3 {
-		// Open via singleflight; each caller acquires its own reference.
-		_, err, _ := s.wake.Do("shared/"+rt.String()+"/"+rt.Digest, func() (any, error) {
-			if e, ok := s.shared.acquire(rt.Key, rt.Digest); ok {
-				e.release()
-				return nil, nil
-			}
-			h, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps, rt.CORS))
-			if err != nil {
-				return nil, err
-			}
-			e, ok := s.shared.put(rt, h, func() bool {
-				cur := s.Index.Get(rt.Key)
-				return cur != nil && cur.Digest == rt.Digest
-			})
-			if ok {
-				e.release()
-			}
-			return nil, nil
-		})
-		if err != nil {
-			return nil, err
-		}
-		if e, ok := s.shared.acquire(rt.Key, rt.Digest); ok {
-			return e, nil
-		}
-		cur := s.Index.Get(rt.Key)
-		if cur == nil || cur.Digest != rt.Digest {
-			return nil, errors.New("shared route was removed or updated")
-		}
-	}
-	// Under extreme LRU churn where the freshly opened entry was evicted before
-	// we could acquire it, serve with a single-request uncached handler.
-	h, err := fileserve.New(backend.FileserveOptions(rt.Mounts, rt.MountAtRoot, rt.Caps, rt.CORS))
-	if err != nil {
-		return nil, err
-	}
-	e := &sharedEntry{key: rt.Key, digest: rt.Digest, h: h}
-	e.refs.Store(1)
-	e.dead.Store(true)
-	return e, nil
-}
-
 func (s *Server) beginActivity(k route.Key) *activity {
 	now := time.Now().UnixNano()
 	s.actMu.Lock()
@@ -750,19 +508,14 @@ func (s *Server) deleteActivity(k route.Key) {
 }
 
 func (s *Server) serveRelease(w http.ResponseWriter, r *http.Request, rt *route.Route) {
-	writeRel := func(released bool, mode, reason string) {
+	writeRel := func(released bool, reason string) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(struct {
 			Released bool   `json:"released"`
-			Mode     string `json:"mode,omitempty"`
 			Reason   string `json:"reason,omitempty"`
-		}{Released: released, Mode: mode, Reason: reason})
-	}
-	if rt.Mode != v1.ExecutionModeIsolatedPod {
-		writeRel(false, string(rt.Mode), "not_isolated")
-		return
+		}{Released: released, Reason: reason})
 	}
 	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
 	if !force {
@@ -777,7 +530,7 @@ func (s *Server) serveRelease(w http.ResponseWriter, r *http.Request, rt *route.
 	pod := &corev1.Pod{}
 	if err := s.Reader.Get(r.Context(), backend.PodKey(rt.Key), pod); err != nil {
 		if apierrors.IsNotFound(err) {
-			writeRel(false, string(rt.Mode), "not_running")
+			writeRel(false, "not_running")
 			return
 		}
 		fileserve.WriteError(w, http.StatusInternalServerError, fileserve.CodeInternalError, "cannot look up backend pod")
@@ -790,7 +543,7 @@ func (s *Server) serveRelease(w http.ResponseWriter, r *http.Request, rt *route.
 	if s.Metrics != nil {
 		s.Metrics.BackendPodsDeleted.WithLabelValues("released").Inc()
 	}
-	writeRel(true, string(rt.Mode), "")
+	writeRel(true, "")
 }
 
 type volumeInUseError struct {
@@ -888,7 +641,7 @@ func (s *Server) readyPod(ctx context.Context, cfg *config.Config, rt *route.Rou
 			return pod, addr, nil
 		}
 		cur := s.Index.Get(rt.Key)
-		if cur == nil || !cur.Serving() || cur.Mode != v1.ExecutionModeIsolatedPod || len(cur.Mounts) == 0 || cur.BackendHash != rt.BackendHash {
+		if cur == nil || !cur.Serving() || len(cur.Mounts) == 0 || cur.BackendHash != rt.BackendHash {
 			result = "error"
 			return nil, "", errors.New("file server route changed or no longer served")
 		}
@@ -896,7 +649,7 @@ func (s *Server) readyPod(ctx context.Context, cfg *config.Config, rt *route.Rou
 			_, err, _ := s.wake.Do("pod/"+rt.String(), func() (any, error) {
 				// Re-check under singleflight with the latest route.
 				latest := s.Index.Get(rt.Key)
-				if latest == nil || !latest.Serving() || latest.Mode != v1.ExecutionModeIsolatedPod || len(latest.Mounts) == 0 {
+				if latest == nil || !latest.Serving() || len(latest.Mounts) == 0 {
 					return nil, errors.New("file server no longer served")
 				}
 				if err := s.checkRWOConflict(ctx, latest); err != nil {
@@ -945,9 +698,6 @@ func (s *Server) cachedPod(ctx context.Context, key types.NamespacedName, rt *ro
 // Start serves on addr and flushes activity until ctx ends (manager.Runnable).
 func (s *Server) Run(ctx context.Context, addr string) error {
 	defer func() {
-		if s.shared != nil {
-			s.shared.closeAll()
-		}
 		if s.auth != nil {
 			s.auth.client.CloseIdleConnections()
 		}
@@ -985,10 +735,7 @@ func (s *Server) metricsLoop(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	for {
-		counts := s.Index.Counts()
-		for _, m := range []v1.ExecutionMode{v1.ExecutionModeShared, v1.ExecutionModeIsolatedPod} {
-			s.Metrics.Routes.WithLabelValues(string(m)).Set(float64(counts[string(m)]))
-		}
+		s.Metrics.Routes.Set(float64(s.Index.Count()))
 		select {
 		case <-ctx.Done():
 			return

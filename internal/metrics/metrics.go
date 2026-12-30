@@ -30,9 +30,9 @@ import (
 type Collector struct {
 	// Instances counts FileServers by phase (controller).
 	Instances *prometheus.GaugeVec
-	// Routes counts compiled routes by execution mode (router).
-	Routes *prometheus.GaugeVec
-	// Requests counts router requests by mode and status class.
+	// Routes counts compiled routes served by this router.
+	Routes prometheus.Gauge
+	// Requests counts router requests by status code class.
 	Requests *prometheus.CounterVec
 	// AuthFailures counts rejected requests by auth mode and reason.
 	AuthFailures *prometheus.CounterVec
@@ -58,12 +58,12 @@ func NewCollector(reg prometheus.Registerer) *Collector {
 		Instances: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "fileserver_instances", Help: "Number of FileServer objects by phase.",
 		}, []string{"phase"}),
-		Routes: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "fileserver_routes", Help: "Number of routes served by this router by execution mode.",
-		}, []string{"mode"}),
+		Routes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "fileserver_routes", Help: "Number of routes served by this router.",
+		}),
 		Requests: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "fileserver_requests_total", Help: "Router requests by execution mode and status code class.",
-		}, []string{"mode", "code"}),
+			Name: "fileserver_requests_total", Help: "Router requests by status code class.",
+		}, []string{"code"}),
 		AuthFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "fileserver_auth_failures_total", Help: "Rejected requests by auth mode and reason.",
 		}, []string{"auth", "reason"}),
@@ -86,9 +86,7 @@ func NewCollector(reg prometheus.Registerer) *Collector {
 	for _, p := range []v1.FileServerPhase{v1.FileServerIdle, v1.FileServerStarting, v1.FileServerReady, v1.FileServerFailed} {
 		c.Instances.WithLabelValues(string(p)).Set(0)
 	}
-	for _, m := range []v1.ExecutionMode{v1.ExecutionModeShared, v1.ExecutionModeIsolatedPod} {
-		c.Routes.WithLabelValues(string(m)).Set(0)
-	}
+	c.Routes.Set(0)
 	for _, r := range []string{"success", "timeout", "error"} {
 		c.Wakeups.WithLabelValues(r)
 	}

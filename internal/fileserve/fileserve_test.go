@@ -926,28 +926,24 @@ func TestSymlinksAndDotDotHiddenBlocked(t *testing.T) {
 	}
 }
 
-func TestHierarchicalPoolRootBlocksSubPathEscape(t *testing.T) {
+func TestNestedSubPathRootBlocksEscape(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := filepath.Join(base, "pool")
-	pvA := filepath.Join(pool, "pv-a")
-	pvB := filepath.Join(pool, "pv-b")
+	vol := filepath.Join(base, "vol")
 	outside := filepath.Join(base, "outside")
-	mustWrite(t, filepath.Join(pvA, "sub", "ok.txt"), "tenant-a")
-	mustWrite(t, filepath.Join(pvB, "secret.txt"), secret)
+	mustWrite(t, filepath.Join(vol, "sub", "ok.txt"), "tenant-a")
 	mustWrite(t, filepath.Join(outside, "host.txt"), secret)
-	mustSymlink(t, "../pv-b", filepath.Join(pvA, "escape-pv"))
-	mustSymlink(t, outside, filepath.Join(pvA, "escape-abs"))
-	mustSymlink(t, "../outside", filepath.Join(pool, "escape-pool"))
+	mustSymlink(t, "../outside", filepath.Join(vol, "escape-rel"))
+	mustSymlink(t, outside, filepath.Join(vol, "escape-abs"))
 
 	h, err := New(Options{
-		Mounts: []Mount{{Name: "data", PoolRoot: pool, PVRel: "pv-a", SubPath: "sub"}},
+		Mounts: []Mount{{Name: "data", Dir: vol, SubPath: "sub"}},
 		Caps:   allCaps(),
 	})
 	if err != nil {
-		t.Fatalf("valid hierarchical mount failed: %v", err)
+		t.Fatalf("valid nested subPath mount failed: %v", err)
 	}
 	defer func() { _ = h.Close() }()
 	if w := do(h, req{method: "GET", path: "/data/ok.txt"}); w.Code != 200 || w.Body.String() != "tenant-a" {
@@ -955,16 +951,14 @@ func TestHierarchicalPoolRootBlocksSubPathEscape(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name, pvRel, subPath string
+		name, subPath string
 	}{
-		{"subpath symlink to sibling pv", "pv-a", "escape-pv"},
-		{"subpath absolute symlink", "pv-a", "escape-abs"},
-		{"pvRel symlink outside pool", "escape-pool", ""},
-		{"pvRel traversal", "../outside", ""},
-		{"subpath traversal", "pv-a", "../pv-b"},
+		{"subpath relative symlink outside dir", "escape-rel"},
+		{"subpath absolute symlink outside dir", "escape-abs"},
+		{"subpath traversal", "../outside"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h, err := New(Options{Mounts: []Mount{{Name: "data", PoolRoot: pool, PVRel: tc.pvRel, SubPath: tc.subPath}}})
+			h, err := New(Options{Mounts: []Mount{{Name: "data", Dir: vol, SubPath: tc.subPath}}})
 			if err == nil {
 				_ = h.Close()
 				t.Fatalf("expected error for %s", tc.name)

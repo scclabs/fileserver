@@ -423,7 +423,7 @@ func (a *app) urlOf(ctx context.Context, cl client.Client, t *target) string {
 type listRow struct {
 	Namespace  string   `json:"namespace"`
 	Name       string   `json:"name"`
-	Mode       string   `json:"mode"`
+	Type       string   `json:"type"`
 	Phase      string   `json:"phase"`
 	Volumes    []string `json:"volumes"`
 	URL        string   `json:"url"`
@@ -466,7 +466,7 @@ func (a *app) cmdList(ctx context.Context, cl client.Client, ns string, allNS bo
 		rows = append(rows, listRow{
 			Namespace:  item.Namespace,
 			Name:       item.Name,
-			Mode:       string(item.Status.ExecutionMode),
+			Type:       "explicit",
 			Phase:      string(item.Status.Phase),
 			Volumes:    item.Status.Volumes,
 			URL:        item.Status.URL,
@@ -506,7 +506,7 @@ func (a *app) cmdList(ctx context.Context, cl client.Client, ns string, allNS bo
 			rows = append(rows, listRow{
 				Namespace:  pvc.Namespace,
 				Name:       name,
-				Mode:       "virtual",
+				Type:       "virtual",
 				Phase:      "-",
 				Volumes:    []string{pvc.Name},
 				URL:        config.URLFor(cfg, pvc.Namespace, name, ""),
@@ -524,10 +524,10 @@ func (a *app) cmdList(ctx context.Context, cl client.Client, ns string, allNS bo
 		return a.writeJSON(map[string]any{"items": rows})
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAMESPACE\tNAME\tMODE\tPHASE\tVOLUMES\tURL\tLAST ACTIVE\tFLAGS")
+	_, _ = fmt.Fprintln(tw, "NAMESPACE\tNAME\tTYPE\tPHASE\tVOLUMES\tURL\tLAST ACTIVE\tFLAGS")
 	for _, r := range rows {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Namespace, r.Name, orDash(r.Mode), orDash(r.Phase),
+			r.Namespace, r.Name, orDash(r.Type), orDash(r.Phase),
 			orDash(strings.Join(r.Volumes, ",")), orDash(r.URL),
 			orDash(r.LastActive), orDash(strings.Join(r.Flags, ",")))
 	}
@@ -655,11 +655,7 @@ func (a *app) checkVirtualCompiles(ctx context.Context, cl client.Client, t *tar
 	if !ok {
 		return nil
 	}
-	pv, err := route.BoundPV(ctx, cl, t.pvc)
-	if err != nil {
-		pv = nil
-	}
-	if rt := route.CompileVirtual(cfg, t.pvc, pv); rt != nil {
+	if rt := route.CompileVirtual(cfg, t.pvc); rt != nil {
 		if rt.Failure != nil && rt.Failure.Reason != "BackendImageUnconfigured" {
 			return fmt.Errorf("virtual FileServer %s/%s failed: %s", t.ns, t.nm, rt.Failure.Message)
 		}
@@ -667,19 +663,12 @@ func (a *app) checkVirtualCompiles(ctx context.Context, cl client.Client, t *tar
 	return nil
 }
 
-// waitPod waits for the backend Pod of a virtual file server when it needs one.
+// waitPod waits for the backend Pod of a virtual file server.
 func (a *app) waitPod(ctx context.Context, cl client.Client, t *target, timeout time.Duration) error {
 	if cfg, ok := a.platformConfig(ctx, cl); ok {
-		pv, err := route.BoundPV(ctx, cl, t.pvc)
-		if err != nil {
-			pv = nil
-		}
-		if rt := route.CompileVirtual(cfg, t.pvc, pv); rt != nil {
+		if rt := route.CompileVirtual(cfg, t.pvc); rt != nil {
 			if rt.Failure != nil && rt.Failure.Reason != "BackendImageUnconfigured" {
 				return fmt.Errorf("virtual FileServer %s/%s failed: %s", t.ns, t.nm, rt.Failure.Message)
-			}
-			if rt.Mode == v1.ExecutionModeShared {
-				return nil
 			}
 		}
 	}

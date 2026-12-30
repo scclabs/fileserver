@@ -5,21 +5,22 @@
 ```text
 Web UI / Agent (kubectl ffs) ──HTTPS──> Gateway ──(Chart 渲染的唯一 HTTPRoute)──> <fullname>-router Service :80
 (集群内 Agent / API Server Proxy 亦可直达)                                              │
-                                                                      算子 Pod 路由器 :8082（每个副本）
-                                                            ┌─────────────────────────┴─────────────────────────┐
-                                                   Shared：进程内 os.Root 直接读写               IsolatedPod：反向代理到
-                                                   共享存储池（router.extraVolumes）              后端 Pod fileserver-files-<name>:5000
+                                                                      算子 Pod 路由器 :8082（每个副本，无状态代理）
+                                                                                        │  按需唤醒 + HMAC 令牌反向代理
+                                                                                        ▼
+                                                                      隔离后端裸 Pod fileserver-files-<name>:5000
+                                                                      （非 root、只读根、os.Root 沙箱、空闲自动回收）
 ```
 
 ## 组件
 
 | 组件 | 运行位置 | 职责 |
 |---|---|---|
-| 路由编译器（`router` 控制器） | 每个副本，不参与选主 | 监听 `FileServer`、PVC、PV、带标签的 `Namespace` 与算子 ConfigMap，按命名空间重新编译路由并写入路由表；首次全量编译完成前 `/readyz` 失败 |
-| 路由器 HTTP 服务 | 每个副本，`--router-bind-address`（默认 `:8082`，`0` 关闭） | 匹配主机/路径、鉴权、CORS 预检、RWO 占用预检、`POST /?op=release`、进程内服务或代理到后端 Pod，记录活跃度 |
+| 路由编译器（`router` 控制器） | 每个副本，不参与选主 | 监听 `FileServer`、PVC、带标签的 `Namespace` 与算子 ConfigMap，按命名空间重新编译路由并写入路由表；首次全量编译完成前 `/readyz` 失败 |
+| 路由器 HTTP 服务 | 每个副本，`--router-bind-address`（默认 `:8082`，`0` 关闭） | 匹配主机/路径、鉴权、CORS 预检、RWO 占用预检、`POST /?op=release`、按需拉起并反向代理到隔离后端 Pod，记录活跃度 |
 | `fileserver` 控制器 | 选主 + 分片 | 维护 `FileServer` 状态、创建托管凭据 Secret、根据显式心跳（或 `alwaysOn`）拉起后端 Pod、处理自定义主机名冲突 |
-| `backend` 控制器 | 选主 + 分片 | 删除空闲或不再需要的后端 Pod，原因记为 `idle` / `outdated` / `orphaned` / `stopped` / `mode` / `terminated` |
-| `manager serve` | 后端 Pod 内 | 同一镜像的 `serve` 子命令：校验路由器令牌后用同一文件服务引擎服务挂载在 `/data/<name>` 的卷 |
+| `backend` 控制器 | 选主 + 分片 | 删除空闲或不再需要的后端 Pod，原因记为 `idle` / `outdated` / `orphaned` / `stopped` / `no_volumes` / `terminated` |
+| `manager serve` | 后端 Pod 内 | 同一镜像的 `serve` 子命令：校验路由器令牌后用 `os.Root` 文件服务引擎服务挂载在 `/data/<name>` 的卷 |
 
 `--controller=false` 可让副本只运行路由器；`--shard-count` / `--shard-index` 按命名空间 FNV 哈希把控制器拆分到多组副本（每个分片使用独立 Lease `fileserver.scclabs.dev-shard-<i>`）。
 
@@ -33,25 +34,13 @@ Web UI / Agent (kubectl ffs) ──HTTPS──> Gateway ──(Chart 渲染的�
 
 `config.gateway.port` 非 `443` 时 URL 追加 `:<port>`。`config.gateway.domain` 为空时所有显式实例进入 `Failed`（`GatewayUnconfigured`）。
 
-## 执行模式
-
-`spec.executionMode`（缺省取 `config.dataPlane.defaultExecutionMode`，默认 `Auto`）决定数据面，实际结果写入 `status.executionMode`：
-
-| 模式 | 行为 |
-|---|---|
-| `Shared` | 每个卷都必须位于共享存储池，否则 `Failed`（`NotOnSharedPool`）。路由器以层级 `os.Root` 打开 `<pool.mountPath>/<pvRel>/<subPath>`，在进程内服务，无冷启动、无 Pod，读文件支持 `sendfile(2)` 零拷贝 |
-| `IsolatedPod` | 首个请求时创建后端 Pod，路由器等待其就绪（`--wake-timeout`，默认 90 秒）后代理；若挂载 RWO 卷且同命名空间已有其他活跃 Pod 占用，立即返回 `409 VOLUME_IN_USE`；超时返回 504，其他启动失败返回 503，均带 `Retry-After: 5` |
-| `Auto` | 所有卷都在共享存储池上时为 `Shared`，否则为 `IsolatedPod` |
-
-共享存储池匹配规则：PVC 已绑定 PV，且 PV 的 `spec.claimRef` **回指该 PVC**（命名空间、名称与 UID 一致）；PV 的 `spec.csi.driver` 等于池的 `csiDriver`，且池的每个 `volumeAttributes` 键值都相等；卷目录取 `volumeAttributes[pathAttribute]`（未配置时为 PV 名），若配置了 `stripPathPrefix`（如 CephFS 的 `/volumes/csi`）则先校验并剥离该前缀，结果必须是不含 `.`/`..` 的干净相对路径。路由器 Pod 需通过 Chart `router.extraVolumes` / `router.extraVolumeMounts` 把池根目录挂载到 `mountPath`。
-
 ## 后端 Pod 生命周期
 
-后端 Pod 是裸 Pod（无 Deployment、Service），名称 `fileserver-files-<name>`（超过 63 字符或含 `.` 时转换为合规 DNS 标签并追加 8 位哈希），标签 `app.kubernetes.io/managed-by=fileserver`、`app.kubernetes.io/component=backend`、`fileserver.scclabs.dev/instance=<pod>`。
+所有文件服务统一由按需创建的隔离后端裸 Pod 提供服务（无 Deployment、Service，兼容任意 CSI/RWX/RWO 存储）。后端 Pod 名称为 `fileserver-files-<name>`（超过 63 字符或含 `.` 时转换为合规 DNS 标签并追加 8 位哈希），标签 `app.kubernetes.io/managed-by=fileserver`、`app.kubernetes.io/component=backend`、`fileserver.scclabs.dev/instance=<pod>`。
 
-- **创建**：路由器在首个请求时（或 `fileserver` 控制器在显式实例 `alwaysOn`/心跳有效时）调用同一逻辑创建 Pod。Pod 带随机 `fileserver.scclabs.dev/nonce`，令牌为集群种子（算子命名空间 Secret `fileserver-seed`）对 `<ns>/<pod>/<nonce>` 的 HMAC 摘要，存放在 Pod 拥有的 Secret `<pod>-<nonce>` 中；`config.networkPolicy.enabled` 时同名 `NetworkPolicy` 只允许路由器 Pod 访问 TCP `5000`。Pod 的属主为 `FileServer`，虚拟实例为 PVC，删除属主即级联删除。
+- **创建与按需唤醒**：首个请求到达时（或 `fileserver` 控制器在显式实例 `alwaysOn`/心跳有效时）调用同一逻辑创建 Pod，路由器等待其就绪（`--wake-timeout`，默认 90 秒）后反向代理；若挂载 RWO 卷且同命名空间已有其他活跃 Pod 占用，立即返回 `409 VOLUME_IN_USE`；启动超时返回 504，其他启动失败返回 503，均带 `Retry-After: 5`。Pod 带随机 `fileserver.scclabs.dev/nonce`，令牌为集群种子（算子命名空间 Secret `fileserver-seed`）对 `<ns>/<pod>/<nonce>` 的 HMAC 摘要，存放在 Pod 拥有的 Secret `<pod>-<nonce>` 中；`config.networkPolicy.enabled` 时同名 `NetworkPolicy` 只允许路由器 Pod 访问 TCP `5000`。Pod 的属主为 `FileServer`，虚拟实例为 PVC，删除属主即级联删除。
 - **活跃度**：路由器记录每个实例的在途请求与最近请求时间，每 20 秒把 `fileserver.scclabs.dev/last-active` 写回 Pod 注解（有在途请求时持续刷新，长传输不会被误删）。
-- **回收与显式释放**：`backend` 控制器取 Pod 创建时间、Pod 活跃注解与实例心跳三者最大值，超过 `idleTimeout` 删除（`alwaysOn` 除外）；配置变化、实例被删除、`suspend`/失败、改为 `Shared` 或无卷、Pod 已终止时也会删除。此外，具备写权限的调用方可发送 `POST /?op=release`（或 `kubectl ffs release` / `cp --release`）立即删除空闲后端 Pod，快速释放 RWO 卷锁。
+- **回收与显式释放**：`backend` 控制器取 Pod 创建时间、Pod 活跃注解与实例心跳三者最大值，超过 `idleTimeout` 删除（`alwaysOn` 除外）；配置变化、实例被删除、`suspend`/失败、无卷或 Pod 已终止时也会删除。此外，具备写权限的调用方可发送 `POST /?op=release`（或 `kubectl ffs release` / `cp --release`）立即删除空闲后端 Pod，快速释放 RWO 卷锁。
 
 | 项 | 默认值与可配置项 |
 |---|---|
@@ -79,7 +68,7 @@ Web UI / Agent (kubectl ffs) ──HTTPS──> Gateway ──(Chart 渲染的�
 
 ## 文件服务引擎
 
-`Shared` 与 `IsolatedPod` 共用纯 Go 实现的 `internal/fileserve`（零第三方文件服务依赖）：
+隔离后端 Pod 运行纯 Go 实现的 `internal/fileserve`（零第三方文件服务依赖）：
 
 - **内核沙箱**：每个挂载打开一个 `os.Root`，所有访问限制于该目录内，`..`、绝对路径与越界符号链接无法逃逸；默认不跟随符号链接（`allowSymlink` 需平台先开启）。
 - **只读与浏览**：`GET`/`HEAD` 支持 `Range`、`ETag`、`?download=1`（强制 `nosniff` 与 `CSP: default-src 'none'; sandbox`）；分页 JSON 目录列表（`?format=json` / `?json`，`limit`/`cursor`/`sort`/`order`）与极简 HTML 兜底页；`?q=<关键字|glob>` 递归搜索；`?op=stat[&checksum=sha256]` 返回元数据与 `Fstatfs` 卷容量；`GET`/`POST ?op=archive` 支持 `zip` 与 `tar.gz` 流式打包下载（含多选路径）。
